@@ -1,0 +1,39 @@
+// RUN: meld-opt --split-input-file --verify-diagnostics %s
+
+// Integer widths Substrait has no spelling for are not literal types either.
+// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'i7'}}
+%a = meld.literal 3 : i7
+
+// -----
+
+// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'index'}}
+%a = meld.literal 3 : index
+
+// -----
+
+// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'si32'}}
+%a = meld.literal 3 : si32
+
+// -----
+
+// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'f16'}}
+%a = meld.literal 3.0 : f16
+
+// -----
+
+// A nullable literal would be a second spelling of the same value. There is
+// no attribute for one to begin with: an integer attribute's type has to be
+// an integer type.
+// expected-error @+1 {{integer literal not valid for specified type}}
+%a = meld.literal 3 : !meld.nullable<i64>
+
+// -----
+
+// NULL inhabits only a nullable type.
+// expected-error @+1 {{result #0 must be a scalar type extended with NULL, but got 'f64'}}
+%a = meld.null : f64
+
+// -----
+
+// expected-error @+1 {{result #0 must be a scalar type extended with NULL, but got '!meld.relation<i32>'}}
+%a = meld.null : !meld.relation<i32>

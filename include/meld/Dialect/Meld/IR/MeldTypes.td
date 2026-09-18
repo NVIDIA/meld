@@ -109,4 +109,12 @@ def Meld_RelationType : Meld_Type<"Relation", "relation"> {
   let genVerifyDecl = 1;
 }
 
+//===----------------------------------------------------------------------===//
+// Constraints
+//===----------------------------------------------------------------------===//
+
+def Meld_ScalarType : Type<
+    CPred<"::mlir::meld::isScalarType($_self)">,
+    "a Meld scalar type", "::mlir::Type">;
+
 #endif // MELD_DIALECT_MELD_IR_MELDTYPES_TD

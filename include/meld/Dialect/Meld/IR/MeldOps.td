@@ -12,6 +12,7 @@
 include "meld/Dialect/Meld/IR/MeldDialect.td"
 include "meld/Dialect/Meld/IR/MeldTypes.td"
 
+include "mlir/IR/BuiltinAttributeInterfaces.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
@@ -191,6 +192,58 @@ def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
   }];
 
   let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Literals
+//===----------------------------------------------------------------------===//
+//
+// Substrait's `Literal` is a oneof whose arms include `null`, so a literal
+// value and a typed NULL are separate operations here. Folding them into one
+// would leave an operation whose meaning turns on whether an optional
+// attribute is set.
+
+def Meld_LiteralOp : Meld_Op<"literal", [
+    Pure, AllTypesMatch<["value", "result"]>]> {
+  let summary = "a literal value";
+  let description = [{
+    Substrait's `Literal`, other than its `null` arm. The value carries its
+    own type, which is the operation's result type.
+
+    A literal is never of a nullable type: a non-null literal of type
+    `!meld.nullable<T>` means exactly what the same literal of type `T`
+    means, and admitting both would give one value two spellings. Substrait's
+    nullability flag on a literal is therefore dropped on import and written
+    as false on export.
+
+    ```mlir
+    %three = meld.literal 3 : i64
+    %low = meld.literal 5.000000e-02 : f64
+    %yes = meld.literal true
+    ```
+  }];
+
+  let arguments = (ins TypedAttrInterface:$value);
+
+  let results = (outs Meld_ScalarType:$result);
+
+  let assemblyFormat = "attr-dict $value";
+}
+
+def Meld_NullOp : Meld_Op<"null", [Pure]> {
+  let summary = "NULL, at a stated type";
+  let description = [{
+    The `null` arm of Substrait's `Literal`. The result is of a nullable
+    type, since that is the only type NULL inhabits.
+
+    ```mlir
+    %missing = meld.null : !meld.nullable<f64>
+    ```
+  }];
+
+  let results = (outs Meld_NullableType:$result);
+
+  let assemblyFormat = "attr-dict `:` qualified(type($result))";
 }
 
 //===----------------------------------------------------------------------===//

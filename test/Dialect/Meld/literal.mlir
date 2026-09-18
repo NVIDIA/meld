@@ -1,0 +1,46 @@
+// RUN: meld-opt %s | meld-opt | FileCheck %s
+
+// CHECK-LABEL: booleans
+module @booleans {
+  // CHECK: meld.literal true
+  %true = meld.literal true
+  // CHECK: meld.literal false
+  %false = meld.literal false
+}
+
+// CHECK-LABEL: integers
+module @integers {
+  // CHECK: meld.literal 1 : i8
+  %a = meld.literal 1 : i8
+  // CHECK: meld.literal 2 : i16
+  %b = meld.literal 2 : i16
+  // CHECK: meld.literal 3 : i32
+  %c = meld.literal 3 : i32
+  // CHECK: meld.literal 24 : i64
+  %d = meld.literal 24 : i64
+  // CHECK: meld.literal -1 : i64
+  %e = meld.literal -1 : i64
+}
+
+// CHECK-LABEL: floats
+module @floats {
+  // CHECK: meld.literal 5.000000e-02 : f64
+  %low = meld.literal 0.05 : f64
+  // CHECK: meld.literal 7.000000e-02 : f64
+  %high = meld.literal 0.07 : f64
+  // CHECK: meld.literal 2.400000e+01 : f64
+  %limit = meld.literal 24.0 : f64
+  // CHECK: meld.literal 1.500000e+00 : f32
+  %f = meld.literal 1.5 : f32
+}
+
+// NULL is its own operation, at whatever nullable type it stands in for.
+// CHECK-LABEL: nulls
+module @nulls {
+  // CHECK: meld.null : !meld.nullable<f64>
+  %a = meld.null : !meld.nullable<f64>
+  // CHECK: meld.null : !meld.nullable<i1>
+  %b = meld.null : !meld.nullable<i1>
+  // CHECK: meld.null : !meld.nullable<!meld.date>
+  %c = meld.null : !meld.nullable<!meld.date>
+}
