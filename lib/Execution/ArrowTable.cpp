@@ -173,3 +173,13 @@ mlir::meld::readTable(StringRef path, const std::shared_ptr<arrow::Schema> &sche
     return readIpcTable(std::string(path), schema);
   return readCsvTable(std::string(path), schema);
 }
+
+arrow::Status mlir::meld::writeTable(StringRef path, const arrow::Table &table) {
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::io::FileOutputStream> file,
+                        arrow::io::FileOutputStream::Open(std::string(path)));
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ipc::RecordBatchWriter> writer,
+                        arrow::ipc::MakeFileWriter(file, table.schema()));
+  ARROW_RETURN_NOT_OK(writer->WriteTable(table));
+  ARROW_RETURN_NOT_OK(writer->Close());
+  return file->Close();
+}

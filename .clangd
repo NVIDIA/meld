@@ -9,3 +9,6 @@ Diagnostics:
   # so every such header is reported unused.
   UnusedIncludes: None
   MissingIncludes: None
+
+InlayHints:
+  Enabled: No

@@ -1,0 +1,51 @@
+//===- JitEngine.h - Compiling a plan to machine code -----------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_EXECUTION_JITENGINE_H
+#define MELD_EXECUTION_JITENGINE_H
+
+#include "meld/Execution/ExecutionUnitABI.h"
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+
+#include <memory>
+
+namespace mlir {
+class ExecutionEngine;
+
+namespace meld {
+
+/// The compiled form of a plan: the machine code of its execution units, and
+/// the memory it lives in. A unit stays callable for as long as the engine
+/// that produced it does.
+class JitEngine {
+public:
+  /// Compiles the plans in `module`, which is consumed: the plans are
+  /// replaced by the code that runs them. `optimise` is LLVM's -O level.
+  static FailureOr<std::unique_ptr<JitEngine>> compile(ModuleOp module, unsigned optimise = 3);
+
+  ~JitEngine();
+
+  /// The `index`th execution unit, or nothing if the plan had no such unit.
+  FailureOr<ExecutionUnitFn> lookupUnit(unsigned index);
+
+private:
+  explicit JitEngine(std::unique_ptr<ExecutionEngine> engine);
+
+  std::unique_ptr<ExecutionEngine> engine;
+};
+
+/// Registers what a plan's lowering produces and what the JIT needs to read
+/// it. A context compiling a plan has to have been built from this.
+void registerJitDialects(DialectRegistry &registry);
+
+} // namespace meld
+} // namespace mlir
+
+#endif // MELD_EXECUTION_JITENGINE_H

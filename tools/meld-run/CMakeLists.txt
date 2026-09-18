@@ -10,4 +10,8 @@ target_link_libraries(meld-run
   MLIRSupport
   )
 
+# The JIT resolves the runtime symbols the generated code calls out of this
+# process, so its own symbols have to be findable.
+export_executable_symbols(meld-run)
+
 mlir_check_all_link_libraries(meld-run)

@@ -1,5 +1,5 @@
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem.csv \
-// RUN:   | FileCheck %s
+// RUN:   --print-inputs | FileCheck %s
 
 // The plan states the type of every column it reads, so the CSV supplies
 // values and nothing else: the reader is told what to parse them as, and an

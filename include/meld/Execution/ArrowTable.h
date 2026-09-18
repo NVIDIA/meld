@@ -45,6 +45,9 @@ arrow::Result<std::shared_ptr<arrow::Schema>> toArrowSchema(RelationType relatio
 arrow::Result<std::shared_ptr<arrow::Table>>
 readTable(StringRef path, const std::shared_ptr<arrow::Schema> &schema);
 
+/// Writes `table` to `path` as Arrow IPC.
+arrow::Status writeTable(StringRef path, const arrow::Table &table);
+
 } // namespace mlir::meld
 
 #endif // MELD_EXECUTION_ARROWTABLE_H

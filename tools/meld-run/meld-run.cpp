@@ -11,9 +11,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "meld/Dialect/Meld/IR/MeldDialect.h"
-#include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/JitEngine.h"
+#include "meld/Execution/RunPlan.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -31,6 +31,8 @@
 
 #include <arrow/api.h>
 
+#include <thread>
+
 using namespace mlir;
 using namespace mlir::meld;
 
@@ -45,19 +47,24 @@ cl::list<std::string> tableBindings("table",
                                              "as <name>=<path>"),
                                     cl::value_desc("name=path"));
 
-/// The dotted name a scan is known by, which is how `--table` names it too.
-std::string tableName(NamedTableOp scanOp) {
-  std::string name;
-  llvm::raw_string_ostream stream(name);
-  llvm::interleave(
-      scanOp.getTable().getAsValueRange<StringAttr>(), stream,
-      [&](StringRef part) { stream << part; }, ".");
-  return name;
-}
+cl::opt<std::string>
+    outputFilename("o",
+                   cl::desc("Write the result to this file as Arrow IPC, rather than "
+                            "printing it"),
+                   cl::value_desc("path"));
 
-SmallVector<StringRef> columnNames(NamedTableOp scanOp) {
-  return llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
-}
+cl::opt<unsigned> jobCount("jobs",
+                           cl::desc("How many of a table's chunks to run at once (0 for as "
+                                    "many as the machine has cores)"),
+                           cl::value_desc("n"), cl::init(0));
+
+cl::opt<int64_t>
+    chunkRows("chunk-rows",
+              cl::desc("Split the input into chunks of at most this many rows, which "
+                       "is what runs in parallel (0 to take the chunks the input has)"),
+              cl::value_desc("n"), cl::init(0));
+
+cl::opt<bool> printInputs("print-inputs", cl::desc("Print the tables read, before running"));
 
 } // namespace
 
@@ -73,7 +80,7 @@ int main(int argc, char **argv) {
   }
 
   DialectRegistry registry;
-  registry.insert<MeldDialect>();
+  registerJitDialects(registry);
   MLIRContext context(registry);
 
   llvm::SourceMgr sourceManager;
@@ -94,36 +101,56 @@ int main(int argc, char **argv) {
     pathsByTable[name] = std::string(path);
   }
 
-  auto status = success();
-  module->walk([&](NamedTableOp scanOp) {
-    std::string name = tableName(scanOp);
+  // A plan states the type of every column it reads, so the files only have
+  // to supply values.
+  FailureOr<PlanInputs> inputs = planInputs(*module);
+  if (failed(inputs))
+    return 1;
+
+  llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
+  for (const auto &[name, schema] : *inputs) {
+    if (tables.contains(name))
+      continue;
+
     auto path = pathsByTable.find(name);
     if (path == pathsByTable.end()) {
-      scanOp.emitError() << "no file bound to table '" << name << "'; pass --table " << name
-                         << "=<path>";
-      status = failure();
-      return;
+      llvm::errs() << "meld-run: no file bound to table '" << name << "'; pass --table " << name
+                   << "=<path>\n";
+      return 1;
     }
 
-    arrow::Result<std::shared_ptr<arrow::Schema>> schema =
-        toArrowSchema(scanOp.getResult().getType(), columnNames(scanOp));
-    if (!schema.ok()) {
-      scanOp.emitError() << "table '" << name
-                         << "' has no Arrow schema: " << schema.status().message();
-      status = failure();
-      return;
-    }
-
-    arrow::Result<std::shared_ptr<arrow::Table>> table = readTable(path->second, *schema);
+    arrow::Result<std::shared_ptr<arrow::Table>> table = readTable(path->second, schema);
     if (!table.ok()) {
-      scanOp.emitError() << "could not read table '" << name << "' from " << path->second << ": "
-                         << table.status().message();
-      status = failure();
-      return;
+      llvm::errs() << "meld-run: could not read table '" << name << "' from " << path->second
+                   << ": " << table.status().message() << "\n";
+      return 1;
     }
 
-    llvm::outs() << name << " = " << (*table)->ToString() << "\n";
-  });
+    if (printInputs)
+      llvm::outs() << name << " = " << (*table)->ToString() << "\n";
+    tables[name] = *table;
+  }
 
-  return failed(status) ? 1 : 0;
+  unsigned threads = jobCount;
+  if (threads == 0)
+    threads = std::max(1u, std::thread::hardware_concurrency());
+
+  FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
+      runPlan(*module, *inputs, tables, threads, chunkRows);
+  if (failed(outputs))
+    return 1;
+
+  for (const std::shared_ptr<arrow::Table> &output : *outputs) {
+    if (outputFilename.empty()) {
+      llvm::outs() << output->ToString() << "\n";
+      continue;
+    }
+    if (arrow::Status status = writeTable(outputFilename, *output); !status.ok()) {
+      llvm::errs() << "meld-run: could not write " << outputFilename << ": " << status.message()
+                   << "\n";
+      return 1;
+    }
+  }
+
+  return 0;
 }
