@@ -8,10 +8,13 @@
 
 #include "meld/Execution/RunPlan.h"
 
+#include "meld/Config.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/CudaDevice.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/JitEngine.h"
+#include "meld/Execution/PtxCompiler.h"
 
 #include "mlir/IR/Diagnostics.h"
 
@@ -21,6 +24,8 @@
 
 #include <arrow/api.h>
 
+#include <algorithm>
+#include <functional>
 #include <future>
 
 using namespace mlir;
@@ -133,7 +138,15 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunksOf(const a
   return chunks;
 }
 
-/// Runs `unit` over one chunk and returns the rows it produced.
+/// Something that runs one compiled unit over one chunk. Where the unit
+/// runs is the whole of what the two targets disagree about: chunking,
+/// combining running totals and assembling the answer are the same work
+/// either way, and are done once, above this.
+using ChunkRunner = std::function<arrow::Result<std::shared_ptr<arrow::RecordBatch>>(
+    const arrow::RecordBatch &, const std::shared_ptr<arrow::Schema> &)>;
+
+/// Runs `unit` over one chunk on this machine and returns the rows it
+/// produced.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
          const std::shared_ptr<arrow::Schema> &outputSchema) {
@@ -173,11 +186,13 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
   return arrow::RecordBatch::Make(outputSchema, written, std::move(arrays));
 }
 
-/// Runs `unit` over every chunk, `threads` of them at once. The chunks are
-/// independent, so this is the whole of the parallelism: nothing is shared,
-/// and each call writes only its own output buffers.
+/// Runs `runner` over every chunk, `threads` of them at once. The chunks
+/// are independent, so on the CPU this is the whole of the parallelism:
+/// nothing is shared, and each call writes only its own output buffers.
+/// A GPU runner is called with one thread, because its parallelism is
+/// within a chunk rather than across them.
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
-runChunks(ExecutionUnitFn unit, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
+runChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
           const std::shared_ptr<arrow::Schema> &outputSchema, unsigned threads) {
   unsigned workers = std::max(1u, std::min<unsigned>(threads, chunks.size()));
   llvm::DefaultThreadPool pool(llvm::hardware_concurrency(workers));
@@ -186,7 +201,7 @@ runChunks(ExecutionUnitFn unit, ArrayRef<std::shared_ptr<arrow::RecordBatch>> ch
   std::vector<std::shared_future<ChunkResult>> pending;
   pending.reserve(chunks.size());
   for (const std::shared_ptr<arrow::RecordBatch> &chunk : chunks)
-    pending.push_back(pool.async([&, chunk] { return runChunk(unit, *chunk, outputSchema); }));
+    pending.push_back(pool.async([&, chunk] { return runner(*chunk, outputSchema); }));
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> results;
   results.reserve(chunks.size());
@@ -358,7 +373,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
                                       << " target: " << unavailableBecause(options.target);
 
-  if (options.target != Target::Cpu)
+  if (options.target == Target::Cudf)
     return emitError(module.getLoc())
            << "the " << targetName(options.target) << " target is not wired up to run plans yet";
 
@@ -395,13 +410,74 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   }
 
   Location loc = module.getLoc();
-  FailureOr<std::unique_ptr<JitEngine>> engine = JitEngine::compile(module);
-  if (failed(engine))
-    return failure();
+
+  // Compiling is where the targets part company, and the only place they
+  // do: what comes back either way is something that runs one unit over
+  // one chunk, and everything below works in those terms.
+  std::function<FailureOr<ChunkRunner>(unsigned index, bool aggregates)> unitRunner;
+  std::unique_ptr<JitEngine> engine;
+#if MELD_ENABLE_CUDA
+  std::unique_ptr<CudaDevice> device;
+#endif
+
+  if (options.target == Target::Cpu) {
+    FailureOr<std::unique_ptr<JitEngine>> compiled = JitEngine::compile(module);
+    if (failed(compiled))
+      return failure();
+    engine = std::move(*compiled);
+
+    unitRunner = [&engine](unsigned index, bool) -> FailureOr<ChunkRunner> {
+      FailureOr<ExecutionUnitFn> unit = engine->lookupUnit(index);
+      if (failed(unit))
+        return failure();
+      return ChunkRunner([unit = *unit](const arrow::RecordBatch &chunk,
+                                        const std::shared_ptr<arrow::Schema> &schema) {
+        return runChunk(unit, chunk, schema);
+      });
+    };
+  } else {
+#if MELD_ENABLE_CUDA
+    arrow::Result<std::unique_ptr<CudaDevice>> opened = CudaDevice::open();
+    if (!opened.ok())
+      return emitError(loc) << opened.status().message();
+    device = std::move(*opened);
+
+    // Compiled for the card that is actually here, rather than for the
+    // floor every card can load: the driver would assemble either, but
+    // there is no reason to hide the card's own instructions from it.
+    FailureOr<std::string> ptx = compileToPtx(module, device->architecture());
+    if (failed(ptx))
+      return failure();
+    if (arrow::Status status = device->load(*ptx); !status.ok())
+      return emitError(loc) << status.message();
+
+    LaunchShape requested{options.blockSize, options.gridSize};
+    unitRunner = [&device, requested](unsigned index, bool aggregates) -> FailureOr<ChunkRunner> {
+      std::string name = executionUnitPrefix + std::to_string(index);
+
+      return ChunkRunner(
+          [&device, requested, name, aggregates](const arrow::RecordBatch &chunk,
+                                                 const std::shared_ptr<arrow::Schema> &schema) {
+            int64_t rows = chunk.num_rows();
+            LaunchShape shape = requested.resolve(rows);
+            // A lane that aggregates leaves one row and a lane with no rows
+            // leaves none, so there are as many rows as the smaller of the
+            // two. Anything else passes rows through at most.
+            int64_t capacity = aggregates ? std::min<int64_t>(shape.lanes(), rows) : rows;
+            return device->run(name, chunk, schema, std::max<int64_t>(capacity, 1), shape);
+          });
+    };
+#else
+    llvm_unreachable("an unavailable target was reported as available");
+#endif
+  }
+
+  // A GPU's lanes are its parallelism, so its chunks go one at a time.
+  unsigned chunkThreads = options.target == Target::Cpu ? options.threads : 1;
 
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
-    FailureOr<ExecutionUnitFn> unit = (*engine)->lookupUnit(index);
+    FailureOr<ChunkRunner> unit = unitRunner(index, !shape.measures.empty());
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
 
@@ -419,14 +495,15 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
                             << "' in chunks: " << chunks.status().message();
 
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
-        runChunks(*unit, *chunks, shape.outputSchema, options.threads);
+        runChunks(*unit, *chunks, shape.outputSchema, chunkThreads);
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
     if (!shape.measures.empty()) {
-      // Each chunk left one row of running totals behind, which is what kept
-      // them independent. Folding those rows is the rest of the aggregate,
-      // and small enough to do here: there is one row per chunk.
+      // Each chunk left rows of running totals behind, which is what kept
+      // them independent: one row per CPU chunk, one per GPU lane that had
+      // rows. Folding them is the rest of the aggregate, and small enough
+      // to do here.
       arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
           combinePartials(*results, shape.measures, shape.outputSchema);
       if (!combined.ok())

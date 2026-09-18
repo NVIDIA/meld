@@ -384,6 +384,35 @@ void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
   Type i8 = builder_.getI8Type();
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
 
+  // Setting a bit is a read and a write of the byte around it, and on a
+  // GPU the other bits of that byte belong to other lanes: eight rows to
+  // a byte, written by eight lanes at once, of which seven would lose
+  // their bit. So the device sets it in one indivisible step instead, on
+  // the 32-bit word containing it, which is the smallest an NVIDIA card
+  // will do atomically.
+  //
+  // Word and bit are worked out the way Arrow lays a bitmap out, which
+  // reads a word the same way on any machine Meld targets: both are
+  // little-endian, so bit `i` of the buffer is bit `i % 32` of word
+  // `i / 32`.
+  if (onGpu()) {
+    Type i32 = builder_.getI32Type();
+    Value wordIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(5));
+    Value wordPointer =
+        builder_.create<LLVM::GEPOp>(loc_, pointer, i32, bitmap, ValueRange{asOffset(wordIndex)});
+
+    Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(31));
+    Value shift = builder_.create<arith::IndexCastOp>(loc_, i32, bitIndex);
+    Value mask = builder_.create<arith::ShLIOp>(
+        loc_, builder_.create<arith::ConstantIntOp>(loc_, i32, 1), shift);
+    Value bits = builder_.create<arith::SelectOp>(
+        loc_, value, mask, builder_.create<arith::ConstantIntOp>(loc_, i32, 0));
+
+    builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
+                                       LLVM::AtomicOrdering::monotonic);
+    return;
+  }
+
   Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
   Value bytePointer =
       builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap, ValueRange{asOffset(byteIndex)});
@@ -1118,6 +1147,21 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   }
 
   if (aggregateOp_) {
+    if (!onGpu()) {
+      storeAggregate(forOp.getResults());
+      return success();
+    }
+
+    // A lane with no rows to its name has nothing to contribute and says
+    // so by writing nothing, which is also what keeps the number of rows
+    // of running totals down to the number of rows there were. It is only
+    // sound because the empty running value is the identity of every
+    // combination: a sum of nothing adds nothing, a count of nothing
+    // counts nothing.
+    Value hasRows = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::slt, lower, upper);
+    auto ifOp = builder_.create<scf::IfOp>(loc_, hasRows);
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
     storeAggregate(forOp.getResults());
     return success();
   }

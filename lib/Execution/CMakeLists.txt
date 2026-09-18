@@ -15,8 +15,16 @@ if(MELD_ENABLE_NVPTX)
     MLIRNVVMToLLVMIRTranslation)
 endif()
 
+if(MELD_ENABLE_CUDA)
+  list(APPEND MELD_EXECUTION_SOURCES CudaDevice.cpp)
+endif()
+
 add_mlir_library(MLIRMeldExecution
   ${MELD_EXECUTION_SOURCES}
+
+  # Which files are here depends on what the build can reach, and LLVM's
+  # rules otherwise insist that every file in a directory is built.
+  PARTIAL_SOURCES_INTENDED
 
   LINK_LIBS PUBLIC
   ${MELD_EXECUTION_LIBS}
@@ -39,4 +47,10 @@ add_mlir_library(MLIRMeldExecution
 if(MELD_ENABLE_NVPTX)
   llvm_update_compile_flags(MLIRMeldExecution)
   target_link_libraries(MLIRMeldExecution PUBLIC ${MELD_NVPTX_LIBS})
+endif()
+
+if(MELD_ENABLE_CUDA)
+  target_include_directories(MLIRMeldExecution SYSTEM
+    PRIVATE ${MELD_CUDA_INCLUDE_DIR})
+  target_link_libraries(MLIRMeldExecution PUBLIC ${MELD_CUDA_DRIVER_LIBRARY})
 endif()
