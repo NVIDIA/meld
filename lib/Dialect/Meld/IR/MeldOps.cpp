@@ -165,6 +165,112 @@ LogicalResult NamedTableOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// Relational operations with an expression region
+//===----------------------------------------------------------------------===//
+//
+// An expression region's block takes one argument per field of its input, so
+// the input's relation type is exactly the relation of those argument types.
+// Parsing derives the operand's type from them rather than having the schema
+// appear a second time, which on a table as wide as lineitem is the
+// difference between a readable operation and an unreadable one. Each
+// operation's verifier keeps the two in step for IR built programmatically,
+// so printing a verified operation always parses back to the same thing.
+
+/// Parses `%input attributes {...} { ^bb0(%f0: T0, ...): ... }`, resolving
+/// `%input` against the relation of the region's block argument types.
+static ParseResult parseInputAndRegion(OpAsmParser &parser, OperationState &state,
+                                       RelationType &inputType) {
+  OpAsmParser::UnresolvedOperand input;
+  if (parser.parseOperand(input) || parser.parseOptionalAttrDictWithKeyword(state.attributes))
+    return failure();
+
+  Region *region = state.addRegion();
+  SMLoc regionLoc = parser.getCurrentLocation();
+  if (parser.parseRegion(*region))
+    return failure();
+  if (region->empty())
+    return parser.emitError(regionLoc)
+           << "expected a region with one block, taking one argument per "
+              "field of the input";
+
+  SmallVector<Type> fieldTypes(region->front().getArgumentTypes());
+  inputType =
+      parser.getChecked<RelationType>(regionLoc, parser.getContext(), ArrayRef<Type>(fieldTypes));
+  if (!inputType)
+    return failure();
+  return parser.resolveOperand(input, inputType, state.operands);
+}
+
+static void printInputAndRegion(OpAsmPrinter &printer, Operation *op, Value input, Region &region) {
+  printer << ' ' << input;
+  printer.printOptionalAttrDictWithKeyword(op->getAttrs());
+  printer << ' ';
+  printer.printRegion(region);
+}
+
+/// Checks that `block` takes one argument per field of `relationType`, which
+/// is what makes a field reference a use of argument `i`.
+static LogicalResult verifyFieldArguments(Operation *op, Block &block, RelationType relationType) {
+  ArrayRef<Type> fieldTypes = relationType.getFieldTypes();
+  if (block.getNumArguments() != fieldTypes.size())
+    return op->emitOpError() << "expected the region to take one argument per field of the "
+                                "input, got "
+                             << counted(block.getNumArguments(), "argument") << " for "
+                             << counted(fieldTypes.size(), "field");
+
+  for (auto [position, fieldType] : llvm::enumerate(fieldTypes)) {
+    Type argumentType = block.getArgument(position).getType();
+    if (argumentType != fieldType)
+      return op->emitOpError() << "expected region argument " << position << " to have the type "
+                               << "of the input's field " << position << ", " << fieldType
+                               << ", got " << argumentType;
+  }
+  return success();
+}
+
+/// Whether `type` is what a condition may be: `i1`, optionally nullable.
+static bool isConditionType(Type type) {
+  if (auto nullableType = dyn_cast<NullableType>(type))
+    type = nullableType.getValueType();
+  auto intType = dyn_cast<IntegerType>(type);
+  return intType && intType.getWidth() == 1;
+}
+
+//===----------------------------------------------------------------------===//
+// FilterOp
+//===----------------------------------------------------------------------===//
+
+ParseResult FilterOp::parse(OpAsmParser &parser, OperationState &state) {
+  RelationType inputType;
+  if (parseInputAndRegion(parser, state, inputType))
+    return failure();
+  // A filter drops rows, not fields, so its result is its input.
+  state.addTypes(inputType);
+  return success();
+}
+
+void FilterOp::print(OpAsmPrinter &printer) {
+  printInputAndRegion(printer, *this, getInput(), getCondition());
+}
+
+LogicalResult FilterOp::verify() {
+  Block &block = getCondition().front();
+  if (failed(verifyFieldArguments(*this, block, getInput().getType())))
+    return failure();
+
+  auto yieldOp = cast<YieldOp>(block.getTerminator());
+  if (yieldOp.getValues().size() != 1)
+    return yieldOp.emitOpError() << "expected a filter to yield exactly one condition, got "
+                                 << counted(yieldOp.getValues().size(), "value");
+
+  Type conditionType = yieldOp.getValues().front().getType();
+  if (!isConditionType(conditionType))
+    return yieldOp.emitOpError() << "expected a condition of type i1 or !meld.nullable<i1>, got "
+                                 << conditionType;
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 

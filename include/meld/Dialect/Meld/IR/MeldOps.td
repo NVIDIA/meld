@@ -16,6 +16,7 @@ include "mlir/IR/BuiltinAttributeInterfaces.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 class Meld_Op<string mnemonic, list<Trait> traits = []>
@@ -191,6 +192,43 @@ def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
     $table `columns` $columns attr-dict `:` qualified(type($result))
   }];
 
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.filter
+//===----------------------------------------------------------------------===//
+
+def Meld_FilterOp : Meld_Op<"filter", [
+    Pure, SameOperandsAndResultType,
+    SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "the rows whose condition holds";
+  let description = [{
+    Substrait's `FilterRel`. The region's block takes one argument per field
+    of the input and yields the condition. A row is kept when the condition
+    is true, so a NULL condition drops the row.
+
+    The input's type is not written after the region: it is the relation of
+    the block argument types, which are already there. The result type is the
+    input type, because a filter drops rows and not fields.
+
+    ```mlir
+    %selected = meld.filter %lineitem {
+    ^bb0(%quantity: !meld.nullable<f64>, %price: f64,
+         %discount: !meld.nullable<f64>, %ship: !meld.date):
+      %keep = meld.call @and(%quantity, %ship) : !meld.nullable<i1>
+      meld.yield %keep : !meld.nullable<i1>
+    }
+    ```
+  }];
+
+  let arguments = (ins Meld_RelationType:$input);
+
+  let results = (outs Meld_RelationType:$result);
+
+  let regions = (region SizedRegion<1>:$condition);
+
+  let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 }
 
