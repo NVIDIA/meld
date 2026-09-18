@@ -14,6 +14,16 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
+# Arrow is the format Meld reads and writes: the runtime hands the compiled
+# code Arrow buffers, and hands back buffers that are valid Arrow again.
+#
+# Arrow comes first because both it and LLVM import zstd's CMake targets, and
+# the two disagree about which of them to define. Whichever runs second finds
+# some of the set already there and refuses to continue, and only Arrow's
+# order leaves a set LLVM is content with.
+find_package(Arrow REQUIRED CONFIG)
+message(STATUS "Using ArrowConfig.cmake in ${Arrow_DIR}")
+
 find_package(MLIR REQUIRED CONFIG)
 message(STATUS "Using MLIRConfig.cmake in ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in ${LLVM_DIR}")

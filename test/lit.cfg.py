@@ -18,7 +18,9 @@ config.test_exec_root = os.path.join(config.meld_obj_root, "test")
 llvm_config.use_default_substitutions()
 
 # Keep generated output out of the source tree, and out of test discovery.
-config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py"]
+# Inputs holds the data files execution tests read, which are not tests.
+config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py", "Inputs"]
 
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["meld-opt"], [config.meld_tools_dir])
+llvm_config.add_tool_substitutions(["meld-opt", "meld-run"],
+                                   [config.meld_tools_dir])

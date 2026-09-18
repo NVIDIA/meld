@@ -33,6 +33,6 @@ configure_lit_site_cfg(
 
 add_lit_testsuite(check-meld "Running the Meld regression tests"
   ${CMAKE_CURRENT_BINARY_DIR}
-  DEPENDS meld-opt
+  DEPENDS meld-opt meld-run
   )
 set_target_properties(check-meld PROPERTIES FOLDER "Tests")
