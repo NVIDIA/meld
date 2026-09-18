@@ -9,8 +9,7 @@ plans run on cuDF; [CUDF-DIALECT-PLAN.md.md](./CUDF-DIALECT-PLAN.md) tracks the 
 
 ## Status
 
-Early. The `meld` dialect is registered but has no types or operations yet, and nothing executes a
-plan.
+Early. The `meld` dialect has its types but no operations yet, and nothing executes a plan.
 
 ## Building
 

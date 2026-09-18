@@ -1,0 +1,6 @@
+# LLVM's style, because this is an out-of-tree MLIR project and its headers,
+# naming and idioms are LLVM's. The column limit is wider than LLVM's 80 so
+# that the SPDX header fits on one line and MLIR's builder calls need fewer
+# continuations.
+BasedOnStyle: LLVM
+ColumnLimit: 100

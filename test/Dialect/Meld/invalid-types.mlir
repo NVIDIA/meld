@@ -1,0 +1,47 @@
+// RUN: meld-opt --split-input-file --verify-diagnostics %s
+
+// Nullability is part of the type, so it cannot be applied twice.
+// expected-error @+1 {{expected a scalar type to make nullable, got '!meld.nullable<f64>'}}
+module attributes {meld.probe = !meld.nullable<!meld.nullable<f64>>} {}
+
+// -----
+
+// A row is not a scalar, and its fields carry their own nullability.
+// expected-error @+1 {{expected a scalar type to make nullable, got '!meld.row<i32>'}}
+module attributes {meld.probe = !meld.nullable<!meld.row<i32>>} {}
+
+// -----
+
+// Integer widths Substrait has no spelling for mean nothing to a backend.
+// expected-error @+1 {{expected a scalar type to make nullable, got 'i7'}}
+module attributes {meld.probe = !meld.nullable<i7>} {}
+
+// -----
+
+// Substrait's integers are signless; a sign carried by the type would be a
+// second place for it to live, beside the function signature.
+// expected-error @+1 {{expected a scalar type to make nullable, got 'si32'}}
+module attributes {meld.probe = !meld.nullable<si32>} {}
+
+// -----
+
+// expected-error @+1 {{expected a scalar type to make nullable, got 'f16'}}
+module attributes {meld.probe = !meld.nullable<f16>} {}
+
+// -----
+
+// A relation is not a field: nesting one would make a field reference
+// ambiguous.
+// expected-error @+1 {{field 0 must be a scalar type, optionally nullable, got '!meld.relation<i32>'}}
+module attributes {meld.probe = !meld.row<!meld.relation<i32>>} {}
+
+// -----
+
+// expected-error @+1 {{field 1 must be a scalar type, optionally nullable, got '!meld.row<i32>'}}
+module attributes {meld.probe = !meld.relation<i32, !meld.row<i32>>} {}
+
+// -----
+
+// expected-error @+2 {{expected ::mlir::meld::TimeUnit to be one of: s, ms, us, ns}}
+// expected-error @+1 {{failed to parse Meld_TimestampType parameter 'unit'}}
+module attributes {meld.probe = !meld.timestamp<ps>} {}

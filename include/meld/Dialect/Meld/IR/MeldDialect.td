@@ -36,6 +36,12 @@ def Meld_Dialect : Dialect {
       executes, so that the partition is visible, serializable, and can be
       pinned by hand.
   }];
+
+  let useDefaultTypePrinterParser = 1;
+
+  let extraClassDeclaration = [{
+    void registerTypes();
+  }];
 }
 
 #endif // MELD_DIALECT_MELD_IR_MELDDIALECT_TD

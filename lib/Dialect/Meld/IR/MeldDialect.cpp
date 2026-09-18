@@ -8,9 +8,11 @@
 
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 
+#include "meld/Dialect/Meld/IR/MeldTypes.h"
+
 using namespace mlir;
 using namespace mlir::meld;
 
 #include "meld/Dialect/Meld/IR/MeldDialect.cpp.inc"
 
-void MeldDialect::initialize() {}
+void MeldDialect::initialize() { registerTypes(); }

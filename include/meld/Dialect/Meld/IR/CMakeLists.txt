@@ -1,4 +1,14 @@
+set(LLVM_TARGET_DEFINITIONS MeldEnums.td)
+mlir_tablegen(MeldEnums.h.inc -gen-enum-decls)
+mlir_tablegen(MeldEnums.cpp.inc -gen-enum-defs)
+add_public_tablegen_target(MLIRMeldEnumsIncGen)
+
 set(LLVM_TARGET_DEFINITIONS MeldDialect.td)
 mlir_tablegen(MeldDialect.h.inc -gen-dialect-decls -dialect=meld)
 mlir_tablegen(MeldDialect.cpp.inc -gen-dialect-defs -dialect=meld)
 add_public_tablegen_target(MLIRMeldDialectIncGen)
+
+set(LLVM_TARGET_DEFINITIONS MeldTypes.td)
+mlir_tablegen(MeldTypes.h.inc -gen-typedef-decls -typedefs-dialect=meld)
+mlir_tablegen(MeldTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=meld)
+add_public_tablegen_target(MLIRMeldTypesIncGen)
