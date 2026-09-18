@@ -11,4 +11,6 @@ add_mlir_library(MLIRMeldDialect
 
   LINK_LIBS PUBLIC
   MLIRIR
+  MLIRControlFlowInterfaces
+  MLIRSideEffectInterfaces
   )

@@ -25,10 +25,18 @@ meld.plan version "0..1" {}
 
 // -----
 
-// A plan holds declarations, not arbitrary operations.
+// A plan holds declarations and roots, not arbitrary operations.
 meld.plan version "0.99.0" {
-  // expected-error @+1 {{'meld.plan' op is not a declaration, so it cannot appear directly in a meld.plan}}
+  // expected-error @+1 {{'meld.plan' op is not a declaration or a root, so it cannot appear directly in a meld.plan}}
   meld.plan version "0.99.0" {}
+}
+
+// -----
+
+// A relation has to be inside a root to be part of the plan's output.
+meld.plan version "0.99.0" {
+  // expected-error @+1 {{'meld.named_table' op is not a declaration or a root, so it cannot appear directly in a meld.plan}}
+  %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
 }
 
 // -----

@@ -11,8 +11,16 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
 
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+
 using namespace mlir;
 using namespace mlir::meld;
+
+/// Formats a count with its noun, as "1 field" or "2 fields".
+static std::string counted(size_t count, StringRef noun) {
+  return (Twine(count) + " " + noun + (count == 1 ? "" : "s")).str();
+}
 
 //===----------------------------------------------------------------------===//
 // The version directive
@@ -67,9 +75,9 @@ static void printVersion(OpAsmPrinter &printer, Operation *, IntegerAttr major, 
 
 LogicalResult PlanOp::verify() {
   for (Operation &op : getBodyBlock())
-    if (!isa<ExtensionUrnOp, FunctionOp>(op))
-      return op.emitOpError() << "is not a declaration, so it cannot appear directly in a "
-                                 "meld.plan";
+    if (!isa<ExtensionUrnOp, FunctionOp, RootOp>(op))
+      return op.emitOpError() << "is not a declaration or a root, so it cannot appear directly "
+                                 "in a meld.plan";
   return success();
 }
 
@@ -96,6 +104,63 @@ LogicalResult FunctionOp::verify() {
 LogicalResult FunctionOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (!symbolTable.lookupNearestSymbolFrom<ExtensionUrnOp>(*this, getUrnAttr()))
     return emitOpError() << "'" << getUrn() << "' does not name a meld.extension_urn";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// RootOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult RootOp::verify() {
+  auto yieldOp = cast<YieldOp>(getBody().front().getTerminator());
+  if (yieldOp.getValues().size() != 1)
+    return yieldOp.emitOpError() << "expected a root to yield exactly one relation, got "
+                                 << counted(yieldOp.getValues().size(), "value");
+
+  Type yieldedType = yieldOp.getValues().front().getType();
+  auto relationType = dyn_cast<RelationType>(yieldedType);
+  if (!relationType)
+    return yieldOp.emitOpError() << "expected a root to yield a relation, got " << yieldedType;
+
+  // Substrait's root names the fields of the relation it wraps, one name per
+  // field. Nested types, whose names Substrait flattens into this same list,
+  // are not in the dialect yet, so the two counts are simply equal.
+  size_t fieldCount = relationType.getFieldTypes().size();
+  if (getNames().size() != fieldCount)
+    return emitOpError() << "expected one name per field of the yielded "
+                            "relation, got "
+                         << counted(getNames().size(), "name") << " for "
+                         << counted(fieldCount, "field");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// NamedTableOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult NamedTableOp::verify() {
+  if (getTable().empty())
+    return emitOpError() << "expected a table name of at least one part";
+  for (auto [position, part] : llvm::enumerate(getTable().getAsRange<StringAttr>()))
+    if (part.empty())
+      return emitOpError() << "expected part " << position << " of the table name to be non-empty";
+
+  DenseSet<StringRef> seen;
+  for (auto [position, column] : llvm::enumerate(getColumns().getAsRange<StringAttr>())) {
+    if (column.empty())
+      return emitOpError() << "expected column " << position << " to have a non-empty name";
+    if (!seen.insert(column.getValue()).second)
+      return emitOpError() << "column '" << column.getValue()
+                           << "' is named twice, so a reference to it by name "
+                              "would be ambiguous";
+  }
+
+  size_t fieldCount = getResult().getType().getFieldTypes().size();
+  if (getColumns().size() != fieldCount)
+    return emitOpError() << "expected one column name per field of the result, "
+                            "got "
+                         << counted(getColumns().size(), "name") << " for "
+                         << counted(fieldCount, "field");
   return success();
 }
 

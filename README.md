@@ -9,8 +9,8 @@ plans run on cuDF; [CUDF-DIALECT-PLAN.md.md](./CUDF-DIALECT-PLAN.md) tracks the 
 
 ## Status
 
-Early. The `meld` dialect has its types, and the operations for a plan and its declarations. No
-relational operations yet, and nothing executes a plan.
+Early. The `meld` dialect has its types, a plan with its declarations and roots, and a logical
+scan. No expressions or other relational operations yet, and nothing executes a plan.
 
 ## Building
 

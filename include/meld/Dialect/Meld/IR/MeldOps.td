@@ -14,6 +14,8 @@ include "meld/Dialect/Meld/IR/MeldTypes.td"
 
 include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
+include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 class Meld_Op<string mnemonic, list<Trait> traits = []>
     : Op<Meld_Dialect, mnemonic, traits>;
@@ -28,10 +30,10 @@ def Meld_VersionNumber : ConfinedAttr<I32Attr, [IntNonNegative]>;
 def Meld_PlanOp : Meld_Op<"plan", [
     IsolatedFromAbove, NoRegionArguments, NoTerminator, SingleBlock,
     SymbolTable]> {
-  let summary = "A plan: its declarations, and later its roots";
+  let summary = "A plan: its function declarations and its roots";
   let description = [{
-    Substrait's `Plan`. The body holds the plan's extension declarations, and
-    will hold its roots once there is a relation to root.
+    Substrait's `Plan`. The body holds the plan's extension declarations and
+    its roots, and nothing else.
 
     Substrait identifies a URN or a function by a numeric anchor. Here the
     declarations are symbols instead, so that a reference is checked by
@@ -42,6 +44,7 @@ def Meld_PlanOp : Meld_Op<"plan", [
     meld.plan version "0.99.0" {
       meld.extension_urn @comparison "extension:io.substrait:functions_comparison"
       meld.function @lt in @comparison "lt:fp64_fp64"
+      meld.root names ["revenue"] { ... }
     }
     ```
   }];
@@ -116,6 +119,107 @@ def Meld_FunctionOp : Meld_Op<"function", [
   let assemblyFormat = "$sym_name `in` $urn $name attr-dict";
 
   let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.root
+//===----------------------------------------------------------------------===//
+
+def Meld_RootOp : Meld_Op<"root", [
+    HasParent<"PlanOp">, NoRegionArguments,
+    SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "A root relation, and the names of its output fields";
+  let description = [{
+    Substrait's `PlanRel.root`: a relation the plan produces, together with
+    the names its fields are known by. The body yields exactly one relation,
+    and `names` gives one name per field of it.
+
+    ```mlir
+    meld.root names ["revenue"] {
+      %lineitem = meld.named_table ["tpch", "lineitem"] columns ["l_discount"]
+          : !meld.relation<!meld.nullable<f64>>
+      meld.yield %lineitem : !meld.relation<!meld.nullable<f64>>
+    }
+    ```
+  }];
+
+  let arguments = (ins StrArrayAttr:$names);
+
+  let regions = (region SizedRegion<1>:$body);
+
+  let assemblyFormat = "`names` $names attr-dict-with-keyword $body";
+
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.named_table
+//===----------------------------------------------------------------------===//
+
+def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
+  let summary = "Read named columns of a named table";
+  let description = [{
+    Substrait's `ReadRel` over a `NamedTable`. The scan is logical: it names
+    the table and the columns wanted, and the result type gives those
+    columns' types. It says nothing about which connector serves the table,
+    how it is split, or where the data lands; a backend's lowering attaches
+    all of that.
+
+    `table` is the table's name, in as many parts as the catalog needs, and
+    `columns` names the columns read, which stand for Substrait's
+    `base_schema` together with its projection.
+
+    ```mlir
+    %lineitem = meld.named_table ["tpch", "lineitem"]
+        columns ["l_quantity", "l_extendedprice", "l_discount", "l_shipdate"]
+        : !meld.relation<!meld.nullable<f64>, f64, !meld.nullable<f64>,
+                         !meld.date>
+    ```
+
+    Filters pushed into the scan are not in the dialect yet; they arrive with
+    the expression operations.
+  }];
+
+  let arguments = (ins StrArrayAttr:$table, StrArrayAttr:$columns);
+
+  let results = (outs Meld_RelationType:$result);
+
+  // Qualified, so that the result prints as `!meld.relation<...>` rather than
+  // with the mnemonic stripped because the constraint names one type.
+  let assemblyFormat = [{
+    $table `columns` $columns attr-dict `:` qualified(type($result))
+  }];
+
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.yield
+//===----------------------------------------------------------------------===//
+
+def Meld_YieldOp : Meld_Op<"yield", [Pure, ReturnLike, Terminator]> {
+  let summary = "The result of a region";
+  let description = [{
+    Terminates a region of the dialect: the relation a root or a fragment
+    produces, the condition a filter tests, or the row a projection builds.
+    Some regions yield nothing, such as the grouping keys of an aggregate
+    with no keys, so the operand list may be empty.
+
+    What a region must yield is checked by the operation owning it, not here.
+
+    ```mlir
+    meld.yield %revenue : !meld.relation<!meld.nullable<f64>>
+    meld.yield
+    ```
+  }];
+
+  let arguments = (ins Variadic<AnyType>:$values);
+
+  let assemblyFormat = "($values^ `:` type($values))? attr-dict";
+
+  let builders = [OpBuilder<(ins), [{
+    build($_builder, $_state, ::mlir::ValueRange());
+  }]>];
 }
 
 #endif // MELD_DIALECT_MELD_IR_MELDOPS_TD
