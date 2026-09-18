@@ -9,7 +9,8 @@ plans run on cuDF; [CUDF-DIALECT-PLAN.md.md](./CUDF-DIALECT-PLAN.md) tracks the 
 
 ## Status
 
-Early. The build is scaffolding only; nothing executes a plan yet.
+Early. The `meld` dialect is registered but has no types or operations yet, and nothing executes a
+plan.
 
 ## Building
 
@@ -25,6 +26,15 @@ cmake --build build
 
 `MLIR_DIR` locates `MLIRConfig.cmake`, which in turn locates the matching LLVM. Any LLVM 21
 installation works; adjust the path to match.
+
+## Testing
+
+```bash
+cmake --build build --target check-meld
+```
+
+The tests are lit and FileCheck tests under [test/](./test), driven by the `lit` from the same LLVM
+installation.
 
 ## Licence
 

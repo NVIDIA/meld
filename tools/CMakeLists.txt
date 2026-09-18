@@ -1,1 +1,1 @@
-# Populated as the dialect lands.
+add_subdirectory(meld-opt)
