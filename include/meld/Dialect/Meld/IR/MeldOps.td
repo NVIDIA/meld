@@ -423,6 +423,95 @@ def Meld_CastOp : Meld_Op<"cast", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
+// meld.measure
+//===----------------------------------------------------------------------===//
+
+def Meld_MeasureOp : Meld_Op<"measure", [
+    Pure, DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "an aggregate function call";
+  let description = [{
+    Substrait's `AggregateFunction`. The callee names a `meld.function` and
+    is left unresolved, exactly as `meld.call`'s is, and `options` carry the
+    same preference lists.
+
+    The invocation says which of a group's rows the function sees, and is
+    always written. Substrait's default, `UNSPECIFIED`, means `ALL`, but
+    whether duplicates are counted changes the answer, and a reader should
+    not have to know the default to know which answer this is.
+
+    A measure may only stand directly in the `measures` region of a
+    `meld.aggregate`, and its arguments may not themselves be measures: an
+    aggregate of an aggregate is a second aggregation, which is a second
+    `meld.aggregate`.
+
+    ```mlir
+    %revenue = meld.measure all @sum(%value)
+        : (!meld.nullable<f64>) -> !meld.nullable<f64>
+    %customers = meld.measure distinct @count(%custkey) : (i64) -> i64
+    ```
+  }];
+
+  let arguments = (ins
+    Meld_AggregateInvocationAttr:$invocation,
+    FlatSymbolRefAttr:$callee,
+    Variadic<Meld_FieldType>:$arguments,
+    OptionalAttr<DictionaryAttr>:$options);
+
+  let results = (outs Meld_FieldType:$result);
+
+  let assemblyFormat = [{
+    custom<AggregateInvocation>($invocation) $callee `(` $arguments `)`
+    (`options` $options^)? attr-dict `:` functional-type($arguments, $result)
+  }];
+
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.aggregate
+//===----------------------------------------------------------------------===//
+
+def Meld_AggregateOp : Meld_Op<"aggregate", [
+    Pure, SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "the grouping keys and measures of one grouping set";
+  let description = [{
+    Substrait's `AggregateRel`, for a single grouping set. Both regions take
+    one argument per field of the input, as a filter's and a project's do.
+    The `keys` region yields the expressions rows are grouped by, and the
+    `measures` region yields one `meld.measure` result per measure.
+
+    The output is the keys followed by the measures, which is the order
+    Substrait emits them in. The result type is written, as a project's is,
+    because reading it off the two regions means splicing them together.
+
+    Grouping sets, and the partial and final phases of a distributed
+    aggregation, are not in the dialect yet; one `meld.aggregate` is one
+    grouping set, computed in one go.
+
+    ```mlir
+    %total = meld.aggregate %revenue keys {
+    ^bb0(%value: !meld.nullable<f64>):
+      meld.yield
+    } measures {
+    ^bb0(%value: !meld.nullable<f64>):
+      %sum = meld.measure all @sum(%value)
+          : (!meld.nullable<f64>) -> !meld.nullable<f64>
+      meld.yield %sum : !meld.nullable<f64>
+    } : !meld.relation<!meld.nullable<f64>>
+    ```
+  }];
+
+  let arguments = (ins Meld_RelationType:$input);
+
+  let results = (outs Meld_RelationType:$result);
+
+  let regions = (region SizedRegion<1>:$keys, SizedRegion<1>:$measures);
+
+  let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // meld.if_then
 //===----------------------------------------------------------------------===//
 

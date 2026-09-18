@@ -36,4 +36,16 @@ def Meld_CastFailureBehavior : I32EnumAttr<"CastFailureBehavior",
   let genSpecializedAttr = 0;
 }
 
+// Substrait's AggregationInvocation, without UNSPECIFIED, which stands for
+// its default of ALL. Whether duplicate rows are counted changes the answer,
+// so it is written rather than left to a default.
+def Meld_AggregateInvocation : I32EnumAttr<"AggregateInvocation",
+    "Which of a group's rows an aggregate function sees", [
+  I32EnumAttrCase<"All", 0, "all">,
+  I32EnumAttrCase<"Distinct", 1, "distinct">,
+]> {
+  let cppNamespace = "::mlir::meld";
+  let genSpecializedAttr = 0;
+}
+
 #endif // MELD_DIALECT_MELD_IR_MELDENUMS_TD

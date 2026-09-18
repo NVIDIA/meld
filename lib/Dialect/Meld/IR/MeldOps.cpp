@@ -318,31 +318,33 @@ LogicalResult ProjectOp::verify() {
 // CallOp
 //===----------------------------------------------------------------------===//
 
-LogicalResult CallOp::verify() {
-  DictionaryAttr options = getOptionsAttr();
+/// Checks the function options of a call or a measure. Substrait's
+/// `FunctionOption` is a name and the preferences for it, in the order they
+/// should be tried, so an option with no preference says nothing.
+static LogicalResult verifyOptions(Operation *op, DictionaryAttr options) {
   if (!options)
     return success();
 
-  // Substrait's FunctionOption is a name and the preferences for it, in the
-  // order they should be tried, so an option with no preference says nothing.
   for (NamedAttribute option : options) {
     auto preferences = dyn_cast<ArrayAttr>(option.getValue());
     if (!preferences)
-      return emitOpError() << "expected option '" << option.getName().getValue()
-                           << "' to be an array of preferences, got " << option.getValue();
+      return op->emitOpError() << "expected option '" << option.getName().getValue()
+                               << "' to be an array of preferences, got " << option.getValue();
     if (preferences.empty())
-      return emitOpError() << "expected option '" << option.getName().getValue()
-                           << "' to state at least one preference";
+      return op->emitOpError() << "expected option '" << option.getName().getValue()
+                               << "' to state at least one preference";
     for (auto [position, preference] : llvm::enumerate(preferences)) {
       auto preferenceAttr = dyn_cast<StringAttr>(preference);
       if (!preferenceAttr || preferenceAttr.empty())
-        return emitOpError() << "expected preference " << position << " of option '"
-                             << option.getName().getValue() << "' to be a non-empty string, got "
-                             << preference;
+        return op->emitOpError() << "expected preference " << position << " of option '"
+                                 << option.getName().getValue()
+                                 << "' to be a non-empty string, got " << preference;
     }
   }
   return success();
 }
+
+LogicalResult CallOp::verify() { return verifyOptions(*this, getOptionsAttr()); }
 
 LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (!symbolTable.lookupNearestSymbolFrom<FunctionOp>(*this, getCalleeAttr()))
@@ -354,19 +356,31 @@ LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 // CastOp
 //===----------------------------------------------------------------------===//
 
-static ParseResult parseCastFailureBehavior(OpAsmParser &parser,
-                                            CastFailureBehaviorAttr &behavior) {
+/// Parses an enumeration written as the bare keyword it was declared with,
+/// rather than as the attribute's standalone spelling, which would repeat
+/// the name of the operation it belongs to. `expected` lists the keywords
+/// for the error, as "'error' or 'return_null'".
+template <typename AttrT, typename SymbolizeFn>
+static ParseResult parseEnumKeyword(OpAsmParser &parser, AttrT &attr, SymbolizeFn symbolize,
+                                    const Twine &expected) {
   SMLoc loc = parser.getCurrentLocation();
   StringRef keyword;
   if (parser.parseKeyword(&keyword))
     return failure();
 
-  std::optional<CastFailureBehavior> value = symbolizeCastFailureBehavior(keyword);
+  auto value = symbolize(keyword);
   if (!value)
-    return parser.emitError(loc) << "expected 'error' or 'return_null', got '" << keyword << "'";
+    return parser.emitError(loc) << "expected " << expected << ", got '" << keyword << "'";
 
-  behavior = CastFailureBehaviorAttr::get(parser.getContext(), *value);
+  attr = AttrT::get(parser.getContext(), *value);
   return success();
+}
+
+static ParseResult parseCastFailureBehavior(OpAsmParser &parser,
+                                            CastFailureBehaviorAttr &behavior) {
+  return parseEnumKeyword(
+      parser, behavior, [](StringRef keyword) { return symbolizeCastFailureBehavior(keyword); },
+      "'error' or 'return_null'");
 }
 
 static void printCastFailureBehavior(OpAsmPrinter &printer, Operation *,
@@ -389,6 +403,127 @@ LogicalResult CastOp::verify() {
   if (getFailure() == CastFailureBehavior::ReturnNull && !resultIsNullable)
     return emitOpError() << "returns NULL on failure, but " << result << " has no NULL to return";
 
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// MeasureOp
+//===----------------------------------------------------------------------===//
+
+static ParseResult parseAggregateInvocation(OpAsmParser &parser,
+                                            AggregateInvocationAttr &invocation) {
+  return parseEnumKeyword(
+      parser, invocation, [](StringRef keyword) { return symbolizeAggregateInvocation(keyword); },
+      "'all' or 'distinct'");
+}
+
+static void printAggregateInvocation(OpAsmPrinter &printer, Operation *,
+                                     AggregateInvocationAttr invocation) {
+  printer << stringifyAggregateInvocation(invocation.getValue());
+}
+
+LogicalResult MeasureOp::verify() {
+  // A measure is one of an aggregate's measures, and the only place an
+  // aggregate function may stand. Anywhere else, including nested inside
+  // another measure's arguments, it would be an aggregation the operation it
+  // sits in does not describe.
+  auto aggregateOp = dyn_cast<AggregateOp>((*this)->getParentOp());
+  if (!aggregateOp || (*this)->getParentRegion() != &aggregateOp.getMeasures())
+    return emitOpError() << "expected to stand directly in the measures region of a "
+                            "meld.aggregate";
+
+  for (auto [position, argument] : llvm::enumerate(getArguments())) {
+    if (argument.getDefiningOp<MeasureOp>())
+      return emitOpError() << "expected argument " << position
+                           << " not to be another measure; an aggregate of an "
+                              "aggregate is a second meld.aggregate";
+  }
+
+  return verifyOptions(*this, getOptionsAttr());
+}
+
+LogicalResult MeasureOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  if (!symbolTable.lookupNearestSymbolFrom<FunctionOp>(*this, getCalleeAttr()))
+    return emitOpError() << "'" << getCallee() << "' does not name a meld.function";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// AggregateOp
+//===----------------------------------------------------------------------===//
+
+ParseResult AggregateOp::parse(OpAsmParser &parser, OperationState &state) {
+  OpAsmParser::UnresolvedOperand input;
+  if (parser.parseOperand(input) || parser.parseOptionalAttrDictWithKeyword(state.attributes) ||
+      parser.parseKeyword("keys"))
+    return failure();
+
+  SMLoc keysLoc = parser.getCurrentLocation();
+  Region *keys = state.addRegion();
+  if (parser.parseRegion(*keys) || parser.parseKeyword("measures") ||
+      parser.parseRegion(*state.addRegion()))
+    return failure();
+  if (keys->empty())
+    return parser.emitError(keysLoc) << "expected a region with one block, taking one argument per "
+                                        "field of the input";
+
+  // The input's schema is the keys region's arguments, as for a filter; the
+  // measures region is checked against it by the verifier.
+  SmallVector<Type> fieldTypes(keys->front().getArgumentTypes());
+  auto inputType =
+      parser.getChecked<RelationType>(keysLoc, parser.getContext(), ArrayRef<Type>(fieldTypes));
+  if (!inputType || parser.resolveOperand(input, inputType, state.operands))
+    return failure();
+
+  Type resultType;
+  if (parser.parseColon() || parser.parseType(resultType))
+    return failure();
+  state.addTypes(resultType);
+  return success();
+}
+
+void AggregateOp::print(OpAsmPrinter &printer) {
+  printer << ' ' << getInput();
+  printer.printOptionalAttrDictWithKeyword((*this)->getAttrs());
+  printer << " keys ";
+  printer.printRegion(getKeys());
+  printer << " measures ";
+  printer.printRegion(getMeasures());
+  printer << " : " << getResult().getType();
+}
+
+LogicalResult AggregateOp::verify() {
+  RelationType inputType = getInput().getType();
+  if (failed(verifyFieldArguments(*this, getKeys().front(), inputType)) ||
+      failed(verifyFieldArguments(*this, getMeasures().front(), inputType)))
+    return failure();
+
+  auto keysYieldOp = cast<YieldOp>(getKeys().front().getTerminator());
+  auto measuresYieldOp = cast<YieldOp>(getMeasures().front().getTerminator());
+
+  // Substrait emits the grouping keys first and then the measures, and so
+  // does the dialect, which is what makes the result the two spliced.
+  SmallVector<Type> expectedFieldTypes(keysYieldOp.getValues().getTypes());
+  llvm::append_range(expectedFieldTypes, measuresYieldOp.getValues().getTypes());
+
+  ArrayRef<Type> resultFieldTypes = getResult().getType().getFieldTypes();
+  if (resultFieldTypes != ArrayRef<Type>(expectedFieldTypes))
+    return emitOpError() << "expected the result to be the "
+                         << counted(keysYieldOp.getValues().size(), "key") << " followed by the "
+                         << counted(measuresYieldOp.getValues().size(), "measure") << ", "
+                         << RelationType::get(getContext(), expectedFieldTypes) << ", got "
+                         << getResult().getType();
+
+  for (auto [position, measure] : llvm::enumerate(measuresYieldOp.getValues())) {
+    if (measure.getDefiningOp<MeasureOp>())
+      continue;
+    InFlightDiagnostic diagnostic = measuresYieldOp.emitOpError()
+                                    << "expected measure " << position
+                                    << " to be the result of a meld.measure, got ";
+    if (Operation *definingOp = measure.getDefiningOp())
+      return diagnostic << "the result of a " << definingOp->getName();
+    return diagnostic << "a field of the input";
+  }
   return success();
 }
 

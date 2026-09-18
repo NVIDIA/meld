@@ -74,7 +74,7 @@ attributes are set.
 | a region's block argument *i* | Field reference by position | `FieldReference` |
 | `meld.literal …` | Literal, or typed NULL | `Literal` |
 | `meld.call @fn(…) options {…}` | Scalar function call | `ScalarFunction` |
-| `meld.measure @fn(…) options {…}` | Aggregate function call, in `measures` only | `AggregateFunction` |
+| `meld.measure <all\|distinct> @fn(…) options {…}` | Aggregate function call, in `measures` only | `AggregateFunction` |
 | `meld.if_then { … } then { … } else { … }` | A condition and a value region per clause, then else; regions keep arms lazy | `IfThen` |
 | `meld.cast %x : T to U failure <error\|return_null>` | Cast with failure behaviour | `Cast` |
 | `meld.fragment<target> (%inputs) { … }` | Relations one backend executes | `ExtensionSingleRel` / `ExtensionMultiRel` |
@@ -152,7 +152,8 @@ TPC-H's full Q6 sums the product: an aggregate with no keys and one measure.
       meld.yield
     } measures {
     ^bb0(%value: !meld.nullable<f64>):
-      %sum = meld.measure @sum(%value) : !meld.nullable<f64>
+      %sum = meld.measure all @sum(%value)
+          : (!meld.nullable<f64>) -> !meld.nullable<f64>
       meld.yield %sum : !meld.nullable<f64>
     } : !meld.relation<!meld.nullable<f64>>
 ```

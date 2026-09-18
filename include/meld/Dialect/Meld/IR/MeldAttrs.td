@@ -23,4 +23,9 @@ def Meld_CastFailureBehaviorAttr
   let assemblyFormat = "`<` $value `>`";
 }
 
+def Meld_AggregateInvocationAttr
+    : EnumAttr<Meld_Dialect, Meld_AggregateInvocation, "invocation"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 #endif // MELD_DIALECT_MELD_IR_MELDATTRS_TD
