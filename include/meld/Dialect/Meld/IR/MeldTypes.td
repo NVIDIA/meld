@@ -80,28 +80,15 @@ def Meld_NullableType : Meld_Type<"Nullable", "nullable"> {
 }
 
 //===----------------------------------------------------------------------===//
-// Rows and relations
+// Relations
 //===----------------------------------------------------------------------===//
-
-def Meld_RowType : Meld_Type<"Row", "row"> {
-  let summary = "One row, by field position";
-  let description = [{
-    The type of the block argument of an expression region: the row that a
-    filter's condition, a projection's output expressions or a join's
-    condition see. Fields are named by position, never by name, which is how
-    Substrait's field references address them.
-
-    ```mlir
-    !meld.row<!meld.nullable<f64>, f64, !meld.date>
-    ```
-  }];
-
-  let parameters = (ins ArrayRefParameter<"::mlir::Type">:$fieldTypes);
-  // Custom, because a row with no fields cannot be parsed by the generated
-  // format for an array parameter.
-  let hasCustomAssemblyFormat = 1;
-  let genVerifyDecl = 1;
-}
+//
+// There is no type for a row. An expression region takes one block argument
+// per field of its input instead, so that a field reference is a use of
+// argument i rather than an operation reading position i out of a row value.
+// MLIR's parser cannot recover an operand's type from its definition, since
+// forward references are legal, so a row-valued operand would have forced
+// every field reference to spell the whole row type again.
 
 def Meld_RelationType : Meld_Type<"Relation", "relation"> {
   let summary = "A relation's output fields, by position";
@@ -116,6 +103,8 @@ def Meld_RelationType : Meld_Type<"Relation", "relation"> {
   }];
 
   let parameters = (ins ArrayRefParameter<"::mlir::Type">:$fieldTypes);
+  // Custom, because a relation with no fields cannot be parsed by the
+  // generated format for an array parameter.
   let hasCustomAssemblyFormat = 1;
   let genVerifyDecl = 1;
 }

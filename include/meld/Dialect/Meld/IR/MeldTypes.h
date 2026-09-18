@@ -25,8 +25,8 @@ namespace mlir::meld {
 /// `!meld.timestamp`.
 bool isScalarType(Type type);
 
-/// Whether `type` can be a field of a row or a relation: a scalar type, or a
-/// nullable one.
+/// Whether `type` can be a field of a relation, and so the type of an
+/// expression over one: a scalar type, or a nullable one.
 bool isFieldType(Type type);
 
 } // namespace mlir::meld

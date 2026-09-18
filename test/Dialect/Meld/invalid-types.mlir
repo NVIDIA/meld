@@ -6,9 +6,9 @@ module attributes {meld.probe = !meld.nullable<!meld.nullable<f64>>} {}
 
 // -----
 
-// A row is not a scalar, and its fields carry their own nullability.
-// expected-error @+1 {{expected a scalar type to make nullable, got '!meld.row<i32>'}}
-module attributes {meld.probe = !meld.nullable<!meld.row<i32>>} {}
+// A relation is not a scalar, and its fields carry their own nullability.
+// expected-error @+1 {{expected a scalar type to make nullable, got '!meld.relation<i32>'}}
+module attributes {meld.probe = !meld.nullable<!meld.relation<i32>>} {}
 
 // -----
 
@@ -33,12 +33,12 @@ module attributes {meld.probe = !meld.nullable<f16>} {}
 // A relation is not a field: nesting one would make a field reference
 // ambiguous.
 // expected-error @+1 {{field 0 must be a scalar type, optionally nullable, got '!meld.relation<i32>'}}
-module attributes {meld.probe = !meld.row<!meld.relation<i32>>} {}
+module attributes {meld.probe = !meld.relation<!meld.relation<i32>>} {}
 
 // -----
 
-// expected-error @+1 {{field 1 must be a scalar type, optionally nullable, got '!meld.row<i32>'}}
-module attributes {meld.probe = !meld.relation<i32, !meld.row<i32>>} {}
+// expected-error @+1 {{field 1 must be a scalar type, optionally nullable, got '!meld.relation<>'}}
+module attributes {meld.probe = !meld.relation<i32, !meld.relation<>>} {}
 
 // -----
 

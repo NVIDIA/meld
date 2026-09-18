@@ -65,7 +65,7 @@ LogicalResult NullableType::verify(function_ref<InFlightDiagnostic()> emitError,
 }
 
 //===----------------------------------------------------------------------===//
-// RowType and RelationType
+// RelationType
 //===----------------------------------------------------------------------===//
 
 /// Parses `<T1, ..., Tn>`, including the empty `<>`.
@@ -83,36 +83,6 @@ static ParseResult parseFieldTypes(AsmParser &parser, SmallVectorImpl<Type> &fie
   return parser.parseGreater();
 }
 
-static void printFieldTypes(AsmPrinter &printer, ArrayRef<Type> fieldTypes) {
-  printer << '<';
-  llvm::interleaveComma(fieldTypes, printer);
-  printer << '>';
-}
-
-static LogicalResult verifyFieldTypes(function_ref<InFlightDiagnostic()> emitError,
-                                      ArrayRef<Type> fieldTypes) {
-  for (auto [position, fieldType] : llvm::enumerate(fieldTypes))
-    if (!isFieldType(fieldType))
-      return emitError() << "field " << position
-                         << " must be a scalar type, optionally nullable, got " << fieldType;
-  return success();
-}
-
-Type RowType::parse(AsmParser &parser) {
-  SMLoc loc = parser.getCurrentLocation();
-  SmallVector<Type> fieldTypes;
-  if (parseFieldTypes(parser, fieldTypes))
-    return {};
-  return parser.getChecked<RowType>(loc, parser.getContext(), fieldTypes);
-}
-
-void RowType::print(AsmPrinter &printer) const { printFieldTypes(printer, getFieldTypes()); }
-
-LogicalResult RowType::verify(function_ref<InFlightDiagnostic()> emitError,
-                              ArrayRef<Type> fieldTypes) {
-  return verifyFieldTypes(emitError, fieldTypes);
-}
-
 Type RelationType::parse(AsmParser &parser) {
   SMLoc loc = parser.getCurrentLocation();
   SmallVector<Type> fieldTypes;
@@ -121,11 +91,19 @@ Type RelationType::parse(AsmParser &parser) {
   return parser.getChecked<RelationType>(loc, parser.getContext(), fieldTypes);
 }
 
-void RelationType::print(AsmPrinter &printer) const { printFieldTypes(printer, getFieldTypes()); }
+void RelationType::print(AsmPrinter &printer) const {
+  printer << '<';
+  llvm::interleaveComma(getFieldTypes(), printer);
+  printer << '>';
+}
 
 LogicalResult RelationType::verify(function_ref<InFlightDiagnostic()> emitError,
                                    ArrayRef<Type> fieldTypes) {
-  return verifyFieldTypes(emitError, fieldTypes);
+  for (auto [position, fieldType] : llvm::enumerate(fieldTypes))
+    if (!isFieldType(fieldType))
+      return emitError() << "field " << position
+                         << " must be a scalar type, optionally nullable, got " << fieldType;
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

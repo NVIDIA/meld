@@ -25,17 +25,9 @@ module @nullable attributes {meld.probe = [
   !meld.nullable<!meld.date>, !meld.nullable<!meld.timestamp<us>>
 ]} {}
 
-// CHECK-LABEL: rows
-module @rows attributes {meld.probe = [
-  // A row with no fields: the key row of an aggregate with no grouping keys.
-  // CHECK-SAME: !meld.row<>
-  !meld.row<>,
-  // CHECK-SAME: !meld.row<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>
-  !meld.row<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>
-]} {}
-
 // CHECK-LABEL: relations
 module @relations attributes {meld.probe = [
+  // A relation with no fields.
   // CHECK-SAME: !meld.relation<>
   !meld.relation<>,
   // CHECK-SAME: !meld.relation<!meld.nullable<f64>>
