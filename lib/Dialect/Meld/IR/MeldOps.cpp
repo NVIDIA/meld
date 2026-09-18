@@ -271,6 +271,50 @@ LogicalResult FilterOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// ProjectOp
+//===----------------------------------------------------------------------===//
+
+ParseResult ProjectOp::parse(OpAsmParser &parser, OperationState &state) {
+  RelationType inputType;
+  if (parseInputAndRegion(parser, state, inputType))
+    return failure();
+
+  // Unlike a filter's, a project's result type is not implied by its input.
+  Type resultType;
+  if (parser.parseColon() || parser.parseType(resultType))
+    return failure();
+  state.addTypes(resultType);
+  return success();
+}
+
+void ProjectOp::print(OpAsmPrinter &printer) {
+  printInputAndRegion(printer, *this, getInput(), getExpressions());
+  printer << " : " << getResult().getType();
+}
+
+LogicalResult ProjectOp::verify() {
+  Block &block = getExpressions().front();
+  if (failed(verifyFieldArguments(*this, block, getInput().getType())))
+    return failure();
+
+  auto yieldOp = cast<YieldOp>(block.getTerminator());
+  ArrayRef<Type> resultFieldTypes = getResult().getType().getFieldTypes();
+  if (yieldOp.getValues().size() != resultFieldTypes.size())
+    return yieldOp.emitOpError() << "expected one value per field of the result, got "
+                                 << counted(yieldOp.getValues().size(), "value") << " for "
+                                 << counted(resultFieldTypes.size(), "field");
+
+  for (auto [position, fieldType] : llvm::enumerate(resultFieldTypes)) {
+    Type yieldedType = yieldOp.getValues()[position].getType();
+    if (yieldedType != fieldType)
+      return yieldOp.emitOpError()
+             << "expected value " << position << " to have the type of the "
+             << "result's field " << position << ", " << fieldType << ", got " << yieldedType;
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 

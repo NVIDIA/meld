@@ -233,6 +233,47 @@ def Meld_FilterOp : Meld_Op<"filter", [
 }
 
 //===----------------------------------------------------------------------===//
+// meld.project
+//===----------------------------------------------------------------------===//
+
+def Meld_ProjectOp : Meld_Op<"project", [
+    Pure, SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "the output row, from expressions over the input";
+  let description = [{
+    Substrait's `ProjectRel`. The region's block takes one argument per field
+    of the input and yields the whole output row, one value per field of the
+    result.
+
+    Substrait's `ProjectRel` appends its expressions to the input's fields and
+    then selects among them with an `emit` mapping. Here the region yields the
+    output directly, so an `emit` mapping folds into the project that
+    precedes it and there is no second place for a field's position to be
+    decided.
+
+    The input's type comes from the block arguments, as in `meld.filter`; the
+    result type is written, because it is not implied by anything else.
+
+    ```mlir
+    %revenue = meld.project %selected {
+    ^bb0(%quantity: !meld.nullable<f64>, %price: f64,
+         %discount: !meld.nullable<f64>, %ship: !meld.date):
+      %product = meld.call @multiply(%price, %discount) : !meld.nullable<f64>
+      meld.yield %product : !meld.nullable<f64>
+    } : !meld.relation<!meld.nullable<f64>>
+    ```
+  }];
+
+  let arguments = (ins Meld_RelationType:$input);
+
+  let results = (outs Meld_RelationType:$result);
+
+  let regions = (region SizedRegion<1>:$expressions);
+
+  let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // Literals
 //===----------------------------------------------------------------------===//
 //
