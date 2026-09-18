@@ -1,0 +1,31 @@
+//===- Config.h.in - What this build of Meld can do -------------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// Generated from the build's configuration. Three kinds of machine have to
+// build Meld and pass its tests: one with no GPU, one with a GPU but no
+// cuDF, and one with both. Each layer below is compiled out when it is not
+// there, so that the difference is caught at build time and reported as a
+// backend the build does not have, rather than as a link error or a crash.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_CONFIG_H
+#define MELD_CONFIG_H
+
+/// Whether plans can be compiled to PTX. This needs only LLVM's NVPTX
+/// target, so a machine with no GPU can still do it, and its tests can still
+/// check what comes out.
+#cmakedefine01 MELD_ENABLE_NVPTX
+
+/// Whether compiled plans can be run on a GPU. This needs the CUDA driver.
+#cmakedefine01 MELD_ENABLE_CUDA
+
+/// Whether relations can be run through cuDF's own kernels.
+#cmakedefine01 MELD_ENABLE_CUDF
+
+#endif // MELD_CONFIG_H

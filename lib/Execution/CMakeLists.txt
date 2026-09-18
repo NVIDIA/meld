@@ -2,6 +2,7 @@ add_mlir_library(MLIRMeldExecution
   ArrowTable.cpp
   JitEngine.cpp
   RunPlan.cpp
+  Target.cpp
 
   LINK_LIBS PUBLIC
   MLIRMeldConversion

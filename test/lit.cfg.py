@@ -24,3 +24,12 @@ config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py", "Inputs"]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 llvm_config.add_tool_substitutions(["meld-opt", "meld-run"],
                                    [config.meld_tools_dir])
+
+# A test that needs a backend this build does not have asks for it with
+# REQUIRES, and is reported unsupported rather than failing.
+if config.meld_enable_nvptx:
+    config.available_features.add("nvptx")
+if config.meld_enable_cuda:
+    config.available_features.add("cuda")
+if config.meld_enable_cudf:
+    config.available_features.add("cudf")

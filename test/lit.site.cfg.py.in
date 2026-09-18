@@ -8,6 +8,13 @@ config.meld_src_root = "@MELD_SOURCE_DIR@"
 config.meld_obj_root = "@MELD_BINARY_DIR@"
 config.meld_tools_dir = lit_config.substitute("@MELD_TOOLS_DIR@")
 
+# What this build can do. A test that needs a backend this build does not
+# have is unsupported rather than failing, so the same tree passes on a
+# machine with no GPU, on one with a GPU but no cuDF, and on one with both.
+config.meld_enable_nvptx = @MELD_ENABLE_NVPTX@
+config.meld_enable_cuda = @MELD_ENABLE_CUDA@
+config.meld_enable_cudf = @MELD_ENABLE_CUDF@
+
 import lit.llvm
 lit.llvm.initialize(lit_config, config)
 

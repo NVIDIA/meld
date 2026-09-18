@@ -9,6 +9,8 @@
 #ifndef MELD_EXECUTION_RUNPLAN_H
 #define MELD_EXECUTION_RUNPLAN_H
 
+#include "meld/Execution/Target.h"
+
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
@@ -40,6 +42,26 @@ using PlanInputs = std::vector<RootInput>;
 /// because compiling replaces the plans with the code that runs them.
 FailureOr<PlanInputs> planInputs(ModuleOp module);
 
+/// How a plan is to be run.
+struct RunOptions {
+  /// Where the execution units run.
+  Target target = Target::Cpu;
+
+  /// How many of a table's chunks run at once. The chunks are independent,
+  /// so this is where the parallelism is on the CPU; on a GPU the threads
+  /// within one chunk's launch are.
+  unsigned threads = 1;
+
+  /// The most rows a chunk may have, splitting the ones the table arrived
+  /// with. Zero takes them as they are.
+  int64_t chunkRows = 0;
+
+  /// The launch shape for the GPU target. Zero picks one from the number of
+  /// rows there are to get through.
+  unsigned blockSize = 0;
+  unsigned gridSize = 0;
+};
+
 /// Compiles the plans in `module` and runs them over `tables`, which are
 /// bound by the names `inputs` reported. One table comes back per root, in
 /// the order the roots appear. `module` is consumed.
@@ -48,14 +70,11 @@ FailureOr<PlanInputs> planInputs(ModuleOp module);
 /// has already needed in order to produce `tables` at all.
 ///
 /// Each of an input table's chunks is one call of the compiled unit, which
-/// is where the parallelism is: the chunks of a table are independent, and
-/// `threads` of them run at once. `chunkRows` caps how many rows a chunk
-/// has, splitting the ones the table arrived with; zero takes them as they
-/// are.
+/// is where the parallelism is: the chunks of a table are independent. What
+/// runs them, and how many at once, `options` says.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runPlan(ModuleOp module, const PlanInputs &inputs,
-        const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables, unsigned threads,
-        int64_t chunkRows = 0);
+        const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables, const RunOptions &options);
 
 } // namespace mlir::meld
 

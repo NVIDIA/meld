@@ -24,6 +24,12 @@ if("${LLVM_EXTERNAL_LIT}" STREQUAL "")
 endif()
 message(STATUS "Using lit at ${LLVM_EXTERNAL_LIT}")
 
+# lit.site.cfg.py is Python, where CMake's ON and OFF are not names.
+llvm_canonicalize_cmake_booleans(
+  MELD_ENABLE_NVPTX
+  MELD_ENABLE_CUDA
+  MELD_ENABLE_CUDF)
+
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
   ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py

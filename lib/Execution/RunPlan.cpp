@@ -352,8 +352,16 @@ FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
-                    const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables, unsigned threads,
-                    int64_t chunkRows) {
+                    const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                    const RunOptions &options) {
+  if (!isAvailable(options.target))
+    return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
+                                      << " target: " << unavailableBecause(options.target);
+
+  if (options.target != Target::Cpu)
+    return emitError(module.getLoc())
+           << "the " << targetName(options.target) << " target is not wired up to run plans yet";
+
   // What each root produces has to be read off the plan before compiling,
   // because compiling replaces the plan with its code. What each root reads
   // is in `inputs`, which the caller read off it for the same reason.
@@ -405,13 +413,13 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     // parallelism: each produces its own output chunk, and the results
     // concatenate without any row moving twice.
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunks =
-        chunksOf(*table->second, chunkRows);
+        chunksOf(*table->second, options.chunkRows);
     if (!chunks.ok())
       return emitError(loc) << "could not read '" << shape.tableName
                             << "' in chunks: " << chunks.status().message();
 
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
-        runChunks(*unit, *chunks, shape.outputSchema, threads);
+        runChunks(*unit, *chunks, shape.outputSchema, options.threads);
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 

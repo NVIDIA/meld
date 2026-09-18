@@ -56,6 +56,61 @@ add_definitions(${LLVM_DEFINITIONS})
 set(MELD_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set(MELD_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR})
 
+#===-----------------------------------------------------------------------===#
+# GPU support
+#===-----------------------------------------------------------------------===#
+#
+# Three kinds of machine have to build and pass their tests: one with no GPU,
+# one with a GPU but no cuDF, and one with both. So each layer is a separate
+# option, defaulting to whether it can be found, and the code behind it is
+# compiled out when it is off rather than failing at link or at run time.
+#
+# Generating PTX needs only LLVM's NVPTX target, which is always built, so a
+# machine with no GPU at all can still compile a plan for one and have its
+# tests check the result. Running that PTX needs the driver, which is what
+# MELD_ENABLE_CUDA stands for.
+
+include(CMakeDependentOption)
+
+llvm_map_components_to_libnames(MELD_NVPTX_LIBS NVPTX)
+if(MELD_NVPTX_LIBS)
+  set(MELD_NVPTX_FOUND ON)
+else()
+  set(MELD_NVPTX_FOUND OFF)
+endif()
+
+option(MELD_ENABLE_NVPTX "Compile plans to PTX for NVIDIA GPUs"
+  ${MELD_NVPTX_FOUND})
+
+# The driver API, and not the CUDA runtime: Meld loads PTX and launches it
+# itself, so libcuda is the whole dependency and nvcc is not needed to build
+# or ptxas to run.
+find_library(MELD_CUDA_DRIVER_LIBRARY
+  NAMES cuda
+  HINTS ${CUDAToolkit_ROOT} /usr/local/cuda
+  PATH_SUFFIXES lib64 lib64/stubs targets/x86_64-linux/lib lib/x86_64-linux-gnu
+  DOC "Path to the CUDA driver library")
+find_path(MELD_CUDA_INCLUDE_DIR
+  NAMES cuda.h
+  HINTS ${CUDAToolkit_ROOT} /usr/local/cuda
+  PATH_SUFFIXES include targets/x86_64-linux/include
+  DOC "Path to the CUDA driver headers")
+
+cmake_dependent_option(MELD_ENABLE_CUDA "Run compiled plans on NVIDIA GPUs"
+  ON "MELD_ENABLE_NVPTX;MELD_CUDA_DRIVER_LIBRARY;MELD_CUDA_INCLUDE_DIR" OFF)
+
+find_package(cudf CONFIG QUIET)
+cmake_dependent_option(MELD_ENABLE_CUDF "Run relations through cuDF's kernels"
+  ON "MELD_ENABLE_CUDA;cudf_FOUND" OFF)
+
+message(STATUS "Compiling plans to PTX: ${MELD_ENABLE_NVPTX}")
+message(STATUS "Running plans on a GPU: ${MELD_ENABLE_CUDA}")
+message(STATUS "Running relations through cuDF: ${MELD_ENABLE_CUDF}")
+
+configure_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/meld/Config.h.in
+  ${CMAKE_CURRENT_BINARY_DIR}/include/meld/Config.h)
+
 add_subdirectory(include/meld)
 add_subdirectory(lib)
 add_subdirectory(tools)

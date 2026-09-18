@@ -14,6 +14,7 @@
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/RunPlan.h"
+#include "meld/Execution/Target.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -63,6 +64,20 @@ cl::opt<int64_t>
               cl::desc("Split the input into chunks of at most this many rows, which "
                        "is what runs in parallel (0 to take the chunks the input has)"),
               cl::value_desc("n"), cl::init(0));
+
+cl::opt<Target> target(
+    "target", cl::desc("Where to run the plan"), cl::init(Target::Cpu),
+    cl::values(clEnumValN(Target::Cpu, "cpu", "Meld's own code, on this machine"),
+               clEnumValN(Target::Gpu, "gpu", "Meld's own code, compiled to PTX for an NVIDIA GPU"),
+               clEnumValN(Target::Cudf, "cudf", "cuDF's kernels, on an NVIDIA GPU")));
+
+cl::opt<unsigned> blockSize("gpu-block-size",
+                            cl::desc("Threads per block on the gpu target (0 to choose one)"),
+                            cl::value_desc("n"), cl::init(0));
+
+cl::opt<unsigned> gridSize("gpu-grid-size",
+                           cl::desc("Blocks per launch on the gpu target (0 to choose one)"),
+                           cl::value_desc("n"), cl::init(0));
 
 cl::opt<bool> printInputs("print-inputs", cl::desc("Print the tables read, before running"));
 
@@ -131,12 +146,16 @@ int main(int argc, char **argv) {
     tables[name] = *table;
   }
 
-  unsigned threads = jobCount;
-  if (threads == 0)
-    threads = std::max(1u, std::thread::hardware_concurrency());
+  RunOptions options;
+  options.target = target;
+  options.threads =
+      jobCount ? jobCount.getValue() : std::max(1u, std::thread::hardware_concurrency());
+  options.chunkRows = chunkRows;
+  options.blockSize = blockSize;
+  options.gridSize = gridSize;
 
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(*module, *inputs, tables, threads, chunkRows);
+      runPlan(*module, *inputs, tables, options);
   if (failed(outputs))
     return 1;
 
