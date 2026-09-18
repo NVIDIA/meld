@@ -1,0 +1,861 @@
+//===- MeldToExecutionUnit.cpp - Plans to callable code ---------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// Turns a root into one function over rows. A scan, the filters above it and
+// the projections above those become a single loop with no buffer between
+// them: a row is read, tested and rewritten in registers, and only what
+// comes out the far end is written to memory.
+//
+//===----------------------------------------------------------------------===//
+
+#include "meld/Conversion/MeldToExecutionUnit.h"
+
+#include "meld/Dialect/Meld/IR/MeldOps.h"
+#include "meld/Execution/ExecutionUnitABI.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Pass/Pass.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/ErrorHandling.h"
+
+#include <algorithm>
+
+using namespace mlir;
+using namespace mlir::meld;
+
+namespace {
+
+//===----------------------------------------------------------------------===//
+// Values as the generated code carries them
+//===----------------------------------------------------------------------===//
+
+/// One field of the row being computed. A type that admits NULL is two
+/// registers, the payload and the flag saying the payload means nothing; a
+/// type that does not is the payload alone. A NULL's payload is zero, so
+/// that code reading it without consulting the flag still reads something
+/// defined.
+struct FieldValue {
+  Value payload;
+  Value isNull;
+
+  bool nullable() const { return static_cast<bool>(isNull); }
+};
+
+//===----------------------------------------------------------------------===//
+// UnitEmitter
+//===----------------------------------------------------------------------===//
+
+class UnitEmitter {
+public:
+  UnitEmitter(OpBuilder &builder, Location loc, SymbolTable &planSymbols)
+      : builder_(builder), loc_(loc), planSymbols_(planSymbols) {}
+
+  /// Emits the body of the unit computing `rootOp` at the builder's
+  /// insertion point, reading the unit's parameters from `arguments`.
+  LogicalResult emitRoot(RootOp rootOp, ValueRange arguments);
+
+private:
+  /// The type a field is held in, which is also how Arrow stores it: a date
+  /// is a day count, a timestamp a tick count, everything else itself.
+  Type payloadType(Type fieldType) const;
+
+  /// Whether a field's values buffer is a bitmap rather than an array of
+  /// elements, which is how Arrow stores booleans.
+  static bool isBitPacked(Type payloadType);
+
+  Value constantIndex(int64_t value);
+  Value constantI64(int64_t value);
+  Value constantTrue();
+  Value constantFalse();
+  Value zeroOf(Type type);
+  Value negate(Value condition);
+
+  /// A row or byte number as an address computation takes it. Rows are
+  /// counted in `index`, which the loop and the arithmetic around it use,
+  /// and LLVM's getelementptr wants a definite width.
+  Value asOffset(Value indexValue);
+
+  /// Loads bit `index` of the bitmap at `bitmap`, in Arrow's order: byte
+  /// `index / 8`, and within it the bit `index % 8` counting from the least
+  /// significant end.
+  Value loadBit(Value bitmap, Value index);
+
+  /// Sets bit `index` of `bitmap` when `value` is true. The buffer arrives
+  /// zeroed, so a bit is only ever set and never cleared.
+  void storeBit(Value bitmap, Value index, Value value);
+
+  /// The `which`th pointer of a flat array of buffer pointers.
+  Value loadBufferPointer(Value table, int64_t which);
+  Value valuesPointer(Value table, int64_t column);
+  Value validityPointer(Value table, int64_t column);
+
+  FieldValue loadField(Value table, int64_t column, Type fieldType, Value row);
+  void storeField(Value table, int64_t column, Type fieldType, Value row, FieldValue value);
+
+  /// Evaluates `region` with `inputs` bound to its block arguments and
+  /// returns what it yields. Bindings made inside are dropped afterwards,
+  /// but those already in scope stay: an arm of a conditional sees the row
+  /// the region around it is computing.
+  FailureOr<SmallVector<FieldValue>> emitRegion(Region &region, ArrayRef<FieldValue> inputs);
+
+  /// Evaluates a region the verifier pins to a single yielded value, which
+  /// is every arm of a conditional and every filter's condition.
+  FailureOr<FieldValue> emitScalarRegion(Region &region, ArrayRef<FieldValue> inputs);
+
+  FailureOr<FieldValue> emitOp(Operation *op);
+  FailureOr<FieldValue> emitCall(CallOp callOp);
+
+  /// A call as the lowering of one reads it: the operation, the name of the
+  /// callee with the resolved signature stripped, and the arguments both as
+  /// the loop carries them and as bare payloads.
+  struct Call {
+    CallOp op;
+    StringRef name;
+    SmallVector<FieldValue> arguments;
+    SmallVector<Value> operands;
+    bool resultNullable;
+    bool isFloat;
+
+    /// An error against the call. The handle is a pointer, so reporting
+    /// through it leaves the call itself untouched.
+    InFlightDiagnostic emitError() const { return CallOp(op).emitError(); }
+  };
+
+  /// `value` with the NULL flag a strict function gives its result.
+  FieldValue withStrictNullFlag(const Call &call, Value value);
+
+  /// The error a call of the wrong length gets.
+  InFlightDiagnostic wrongArity(const Call &call, unsigned expected);
+
+  /// The two operands compared under the predicate their type calls for.
+  Value compareOperands(const Call &call, arith::CmpIPredicate intPredicate,
+                        arith::CmpFPredicate floatPredicate);
+
+  FailureOr<FieldValue> emitArithmetic(const Call &call);
+  FailureOr<FieldValue> emitComparison(const Call &call);
+  FailureOr<FieldValue> emitBetween(const Call &call);
+  FailureOr<FieldValue> emitNot(const Call &call);
+  FailureOr<FieldValue> emitAndOr(const Call &call);
+
+  FailureOr<FieldValue> emitCast(CastOp castOp);
+  FailureOr<FieldValue> emitIfThen(IfThenOp ifThenOp);
+
+  /// The types an `scf.if` standing in for `ifThenOp` yields: the payload,
+  /// and the NULL flag when the operation's result admits one.
+  SmallVector<Type> packedIfThenResultTypes(IfThenOp ifThenOp);
+
+  /// `value` as an arm of that `scf.if` yields it, matching
+  /// `packedIfThenResultTypes`.
+  SmallVector<Value> packIfThenResult(IfThenOp ifThenOp, FieldValue value);
+
+  /// Emits clause `clause` of `ifThenOp` and the clauses after it as nested
+  /// `scf.if`s, the else arm innermost, and returns what the outermost
+  /// yields.
+  FailureOr<SmallVector<Value>> emitClause(IfThenOp ifThenOp, unsigned clause);
+
+  /// The NULL flag of a strict function: NULL when any argument is, and
+  /// nothing at all when no argument can be.
+  Value isAnyNull(ArrayRef<FieldValue> arguments);
+
+  /// What a condition has to be for the thing it guards to happen, a NULL
+  /// counting as false.
+  Value trueAndNotNull(FieldValue value);
+
+  /// The chain of relational operations between a root's scan and what it
+  /// yields, scan first.
+  FailureOr<SmallVector<Operation *>> collectPipeline(RootOp rootOp);
+
+  /// Emits the pipeline from `stage` onwards for one row and returns the
+  /// output row index after it, which a filter leaves alone when it drops
+  /// the row.
+  FailureOr<Value> emitStage(ArrayRef<Operation *> pipeline, size_t stage, ArrayRef<FieldValue> row,
+                             Value outputRow);
+
+  OpBuilder &builder_;
+  Location loc_;
+  SymbolTable &planSymbols_;
+
+  DenseMap<Value, FieldValue> bindings_;
+  Value outputTable_;
+  SmallVector<Type> outputFieldTypes_;
+};
+
+//===----------------------------------------------------------------------===//
+// Types and constants
+//===----------------------------------------------------------------------===//
+
+Type UnitEmitter::payloadType(Type fieldType) const {
+  if (auto nullableType = dyn_cast<NullableType>(fieldType))
+    fieldType = nullableType.getValueType();
+  if (isa<DateType>(fieldType))
+    return builder_.getI32Type();
+  if (isa<TimestampType>(fieldType))
+    return builder_.getI64Type();
+  return fieldType;
+}
+
+bool UnitEmitter::isBitPacked(Type payloadType) {
+  auto intType = dyn_cast<IntegerType>(payloadType);
+  return intType && intType.getWidth() == 1;
+}
+
+Value UnitEmitter::constantIndex(int64_t value) {
+  return builder_.create<arith::ConstantIndexOp>(loc_, value);
+}
+
+Value UnitEmitter::constantI64(int64_t value) {
+  return builder_.create<arith::ConstantIntOp>(loc_, builder_.getI64Type(), value);
+}
+
+Value UnitEmitter::constantTrue() {
+  return builder_.create<arith::ConstantIntOp>(loc_, builder_.getI1Type(), 1);
+}
+
+Value UnitEmitter::constantFalse() {
+  return builder_.create<arith::ConstantIntOp>(loc_, builder_.getI1Type(), 0);
+}
+
+Value UnitEmitter::zeroOf(Type type) {
+  if (auto floatType = dyn_cast<FloatType>(type))
+    return builder_.create<arith::ConstantFloatOp>(loc_, floatType,
+                                                   APFloat::getZero(floatType.getFloatSemantics()));
+  return builder_.create<arith::ConstantIntOp>(loc_, type, 0);
+}
+
+Value UnitEmitter::negate(Value condition) {
+  return builder_.create<arith::XOrIOp>(loc_, condition, constantTrue());
+}
+
+Value UnitEmitter::asOffset(Value indexValue) {
+  return builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), indexValue);
+}
+
+//===----------------------------------------------------------------------===//
+// Buffers
+//===----------------------------------------------------------------------===//
+
+Value UnitEmitter::loadBit(Value bitmap, Value index) {
+  Type i8 = builder_.getI8Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+
+  Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
+  Value bytePointer =
+      builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap, ValueRange{asOffset(byteIndex)});
+  Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
+
+  Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
+  Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
+  Value shifted = builder_.create<arith::ShRUIOp>(loc_, byte, shift);
+  return builder_.create<arith::TruncIOp>(loc_, builder_.getI1Type(), shifted);
+}
+
+void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
+  Type i8 = builder_.getI8Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+
+  Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
+  Value bytePointer =
+      builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap, ValueRange{asOffset(byteIndex)});
+  Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
+
+  Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
+  Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
+  Value mask = builder_.create<arith::ShLIOp>(
+      loc_, builder_.create<arith::ConstantIntOp>(loc_, i8, 1), shift);
+  Value bits = builder_.create<arith::SelectOp>(loc_, value, mask,
+                                                builder_.create<arith::ConstantIntOp>(loc_, i8, 0));
+  builder_.create<LLVM::StoreOp>(loc_, builder_.create<arith::OrIOp>(loc_, byte, bits),
+                                 bytePointer);
+}
+
+Value UnitEmitter::loadBufferPointer(Value table, int64_t which) {
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value slot =
+      builder_.create<LLVM::GEPOp>(loc_, pointer, pointer, table, ValueRange{constantI64(which)});
+  return builder_.create<LLVM::LoadOp>(loc_, pointer, slot);
+}
+
+Value UnitEmitter::valuesPointer(Value table, int64_t column) {
+  return loadBufferPointer(table, column * ExecutionUnitABI::pointersPerColumn +
+                                      ExecutionUnitABI::valuesPointerOffset);
+}
+
+Value UnitEmitter::validityPointer(Value table, int64_t column) {
+  return loadBufferPointer(table, column * ExecutionUnitABI::pointersPerColumn +
+                                      ExecutionUnitABI::validityPointerOffset);
+}
+
+FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, Value row) {
+  Type payload = payloadType(fieldType);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value values = valuesPointer(table, column);
+
+  Value loaded;
+  if (isBitPacked(payload)) {
+    loaded = loadBit(values, row);
+  } else {
+    Value element =
+        builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
+    loaded = builder_.create<LLVM::LoadOp>(loc_, payload, element);
+  }
+
+  if (!isa<NullableType>(fieldType))
+    return FieldValue{loaded, Value()};
+
+  // Arrow leaves out a validity bitmap whose every bit is set, and the
+  // runtime passes a null pointer in its place. Nothing is NULL then.
+  Value validity = validityPointer(table, column);
+  Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
+                                               builder_.create<LLVM::ZeroOp>(loc_, pointer));
+
+  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{builder_.getI1Type()}, absent,
+                                         /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    builder_.create<scf::YieldOp>(loc_, ValueRange{constantFalse()});
+
+    builder_.setInsertionPointToStart(ifOp.elseBlock());
+    builder_.create<scf::YieldOp>(loc_, ValueRange{negate(loadBit(validity, row))});
+  }
+  return FieldValue{loaded, ifOp.getResult(0)};
+}
+
+void UnitEmitter::storeField(Value table, int64_t column, Type fieldType, Value row,
+                             FieldValue value) {
+  Type payload = payloadType(fieldType);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value values = valuesPointer(table, column);
+
+  if (isBitPacked(payload)) {
+    storeBit(values, row, value.payload);
+  } else {
+    Value element =
+        builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
+    builder_.create<LLVM::StoreOp>(loc_, value.payload, element);
+  }
+
+  if (!isa<NullableType>(fieldType))
+    return;
+
+  // The validity bitmap arrives zeroed, which reads as every row NULL, so
+  // only the rows that are not get a bit.
+  Value valid = value.nullable() ? negate(value.isNull) : constantTrue();
+  storeBit(validityPointer(table, column), row, valid);
+}
+
+//===----------------------------------------------------------------------===//
+// Expressions
+//===----------------------------------------------------------------------===//
+
+Value UnitEmitter::isAnyNull(ArrayRef<FieldValue> arguments) {
+  Value result;
+  for (const FieldValue &argument : arguments) {
+    if (!argument.nullable())
+      continue;
+    result = result ? builder_.create<arith::OrIOp>(loc_, result, argument.isNull).getResult()
+                    : argument.isNull;
+  }
+  return result;
+}
+
+Value UnitEmitter::trueAndNotNull(FieldValue value) {
+  if (!value.nullable())
+    return value.payload;
+  return builder_.create<arith::AndIOp>(loc_, value.payload, negate(value.isNull));
+}
+
+FieldValue UnitEmitter::withStrictNullFlag(const Call &call, Value value) {
+  if (!call.resultNullable)
+    return FieldValue{value, Value()};
+  Value isNull = isAnyNull(call.arguments);
+  return FieldValue{value, isNull ? isNull : constantFalse()};
+}
+
+InFlightDiagnostic UnitEmitter::wrongArity(const Call &call, unsigned expected) {
+  return call.emitError() << "'" << call.name << "' takes " << expected << " arguments, got "
+                          << call.operands.size();
+}
+
+Value UnitEmitter::compareOperands(const Call &call, arith::CmpIPredicate intPredicate,
+                                   arith::CmpFPredicate floatPredicate) {
+  if (call.isFloat)
+    return builder_.create<arith::CmpFOp>(loc_, floatPredicate, call.operands[0], call.operands[1]);
+  return builder_.create<arith::CmpIOp>(loc_, intPredicate, call.operands[0], call.operands[1]);
+}
+
+FailureOr<FieldValue> UnitEmitter::emitArithmetic(const Call &call) {
+  if (call.operands.size() != 2)
+    return wrongArity(call, 2);
+
+  Value lhs = call.operands[0], rhs = call.operands[1];
+  Value result;
+  if (call.name == "add")
+    result = call.isFloat ? builder_.create<arith::AddFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::AddIOp>(loc_, lhs, rhs).getResult();
+  else if (call.name == "subtract")
+    result = call.isFloat ? builder_.create<arith::SubFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::SubIOp>(loc_, lhs, rhs).getResult();
+  else if (call.name == "multiply")
+    result = call.isFloat ? builder_.create<arith::MulFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::MulIOp>(loc_, lhs, rhs).getResult();
+  else
+    result = call.isFloat ? builder_.create<arith::DivFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::DivSIOp>(loc_, lhs, rhs).getResult();
+  return withStrictNullFlag(call, result);
+}
+
+FailureOr<FieldValue> UnitEmitter::emitComparison(const Call &call) {
+  if (call.operands.size() != 2)
+    return wrongArity(call, 2);
+
+  if (call.name == "equal")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::eq, arith::CmpFPredicate::OEQ));
+  if (call.name == "not_equal")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::ne, arith::CmpFPredicate::ONE));
+  if (call.name == "lt")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::slt, arith::CmpFPredicate::OLT));
+  if (call.name == "lte")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::sle, arith::CmpFPredicate::OLE));
+  if (call.name == "gt")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::sgt, arith::CmpFPredicate::OGT));
+  return withStrictNullFlag(
+      call, compareOperands(call, arith::CmpIPredicate::sge, arith::CmpFPredicate::OGE));
+}
+
+// Substrait's `between` is inclusive at both ends and strict in all three
+// arguments, so it is a pair of comparisons rather than an `and`.
+FailureOr<FieldValue> UnitEmitter::emitBetween(const Call &call) {
+  if (call.operands.size() != 3)
+    return wrongArity(call, 3);
+
+  Value value = call.operands[0], low = call.operands[1], high = call.operands[2];
+  Value atLeast, atMost;
+  if (call.isFloat) {
+    atLeast = builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::OGE, value, low);
+    atMost = builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::OLE, value, high);
+  } else {
+    atLeast = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge, value, low);
+    atMost = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sle, value, high);
+  }
+  return withStrictNullFlag(call, builder_.create<arith::AndIOp>(loc_, atLeast, atMost));
+}
+
+FailureOr<FieldValue> UnitEmitter::emitNot(const Call &call) {
+  if (call.operands.size() != 1)
+    return wrongArity(call, 1);
+  return withStrictNullFlag(call, negate(call.operands[0]));
+}
+
+// `and` and `or` are the two that are not strict. A false beside a NULL
+// settles an `and`, and a true settles an `or`, so the NULL cannot change the
+// answer and does not reach it.
+FailureOr<FieldValue> UnitEmitter::emitAndOr(const Call &call) {
+  if (call.arguments.empty())
+    return call.emitError() << "'" << call.name << "' takes at least one argument, got none";
+
+  bool isAnd = call.name == "and";
+  // The value that settles the answer on its own, known for certain.
+  auto settles = [&](const FieldValue &argument) -> Value {
+    Value known = isAnd ? negate(argument.payload) : argument.payload;
+    if (!argument.nullable())
+      return known;
+    return builder_.create<arith::AndIOp>(loc_, known, negate(argument.isNull));
+  };
+
+  FieldValue result = call.arguments.front();
+  for (const FieldValue &next : ArrayRef<FieldValue>(call.arguments).drop_front()) {
+    if (!result.nullable() && !next.nullable()) {
+      Value both =
+          isAnd ? builder_.create<arith::AndIOp>(loc_, result.payload, next.payload).getResult()
+                : builder_.create<arith::OrIOp>(loc_, result.payload, next.payload).getResult();
+      result = FieldValue{both, Value()};
+      continue;
+    }
+
+    Value settled = builder_.create<arith::OrIOp>(loc_, settles(result), settles(next));
+    Value isNull = builder_.create<arith::AndIOp>(loc_, isAnyNull({result, next}), negate(settled));
+    // Settled decides the answer: false for `and`, true for `or`. Where
+    // nothing settles it and nothing is NULL, both arguments are known.
+    Value payload =
+        isAnd ? builder_
+                    .create<arith::AndIOp>(
+                        loc_, builder_.create<arith::AndIOp>(loc_, result.payload, next.payload),
+                        negate(settled))
+                    .getResult()
+              : builder_
+                    .create<arith::OrIOp>(
+                        loc_, builder_.create<arith::OrIOp>(loc_, result.payload, next.payload),
+                        settled)
+                    .getResult();
+    result = FieldValue{payload, isNull};
+  }
+
+  if (!call.resultNullable)
+    return FieldValue{result.payload, Value()};
+  return FieldValue{result.payload, result.nullable() ? result.isNull : constantFalse()};
+}
+
+FailureOr<FieldValue> UnitEmitter::emitCall(CallOp callOp) {
+  auto functionOp = planSymbols_.lookup<FunctionOp>(callOp.getCallee());
+  if (!functionOp)
+    return callOp.emitError() << "callee is not declared in this plan";
+
+  // Substrait spells a function as a name and the signature it resolved
+  // against. The name says what to compute; the operand types already say
+  // what to compute it on, so the signature is not read back.
+  StringRef key = functionOp.getName();
+  SmallVector<FieldValue> arguments = llvm::map_to_vector(
+      callOp.getArguments(), [&](Value operand) { return bindings_.lookup(operand); });
+  SmallVector<Value> operands =
+      llvm::map_to_vector(arguments, [](const FieldValue &value) { return value.payload; });
+  Call call{callOp,
+            key.take_front(key.find(':')),
+            arguments,
+            operands,
+            isa<NullableType>(callOp.getResult().getType()),
+            !operands.empty() && isa<FloatType>(operands.front().getType())};
+
+  StringRef name = call.name;
+  if (name == "add" || name == "subtract" || name == "multiply" || name == "divide")
+    return emitArithmetic(call);
+  if (name == "equal" || name == "not_equal" || name == "lt" || name == "lte" || name == "gt" ||
+      name == "gte")
+    return emitComparison(call);
+  if (name == "between")
+    return emitBetween(call);
+  if (name == "not")
+    return emitNot(call);
+  if (name == "and" || name == "or")
+    return emitAndOr(call);
+  return callOp.emitError() << "no lowering for the function '" << key << "'";
+}
+
+FailureOr<FieldValue> UnitEmitter::emitCast(CastOp castOp) {
+  FieldValue input = bindings_.lookup(castOp.getInput());
+  Type from = payloadType(castOp.getInput().getType());
+  Type to = payloadType(castOp.getResult().getType());
+
+  Value payload = input.payload;
+  if (from != to) {
+    auto fromInt = dyn_cast<IntegerType>(from);
+    auto toInt = dyn_cast<IntegerType>(to);
+    auto fromFloat = dyn_cast<FloatType>(from);
+    auto toFloat = dyn_cast<FloatType>(to);
+
+    if (fromInt && toInt && toInt.getWidth() > fromInt.getWidth())
+      payload = builder_.create<arith::ExtSIOp>(loc_, to, payload);
+    else if (fromInt && toFloat)
+      payload = builder_.create<arith::SIToFPOp>(loc_, to, payload);
+    else if (fromFloat && toFloat && toFloat.getWidth() > fromFloat.getWidth())
+      payload = builder_.create<arith::ExtFOp>(loc_, to, payload);
+    else
+      // Narrowing is where a cast can fail, and its failure behaviour has to
+      // be honoured rather than assumed away.
+      return castOp.emitError() << "no lowering for a cast from " << castOp.getInput().getType()
+                                << " to " << castOp.getResult().getType();
+  }
+
+  if (!isa<NullableType>(castOp.getResult().getType()))
+    return FieldValue{payload, Value()};
+  return FieldValue{payload, input.nullable() ? input.isNull : constantFalse()};
+}
+
+SmallVector<Type> UnitEmitter::packedIfThenResultTypes(IfThenOp ifThenOp) {
+  Type resultType = ifThenOp.getResult().getType();
+  SmallVector<Type> types{payloadType(resultType)};
+  if (isa<NullableType>(resultType))
+    types.push_back(builder_.getI1Type());
+  return types;
+}
+
+SmallVector<Value> UnitEmitter::packIfThenResult(IfThenOp ifThenOp, FieldValue value) {
+  SmallVector<Value> packed{value.payload};
+  if (isa<NullableType>(ifThenOp.getResult().getType()))
+    packed.push_back(value.nullable() ? value.isNull : constantFalse());
+  return packed;
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitClause(IfThenOp ifThenOp, unsigned clause) {
+  if (clause == ifThenOp.getNumClauses()) {
+    FailureOr<FieldValue> otherwise = emitScalarRegion(ifThenOp.getOtherwise(), {});
+    if (failed(otherwise))
+      return failure();
+    return packIfThenResult(ifThenOp, *otherwise);
+  }
+
+  FailureOr<FieldValue> condition = emitScalarRegion(ifThenOp.getCondition(clause), {});
+  if (failed(condition))
+    return failure();
+
+  // A NULL condition does not hold, exactly as a filter's does not.
+  auto ifOp = builder_.create<scf::IfOp>(loc_, packedIfThenResultTypes(ifThenOp),
+                                         trueAndNotNull(*condition),
+                                         /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    FailureOr<FieldValue> taken = emitScalarRegion(ifThenOp.getValue(clause), {});
+    if (failed(taken))
+      return failure();
+    builder_.create<scf::YieldOp>(loc_, packIfThenResult(ifThenOp, *taken));
+
+    builder_.setInsertionPointToStart(ifOp.elseBlock());
+    FailureOr<SmallVector<Value>> rest = emitClause(ifThenOp, clause + 1);
+    if (failed(rest))
+      return failure();
+    builder_.create<scf::YieldOp>(loc_, *rest);
+  }
+  return SmallVector<Value>(ifOp.getResults());
+}
+
+// The arms are regions so that only the ones reached are evaluated, which is
+// what nesting them in `scf.if` keeps.
+FailureOr<FieldValue> UnitEmitter::emitIfThen(IfThenOp ifThenOp) {
+  FailureOr<SmallVector<Value>> packed = emitClause(ifThenOp, 0);
+  if (failed(packed))
+    return failure();
+  bool resultNullable = isa<NullableType>(ifThenOp.getResult().getType());
+  return FieldValue{(*packed)[0], resultNullable ? (*packed)[1] : Value()};
+}
+
+FailureOr<FieldValue> UnitEmitter::emitOp(Operation *op) {
+  if (auto literalOp = dyn_cast<LiteralOp>(op)) {
+    auto value = cast<TypedAttr>(literalOp.getValue());
+    return FieldValue{builder_.create<arith::ConstantOp>(loc_, value.getType(), value), Value()};
+  }
+
+  if (auto nullOp = dyn_cast<NullOp>(op))
+    return FieldValue{zeroOf(payloadType(nullOp.getResult().getType())), constantTrue()};
+
+  if (auto callOp = dyn_cast<CallOp>(op))
+    return emitCall(callOp);
+
+  if (auto castOp = dyn_cast<CastOp>(op))
+    return emitCast(castOp);
+
+  if (auto ifThenOp = dyn_cast<IfThenOp>(op))
+    return emitIfThen(ifThenOp);
+
+  return op->emitError() << "no lowering for this operation";
+}
+
+FailureOr<SmallVector<FieldValue>> UnitEmitter::emitRegion(Region &region,
+                                                           ArrayRef<FieldValue> inputs) {
+  DenseMap<Value, FieldValue> enclosing = bindings_;
+  auto restore = llvm::make_scope_exit([&] { bindings_ = enclosing; });
+
+  Block &block = region.front();
+  for (auto [argument, input] : llvm::zip_equal(block.getArguments(), inputs))
+    bindings_[argument] = input;
+
+  for (Operation &op : block) {
+    if (auto yieldOp = dyn_cast<YieldOp>(op))
+      return llvm::map_to_vector(yieldOp.getValues(),
+                                 [&](Value yielded) { return bindings_.lookup(yielded); });
+
+    FailureOr<FieldValue> value = emitOp(&op);
+    if (failed(value))
+      return failure();
+    bindings_[op.getResult(0)] = *value;
+  }
+  llvm::report_fatal_error("a verified region ends in meld.yield");
+}
+
+FailureOr<FieldValue> UnitEmitter::emitScalarRegion(Region &region, ArrayRef<FieldValue> inputs) {
+  FailureOr<SmallVector<FieldValue>> values = emitRegion(region, inputs);
+  if (failed(values))
+    return failure();
+  // Checked in release too: the verifier settles this, so a violation is a
+  // bug here rather than in the input, and reading a value that is not there
+  // is worse than stopping.
+  if (values->size() != 1)
+    llvm::report_fatal_error("a verified region of this shape yields one value");
+  return values->front();
+}
+
+//===----------------------------------------------------------------------===//
+// The pipeline
+//===----------------------------------------------------------------------===//
+
+FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) {
+  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
+  SmallVector<Operation *> pipeline;
+
+  Value relation = yieldOp.getValues().front();
+  while (Operation *definingOp = relation.getDefiningOp()) {
+    pipeline.push_back(definingOp);
+    if (isa<NamedTableOp>(definingOp)) {
+      std::reverse(pipeline.begin(), pipeline.end());
+      return pipeline;
+    }
+    if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
+      relation = filterOp.getInput();
+      continue;
+    }
+    if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
+      relation = projectOp.getInput();
+      continue;
+    }
+    return definingOp->emitError() << "no lowering for this relational operation";
+  }
+  return rootOp.emitError() << "the root does not read a table";
+}
+
+FailureOr<Value> UnitEmitter::emitStage(ArrayRef<Operation *> pipeline, size_t stage,
+                                        ArrayRef<FieldValue> row, Value outputRow) {
+  if (stage == pipeline.size()) {
+    for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
+      storeField(outputTable_, column, fieldType, outputRow, row[column]);
+    return builder_.create<arith::AddIOp>(loc_, outputRow, constantIndex(1)).getResult();
+  }
+
+  if (auto projectOp = dyn_cast<ProjectOp>(pipeline[stage])) {
+    FailureOr<SmallVector<FieldValue>> projected = emitRegion(projectOp.getExpressions(), row);
+    if (failed(projected))
+      return failure();
+    return emitStage(pipeline, stage + 1, *projected, outputRow);
+  }
+
+  auto filterOp = cast<FilterOp>(pipeline[stage]);
+  FailureOr<FieldValue> condition = emitScalarRegion(filterOp.getCondition(), row);
+  if (failed(condition))
+    return failure();
+
+  // A row is kept when the condition is true, so a NULL condition drops it.
+  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{builder_.getIndexType()},
+                                         trueAndNotNull(*condition), /*withElseRegion=*/true);
+  bool ok = true;
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    FailureOr<Value> advanced = emitStage(pipeline, stage + 1, row, outputRow);
+    if (failed(advanced))
+      ok = false;
+    else
+      builder_.create<scf::YieldOp>(loc_, ValueRange{*advanced});
+
+    builder_.setInsertionPointToStart(ifOp.elseBlock());
+    builder_.create<scf::YieldOp>(loc_, ValueRange{outputRow});
+  }
+  if (!ok)
+    return failure();
+  return ifOp.getResult(0);
+}
+
+LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
+  FailureOr<SmallVector<Operation *>> pipeline = collectPipeline(rootOp);
+  if (failed(pipeline))
+    return failure();
+
+  auto scanOp = cast<NamedTableOp>(pipeline->front());
+  ArrayRef<Type> inputFieldTypes = scanOp.getResult().getType().getFieldTypes();
+  outputFieldTypes_ = llvm::to_vector(rootOp.getRelationType().getFieldTypes());
+
+  Value start = arguments[0], stride = arguments[1], numRows = arguments[2];
+  Value inputTable = arguments[3];
+  outputTable_ = arguments[4];
+  Value outputRowsPointer = arguments[5];
+
+  Type index = builder_.getIndexType();
+  Value lower = builder_.create<arith::IndexCastOp>(loc_, index, start);
+  Value upper = builder_.create<arith::IndexCastOp>(loc_, index, numRows);
+  Value step = builder_.create<arith::IndexCastOp>(loc_, index, stride);
+
+  auto forOp = builder_.create<scf::ForOp>(loc_, lower, upper, step, ValueRange{constantIndex(0)});
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(forOp.getBody());
+    Value row = forOp.getInductionVar();
+
+    SmallVector<FieldValue> scanned;
+    for (auto [column, fieldType] : llvm::enumerate(inputFieldTypes))
+      scanned.push_back(loadField(inputTable, column, fieldType, row));
+
+    FailureOr<Value> advanced = emitStage(*pipeline, 1, scanned, forOp.getRegionIterArg(0));
+    if (failed(advanced))
+      return failure();
+    builder_.create<scf::YieldOp>(loc_, ValueRange{*advanced});
+  }
+
+  Value written =
+      builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), forOp.getResult(0));
+  builder_.create<LLVM::StoreOp>(loc_, written, outputRowsPointer);
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// The pass
+//===----------------------------------------------------------------------===//
+
+struct ConvertMeldToExecutionUnitPass
+    : public PassWrapper<ConvertMeldToExecutionUnitPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertMeldToExecutionUnitPass)
+
+  StringRef getArgument() const final { return "meld-to-execution-unit"; }
+
+  StringRef getDescription() const final {
+    return "Compile each meld.root into the loop that computes it";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const final {
+    registry.insert<arith::ArithDialect, func::FuncDialect, scf::SCFDialect, LLVM::LLVMDialect>();
+  }
+
+  void runOnOperation() final;
+};
+
+void ConvertMeldToExecutionUnitPass::runOnOperation() {
+  ModuleOp module = getOperation();
+  OpBuilder builder(module.getContext());
+
+  Type i64 = builder.getI64Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
+  FunctionType signature = builder.getFunctionType({i64, i64, i64, pointer, pointer, pointer}, {});
+
+  unsigned unitIndex = 0;
+  for (PlanOp planOp : llvm::to_vector(module.getOps<PlanOp>())) {
+    SymbolTable planSymbols(planOp);
+
+    for (RootOp rootOp : llvm::to_vector(planOp.getBody().getOps<RootOp>())) {
+      builder.setInsertionPointToEnd(module.getBody());
+      auto funcOp = builder.create<func::FuncOp>(
+          rootOp.getLoc(), (executionUnitPrefix + Twine(unitIndex++)).str(), signature);
+      Block *entry = funcOp.addEntryBlock();
+
+      OpBuilder bodyBuilder(entry, entry->begin());
+      UnitEmitter emitter(bodyBuilder, rootOp.getLoc(), planSymbols);
+      if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
+        return signalPassFailure();
+      bodyBuilder.create<func::ReturnOp>(rootOp.getLoc());
+    }
+
+    planOp.erase();
+  }
+}
+
+} // namespace
+
+std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass() {
+  return std::make_unique<ConvertMeldToExecutionUnitPass>();
+}

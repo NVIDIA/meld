@@ -12,14 +12,29 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassRegistry.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 
 int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   registry.insert<mlir::meld::MeldDialect>();
+
+  // The dialects Meld lowers into. They are registered so that the result of
+  // a lowering can be printed and parsed back, not because a hand-written
+  // plan would contain them.
+  registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect, mlir::scf::SCFDialect,
+                  mlir::LLVM::LLVMDialect>();
+
+  mlir::registerPass(mlir::meld::createConvertMeldToExecutionUnitPass);
 
   return mlir::asMainReturnCode(mlir::MlirOptMain(argc, argv, "Meld optimiser driver\n", registry));
 }

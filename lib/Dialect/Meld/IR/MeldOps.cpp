@@ -111,6 +111,13 @@ LogicalResult FunctionOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 // RootOp
 //===----------------------------------------------------------------------===//
 
+RelationType RootOp::getRelationType() {
+  auto yieldOp = cast<YieldOp>(getBody().front().getTerminator());
+  if (yieldOp.getValues().size() != 1)
+    return {};
+  return dyn_cast<RelationType>(yieldOp.getValues().front().getType());
+}
+
 LogicalResult RootOp::verify() {
   auto yieldOp = cast<YieldOp>(getBody().front().getTerminator());
   if (yieldOp.getValues().size() != 1)

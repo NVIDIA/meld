@@ -153,6 +153,12 @@ def Meld_RootOp : Meld_Op<"root", [
   let assemblyFormat = "`names` $names attr-dict-with-keyword $body";
 
   let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// The relation this root produces, or null if the body does not yield
+    /// exactly one relation. Only meaningful on a verified operation.
+    ::mlir::meld::RelationType getRelationType();
+  }];
 }
 
 //===----------------------------------------------------------------------===//
