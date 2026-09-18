@@ -46,8 +46,13 @@ additive.
 | `i1`, `i8`–`i64`, `f32`, `f64` | Substrait's `boolean`, integers, `fp32`, `fp64` |
 | `!meld.date`, `!meld.timestamp<us>` | Temporal types Meld supports today |
 | `!meld.nullable<T>` | `T` or NULL; nullability is part of the type |
-| `!meld.row<T1, …, Tn>` | One row, the block argument of an expression region |
 | `!meld.relation<T1, …, Tn>` | A relation's output fields, by position |
+
+There is no type for a row. An expression region takes one block argument per field of its input,
+so a field reference is a use of argument *i* rather than an operation reading position *i* out of a
+row value. MLIR's parser cannot recover an operand's type from its definition, because a forward
+reference is legal, so a row-valued operand would have made every field reference spell out its
+input's whole schema again.
 
 ### 1.3 Operations
 
@@ -63,10 +68,10 @@ attributes are set.
 | `meld.filter %rel { … }` | Rows whose condition yields true | `FilterRel` |
 | `meld.project %rel { … }` | The output row; `emit` mappings fold into projects at import | `ProjectRel`, `emit` |
 | `meld.aggregate %rel keys { … } measures { … }` | One grouping set | `AggregateRel` |
-| `meld.join<kind> %l, %r { … }` | Join with a condition over the concatenated row | `JoinRel` |
+| `meld.join<kind> %l, %r { … }` | Join with a condition over both inputs' fields | `JoinRel` |
 | `meld.sort %rel { … } directions […]` | Sort keys and directions | `SortRel` |
 | `meld.fetch %rel offset N count M` | Offset and limit | `FetchRel` |
-| `meld.field %row[i]` | Field reference by position | `FieldReference` |
+| a region's block argument *i* | Field reference by position | `FieldReference` |
 | `meld.literal …` | Literal, or typed NULL | `Literal` |
 | `meld.call @fn(…) options {…}` | Scalar function call | `ScalarFunction` |
 | `meld.measure @fn(…) options {…}` | Aggregate function call, in `measures` only | `AggregateFunction` |
@@ -106,17 +111,15 @@ meld.plan version "0.99" {
         : !meld.relation<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>
 
     %selected = meld.filter %lineitem {
-    ^bb0(%row: !meld.row<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>):
-      %ship = meld.field %row[3] : !meld.date
+    ^bb0(%quantity: !meld.nullable<f64>, %price: f64, %discount: !meld.nullable<f64>,
+         %ship: !meld.date):
       %from = meld.literal date "1994-01-01" : !meld.date
       %to = meld.literal date "1995-01-01" : !meld.date
       %after = meld.call @gte_date(%ship, %from) : i1
       %before = meld.call @lt_date(%ship, %to) : i1
-      %discount = meld.field %row[2] : !meld.nullable<f64>
       %low = meld.literal 0.05 : f64
       %high = meld.literal 0.07 : f64
       %in_range = meld.call @between(%discount, %low, %high) : !meld.nullable<i1>
-      %quantity = meld.field %row[0] : !meld.nullable<f64>
       %limit = meld.literal 24.0 : f64
       %small = meld.call @lt(%quantity, %limit) : !meld.nullable<i1>
       %keep = meld.call @and(%after, %before, %in_range, %small) : !meld.nullable<i1>
@@ -124,9 +127,8 @@ meld.plan version "0.99" {
     } : !meld.relation<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>
 
     %revenue = meld.project %selected {
-    ^bb0(%row: !meld.row<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>):
-      %price = meld.field %row[1] : f64
-      %discount = meld.field %row[2] : !meld.nullable<f64>
+    ^bb0(%quantity: !meld.nullable<f64>, %price: f64, %discount: !meld.nullable<f64>,
+         %ship: !meld.date):
       %product = meld.call @multiply(%price, %discount) : !meld.nullable<f64>
       meld.yield %product : !meld.nullable<f64>
     } : !meld.relation<!meld.nullable<f64>>
@@ -142,11 +144,10 @@ TPC-H's full Q6 sums the product: an aggregate with no keys and one measure.
   meld.function @sum in @arithmetic "sum:fp64"
 
     %total = meld.aggregate %revenue keys {
-    ^bb0(%row: !meld.row<!meld.nullable<f64>>):
+    ^bb0(%value: !meld.nullable<f64>):
       meld.yield
     } measures {
-    ^bb0(%row: !meld.row<!meld.nullable<f64>>):
-      %value = meld.field %row[0] : !meld.nullable<f64>
+    ^bb0(%value: !meld.nullable<f64>):
       %sum = meld.measure @sum(%value) : !meld.nullable<f64>
       meld.yield %sum : !meld.nullable<f64>
     } : !meld.relation<!meld.nullable<f64>>
@@ -206,8 +207,8 @@ auto& same = tree.push(cudf::ast::operation(cudf::ast::ast_operator::NULL_EQUAL,
     (`PROPAGATE`) or turns the row into NULL (`NULLIFY`);
   - `target_scale`: the decimal scale that `RESCALE`, the only operation that takes one, converts
     to.
-- **Column references** map to field positions, with `LEFT` and `RIGHT` over the concatenated join
-  row.
+- **Column references** map to block argument positions, with `LEFT` and `RIGHT` over the
+  concatenated arguments of a join's condition region.
 - **Literals** are copied out of their scalars into the IR.
 
 ```mlir
@@ -218,11 +219,9 @@ auto& same = tree.push(cudf::ast::operation(cudf::ast::ast_operator::NULL_EQUAL,
   meld.function @mul_overflow in @cudf_row_ir "MUL_OVERFLOW"
 
     %kept = meld.filter %input {
-    ^bb0(%row: !meld.row<!meld.nullable<i64>, !meld.nullable<i64>>):
-      %a = meld.field %row[0] : !meld.nullable<i64>
+    ^bb0(%a: !meld.nullable<i64>, %b: !meld.nullable<i64>):
       %three = meld.literal 3 : i64
       %mod = meld.call @pymod(%a, %three) : !meld.nullable<i64>
-      %b = meld.field %row[1] : !meld.nullable<i64>
       %two = meld.literal 2 : i64
       %doubled = meld.call @mul_overflow(%b, %two) options {error_policy = "NULLIFY"}
           : !meld.nullable<i64>
@@ -256,7 +255,7 @@ cuDF compiles these through NVRTC and caches the kernels in memory and on disk.
 | `and:bool` (variadic) | nested `NULL_LOGICAL_AND` |
 | `multiply:fp64_fp64` | `MUL` |
 | calls under `urn:meld:cudf:*` | the named operation, one-to-one |
-| field references | `column_reference(i)` |
+| a region's block argument *i* | `column_reference(i)` |
 | literals | `ast::literal` over a numeric, timestamp, duration, string or fixed-point scalar |
 
 The lowering from Q6's filter region is then, in outline:
