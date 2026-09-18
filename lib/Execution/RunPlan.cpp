@@ -115,6 +115,24 @@ SmallVector<void *> flatten(ArrayRef<ColumnBuffers> columns) {
   return flat;
 }
 
+/// The chunks of `table`, each of at most `cap` rows, or as the table has
+/// them when `cap` is zero.
+arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunksOf(const arrow::Table &table,
+                                                                         int64_t cap) {
+  std::vector<std::shared_ptr<arrow::RecordBatch>> chunks;
+  arrow::TableBatchReader reader(table);
+  if (cap > 0)
+    reader.set_chunksize(cap);
+  while (true) {
+    std::shared_ptr<arrow::RecordBatch> chunk;
+    ARROW_RETURN_NOT_OK(reader.ReadNext(&chunk));
+    if (!chunk)
+      break;
+    chunks.push_back(std::move(chunk));
+  }
+  return chunks;
+}
+
 /// Runs `unit` over one chunk and returns the rows it produced.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
@@ -155,6 +173,159 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
   return arrow::RecordBatch::Make(outputSchema, written, std::move(arrays));
 }
 
+/// Runs `unit` over every chunk, `threads` of them at once. The chunks are
+/// independent, so this is the whole of the parallelism: nothing is shared,
+/// and each call writes only its own output buffers.
+arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
+runChunks(ExecutionUnitFn unit, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
+          const std::shared_ptr<arrow::Schema> &outputSchema, unsigned threads) {
+  unsigned workers = std::max(1u, std::min<unsigned>(threads, chunks.size()));
+  llvm::DefaultThreadPool pool(llvm::hardware_concurrency(workers));
+
+  using ChunkResult = arrow::Result<std::shared_ptr<arrow::RecordBatch>>;
+  std::vector<std::shared_future<ChunkResult>> pending;
+  pending.reserve(chunks.size());
+  for (const std::shared_ptr<arrow::RecordBatch> &chunk : chunks)
+    pending.push_back(pool.async([&, chunk] { return runChunk(unit, *chunk, outputSchema); }));
+
+  std::vector<std::shared_ptr<arrow::RecordBatch>> results;
+  results.reserve(chunks.size());
+  for (std::shared_future<ChunkResult> &task : pending) {
+    ChunkResult result = task.get();
+    if (!result.ok())
+      return result.status();
+    results.push_back(*result);
+  }
+  return results;
+}
+
+/// The measures an aggregating root ends in, in the order of the columns it
+/// answers with, or nothing when the root does not aggregate.
+FailureOr<SmallVector<AggregateKind>> measuresOf(RootOp rootOp, SymbolTable &planSymbols) {
+  SmallVector<AggregateKind> measures;
+
+  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
+  auto aggregateOp = dyn_cast_or_null<AggregateOp>(yieldOp.getValues().front().getDefiningOp());
+  if (!aggregateOp)
+    return measures;
+
+  auto measuresYield = cast<YieldOp>(aggregateOp.getMeasures().front().getTerminator());
+  for (Value yielded : measuresYield.getValues()) {
+    auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
+    auto functionOp = planSymbols.lookup<FunctionOp>(measureOp.getCallee());
+    if (!functionOp)
+      return measureOp.emitError() << "callee is not declared in this plan";
+
+    StringRef key = functionOp.getName();
+    std::optional<AggregateKind> kind = aggregateKindOf(key);
+    if (!kind)
+      return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
+    measures.push_back(*kind);
+  }
+  return measures;
+}
+
+/// Folds one column of the running totals the chunks left behind into the
+/// single value it answers with, as a one-row array.
+template <typename ArrowType>
+arrow::Result<std::shared_ptr<arrow::Array>>
+combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
+              AggregateKind kind, const arrow::Field &field) {
+  using CType = typename ArrowType::c_type;
+
+  CType running{};
+  bool seen = false;
+  for (const std::shared_ptr<arrow::RecordBatch> &partial : partials) {
+    const auto &values =
+        static_cast<const arrow::NumericArray<ArrowType> &>(*partial->column(column));
+    for (int64_t row = 0; row < values.length(); ++row) {
+      // A chunk that saw no rows left a NULL behind, and a NULL is not a
+      // value: it moves neither the running total nor the flag.
+      if (values.IsNull(row))
+        continue;
+
+      CType value = values.Value(row);
+      if (!seen) {
+        running = value;
+        seen = true;
+        continue;
+      }
+      switch (kind) {
+      // Combining is not repeating: a count of counts is their sum.
+      case AggregateKind::Count:
+      case AggregateKind::Sum:
+        running += value;
+        break;
+      case AggregateKind::Min:
+        running = std::min(running, value);
+        break;
+      case AggregateKind::Max:
+        running = std::max(running, value);
+        break;
+      }
+    }
+  }
+
+  std::shared_ptr<arrow::Buffer> values;
+  ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateBuffer(sizeof(CType)));
+  // Nothing seen leaves the zero a count of no rows answers with; a SUM, MIN
+  // or MAX of no rows says so with its validity bit instead.
+  *reinterpret_cast<CType *>(values->mutable_data()) = running;
+
+  std::shared_ptr<arrow::Buffer> validity;
+  if (field.nullable()) {
+    ARROW_ASSIGN_OR_RAISE(validity, arrow::AllocateEmptyBitmap(1));
+    if (seen)
+      arrow::bit_util::SetBit(validity->mutable_data(), 0);
+  }
+
+  return arrow::MakeArray(
+      arrow::ArrayData::Make(field.type(), 1, {std::move(validity), std::move(values)}));
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>>
+combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
+                AggregateKind kind, const arrow::Field &field) {
+  switch (field.type()->id()) {
+  case arrow::Type::INT8:
+    return combineColumn<arrow::Int8Type>(partials, column, kind, field);
+  case arrow::Type::INT16:
+    return combineColumn<arrow::Int16Type>(partials, column, kind, field);
+  case arrow::Type::INT32:
+    return combineColumn<arrow::Int32Type>(partials, column, kind, field);
+  case arrow::Type::INT64:
+    return combineColumn<arrow::Int64Type>(partials, column, kind, field);
+  case arrow::Type::FLOAT:
+    return combineColumn<arrow::FloatType>(partials, column, kind, field);
+  case arrow::Type::DOUBLE:
+    return combineColumn<arrow::DoubleType>(partials, column, kind, field);
+  case arrow::Type::DATE32:
+    return combineColumn<arrow::Date32Type>(partials, column, kind, field);
+  case arrow::Type::TIMESTAMP:
+    return combineColumn<arrow::TimestampType>(partials, column, kind, field);
+  default:
+    return arrow::Status::NotImplemented("no combining for ", field.type()->ToString());
+  }
+}
+
+/// Folds the rows the chunks left behind into the one row the plan asked
+/// for, which is what makes the answer the same however the input was
+/// chunked. No rows at all is still an answer, and this is where it comes
+/// from: a total of nothing is NULL, a count of nothing is zero.
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
+                ArrayRef<AggregateKind> measures, const std::shared_ptr<arrow::Schema> &schema) {
+  arrow::ArrayVector columns;
+  columns.reserve(measures.size());
+  for (auto [column, kind] : llvm::enumerate(measures)) {
+    ARROW_ASSIGN_OR_RAISE(
+        std::shared_ptr<arrow::Array> combined,
+        combineColumnOf(partials, static_cast<int>(column), kind, *schema->field(column)));
+    columns.push_back(std::move(combined));
+  }
+  return arrow::RecordBatch::Make(schema, /*num_rows=*/1, std::move(columns));
+}
+
 } // namespace
 
 FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
@@ -189,10 +360,15 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   struct RootShape {
     std::string tableName;
     std::shared_ptr<arrow::Schema> outputSchema;
+    /// How the running totals a root's chunks leave behind combine, one per
+    /// output column, or empty when the root does not aggregate.
+    SmallVector<AggregateKind> measures;
   };
   SmallVector<RootShape> shapes;
 
   for (PlanOp planOp : module.getOps<PlanOp>()) {
+    SymbolTable planSymbols(planOp);
+
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
       SmallVector<StringRef> names =
           llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
@@ -202,7 +378,11 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
         return rootOp.emitError() << "the result has no Arrow schema: "
                                   << schema.status().message();
 
-      shapes.push_back({inputs[shapes.size()].tableName, *schema});
+      FailureOr<SmallVector<AggregateKind>> measures = measuresOf(rootOp, planSymbols);
+      if (failed(measures))
+        return failure();
+
+      shapes.push_back({inputs[shapes.size()].tableName, *schema, std::move(*measures)});
     }
   }
 
@@ -224,47 +404,38 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     // The chunks of a table are independent, so they are the unit of
     // parallelism: each produces its own output chunk, and the results
     // concatenate without any row moving twice.
-    std::vector<std::shared_ptr<arrow::RecordBatch>> chunks;
-    arrow::TableBatchReader reader(*table->second);
-    if (chunkRows > 0)
-      reader.set_chunksize(chunkRows);
-    while (true) {
-      std::shared_ptr<arrow::RecordBatch> chunk;
-      if (arrow::Status status = reader.ReadNext(&chunk); !status.ok())
-        return emitError(loc) << "could not read '" << shape.tableName
-                              << "' in chunks: " << status.message();
-      if (!chunk)
-        break;
-      chunks.push_back(std::move(chunk));
-    }
+    arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunks =
+        chunksOf(*table->second, chunkRows);
+    if (!chunks.ok())
+      return emitError(loc) << "could not read '" << shape.tableName
+                            << "' in chunks: " << chunks.status().message();
 
-    unsigned workers = std::max(1u, std::min<unsigned>(threads, chunks.size()));
-    llvm::DefaultThreadPool pool(llvm::hardware_concurrency(workers));
+    arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
+        runChunks(*unit, *chunks, shape.outputSchema, threads);
+    if (!results.ok())
+      return emitError(loc) << "could not run the plan: " << results.status().message();
 
-    using ChunkResult = arrow::Result<std::shared_ptr<arrow::RecordBatch>>;
-    std::vector<std::shared_future<ChunkResult>> pending;
-    pending.reserve(chunks.size());
-    for (const std::shared_ptr<arrow::RecordBatch> &chunk : chunks)
-      pending.push_back(
-          pool.async([&, chunk] { return runChunk(*unit, *chunk, shape.outputSchema); }));
+    if (!shape.measures.empty()) {
+      // Each chunk left one row of running totals behind, which is what kept
+      // them independent. Folding those rows is the rest of the aggregate,
+      // and small enough to do here: there is one row per chunk.
+      arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
+          combinePartials(*results, shape.measures, shape.outputSchema);
+      if (!combined.ok())
+        return emitError(loc) << "could not combine the running totals: "
+                              << combined.status().message();
 
-    std::vector<std::shared_ptr<arrow::RecordBatch>> results;
-    results.reserve(chunks.size());
-    for (std::shared_future<ChunkResult> &task : pending) {
-      ChunkResult result = task.get();
-      if (!result.ok())
-        return emitError(loc) << "could not run the plan: " << result.status().message();
-      results.push_back(*result);
+      results = std::vector<std::shared_ptr<arrow::RecordBatch>>{*combined};
     }
 
     // A chunk every row of which was filtered out contributes nothing, and
     // an empty chunk in the result is only noise.
-    llvm::erase_if(results, [](const std::shared_ptr<arrow::RecordBatch> &chunk) {
+    llvm::erase_if(*results, [](const std::shared_ptr<arrow::RecordBatch> &chunk) {
       return chunk->num_rows() == 0;
     });
 
     arrow::Result<std::shared_ptr<arrow::Table>> result =
-        arrow::Table::FromRecordBatches(shape.outputSchema, results);
+        arrow::Table::FromRecordBatches(shape.outputSchema, *results);
     if (!result.ok())
       return emitError(loc) << "could not assemble the result: " << result.status().message();
 

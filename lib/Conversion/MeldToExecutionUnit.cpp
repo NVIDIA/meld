@@ -55,6 +55,24 @@ struct FieldValue {
   bool nullable() const { return static_cast<bool>(isNull); }
 };
 
+/// What an aggregate function keeps between rows.
+///
+/// Every one of these is a running value and, for those that can see no
+/// rows at all, a flag saying whether it has seen one. SUM of nothing is
+/// NULL rather than zero, and the flag is how that is told apart from a sum
+/// that happens to be zero. COUNT of nothing is zero, so it carries no flag.
+struct Accumulator {
+  AggregateKind kind;
+  /// The type the running value is held in, which is the measure's own
+  /// result type: Substrait's `sum:fp64` answers in fp64.
+  Type payload;
+  /// Whether the measure is over a value at all. `count()` is not, and
+  /// counts rows.
+  bool hasArgument = true;
+
+  bool tracksSeen() const { return kind != AggregateKind::Count; }
+};
+
 //===----------------------------------------------------------------------===//
 // UnitEmitter
 //===----------------------------------------------------------------------===//
@@ -65,7 +83,9 @@ public:
       : builder_(builder), loc_(loc), planSymbols_(planSymbols) {}
 
   /// Emits the body of the unit computing `rootOp` at the builder's
-  /// insertion point, reading the unit's parameters from `arguments`.
+  /// insertion point, reading the unit's parameters from `arguments`. An
+  /// aggregating root leaves one row of running totals behind, which the
+  /// runtime combines with the rows the other chunks left.
   LogicalResult emitRoot(RootOp rootOp, ValueRange arguments);
 
 private:
@@ -176,14 +196,33 @@ private:
   Value trueAndNotNull(FieldValue value);
 
   /// The chain of relational operations between a root's scan and what it
-  /// yields, scan first.
+  /// yields, scan first, with any aggregation at the top left out of it and
+  /// put in `aggregateOp` instead.
   FailureOr<SmallVector<Operation *>> collectPipeline(RootOp rootOp);
 
-  /// Emits the pipeline from `stage` onwards for one row and returns the
-  /// output row index after it, which a filter leaves alone when it drops
-  /// the row.
-  FailureOr<Value> emitStage(ArrayRef<Operation *> pipeline, size_t stage, ArrayRef<FieldValue> row,
-                             Value outputRow);
+  /// Emits the pipeline from `stage` onwards for one row, and returns the
+  /// state the loop carries on to the next row. A filter that drops a row
+  /// returns the state it was given, untouched.
+  FailureOr<SmallVector<Value>> emitStage(ArrayRef<Operation *> pipeline, size_t stage,
+                                          ArrayRef<FieldValue> row, ValueRange carried);
+
+  /// Reads the measures of `aggregateOp` and how they accumulate.
+  LogicalResult collectAccumulators(AggregateOp aggregateOp);
+
+  SmallVector<Value> initialAccumulators();
+
+  /// Folds one row's measure arguments into the running state.
+  FailureOr<SmallVector<Value>> updateAccumulators(ArrayRef<FieldValue> row, ValueRange carried);
+
+  /// One accumulator's state after `value`, which is skipped when NULL.
+  SmallVector<Value> foldAccumulator(const Accumulator &accumulator, ValueRange state,
+                                     FieldValue value);
+
+  /// What an accumulator answers once every row has been through it.
+  FieldValue finishAccumulator(const Accumulator &accumulator, ValueRange state);
+
+  /// Writes the single row an aggregate produces and reports it as one row.
+  void storeAggregate(ValueRange carried, Value outputRowsPointer);
 
   OpBuilder &builder_;
   Location loc_;
@@ -192,6 +231,11 @@ private:
   DenseMap<Value, FieldValue> bindings_;
   Value outputTable_;
   SmallVector<Type> outputFieldTypes_;
+
+  /// Null unless the root aggregates, in which case the loop carries
+  /// running totals rather than writing a row per row.
+  AggregateOp aggregateOp_;
+  SmallVector<Accumulator> accumulators_;
 };
 
 //===----------------------------------------------------------------------===//
@@ -704,17 +748,26 @@ FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) 
 
   Value relation = yieldOp.getValues().front();
   while (Operation *definingOp = relation.getDefiningOp()) {
-    pipeline.push_back(definingOp);
     if (isa<NamedTableOp>(definingOp)) {
+      pipeline.push_back(definingOp);
       std::reverse(pipeline.begin(), pipeline.end());
       return pipeline;
     }
     if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
+      pipeline.push_back(definingOp);
       relation = filterOp.getInput();
       continue;
     }
     if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
+      pipeline.push_back(definingOp);
       relation = projectOp.getInput();
+      continue;
+    }
+    // An aggregation ends the pipeline: it is not a stage a row passes
+    // through but what the rows add up to, and the loop carries it.
+    if (auto found = dyn_cast<AggregateOp>(definingOp); found && pipeline.empty()) {
+      aggregateOp_ = found;
+      relation = found.getInput();
       continue;
     }
     return definingOp->emitError() << "no lowering for this relational operation";
@@ -722,19 +775,23 @@ FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) 
   return rootOp.emitError() << "the root does not read a table";
 }
 
-FailureOr<Value> UnitEmitter::emitStage(ArrayRef<Operation *> pipeline, size_t stage,
-                                        ArrayRef<FieldValue> row, Value outputRow) {
+FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipeline, size_t stage,
+                                                     ArrayRef<FieldValue> row, ValueRange carried) {
   if (stage == pipeline.size()) {
+    if (aggregateOp_)
+      return updateAccumulators(row, carried);
+
+    Value outputRow = carried.front();
     for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
       storeField(outputTable_, column, fieldType, outputRow, row[column]);
-    return builder_.create<arith::AddIOp>(loc_, outputRow, constantIndex(1)).getResult();
+    return SmallVector<Value>{builder_.create<arith::AddIOp>(loc_, outputRow, constantIndex(1))};
   }
 
   if (auto projectOp = dyn_cast<ProjectOp>(pipeline[stage])) {
     FailureOr<SmallVector<FieldValue>> projected = emitRegion(projectOp.getExpressions(), row);
     if (failed(projected))
       return failure();
-    return emitStage(pipeline, stage + 1, *projected, outputRow);
+    return emitStage(pipeline, stage + 1, *projected, carried);
   }
 
   auto filterOp = cast<FilterOp>(pipeline[stage]);
@@ -743,25 +800,192 @@ FailureOr<Value> UnitEmitter::emitStage(ArrayRef<Operation *> pipeline, size_t s
     return failure();
 
   // A row is kept when the condition is true, so a NULL condition drops it.
-  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{builder_.getIndexType()},
-                                         trueAndNotNull(*condition), /*withElseRegion=*/true);
+  // Dropping it means carrying the state on unchanged.
+  auto ifOp = builder_.create<scf::IfOp>(loc_, carried.getTypes(), trueAndNotNull(*condition),
+                                         /*withElseRegion=*/true);
   bool ok = true;
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    FailureOr<Value> advanced = emitStage(pipeline, stage + 1, row, outputRow);
+    FailureOr<SmallVector<Value>> advanced = emitStage(pipeline, stage + 1, row, carried);
     if (failed(advanced))
       ok = false;
     else
-      builder_.create<scf::YieldOp>(loc_, ValueRange{*advanced});
+      builder_.create<scf::YieldOp>(loc_, *advanced);
 
     builder_.setInsertionPointToStart(ifOp.elseBlock());
-    builder_.create<scf::YieldOp>(loc_, ValueRange{outputRow});
+    builder_.create<scf::YieldOp>(loc_, carried);
   }
   if (!ok)
     return failure();
-  return ifOp.getResult(0);
+  return SmallVector<Value>(ifOp.getResults());
 }
+
+//===----------------------------------------------------------------------===//
+// Aggregation
+//===----------------------------------------------------------------------===//
+
+LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
+  auto keysYield = cast<YieldOp>(aggregate.getKeys().front().getTerminator());
+  if (!keysYield.getValues().empty())
+    return aggregate.emitError() << "no lowering for a grouped aggregation yet; this one groups by "
+                                 << keysYield.getValues().size() << " key(s)";
+
+  auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
+
+  for (Value yielded : measuresYield.getValues()) {
+    auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
+    auto functionOp = planSymbols_.lookup<FunctionOp>(measureOp.getCallee());
+    if (!functionOp)
+      return measureOp.emitError() << "callee is not declared in this plan";
+
+    StringRef key = functionOp.getName();
+    StringRef name = key.take_front(key.find(':'));
+
+    std::optional<AggregateKind> kind = aggregateKindOf(key);
+    if (!kind)
+      return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
+
+    Accumulator accumulator;
+    accumulator.kind = *kind;
+    accumulator.payload = payloadType(measureOp.getResult().getType());
+    accumulator.hasArgument = !measureOp.getArguments().empty();
+
+    if (measureOp.getInvocation() == AggregateInvocation::Distinct)
+      return measureOp.emitError() << "no lowering for a distinct aggregate yet";
+
+    if (accumulator.kind != AggregateKind::Count && !accumulator.hasArgument)
+      return measureOp.emitError() << "'" << name << "' has nothing to aggregate";
+
+    if (accumulator.kind != AggregateKind::Count &&
+        payloadType(measureOp.getArguments().front().getType()) != accumulator.payload)
+      return measureOp.emitError()
+             << "no lowering for '" << name << "' answering in a type other than its argument's";
+
+    accumulators_.push_back(accumulator);
+  }
+  return success();
+}
+
+SmallVector<Value> UnitEmitter::initialAccumulators() {
+  SmallVector<Value> initial;
+  for (const Accumulator &accumulator : accumulators_) {
+    initial.push_back(zeroOf(accumulator.payload));
+    if (accumulator.tracksSeen())
+      initial.push_back(constantFalse());
+  }
+  return initial;
+}
+
+SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, ValueRange state,
+                                                FieldValue value) {
+  // A NULL is not a value, so it changes nothing: not the running value, and
+  // not whether one has been seen.
+  Value counts = accumulator.hasArgument
+                     ? (value.nullable() ? negate(value.isNull) : constantTrue())
+                     : constantTrue();
+
+  Value running = state[0];
+  Value seen = accumulator.tracksSeen() ? state[1] : Value();
+
+  Value candidate;
+  switch (accumulator.kind) {
+  case AggregateKind::Sum:
+    candidate = isa<FloatType>(accumulator.payload)
+                    ? builder_.create<arith::AddFOp>(loc_, running, value.payload).getResult()
+                    : builder_.create<arith::AddIOp>(loc_, running, value.payload).getResult();
+    break;
+  case AggregateKind::Count: {
+    Value one = builder_.create<arith::ConstantIntOp>(loc_, accumulator.payload, 1);
+    candidate = builder_.create<arith::AddIOp>(loc_, running, one);
+    break;
+  }
+  case AggregateKind::Min:
+  case AggregateKind::Max: {
+    bool wantMin = accumulator.kind == AggregateKind::Min;
+    Value against =
+        isa<FloatType>(accumulator.payload)
+            ? (wantMin
+                   ? builder_.create<arith::MinimumFOp>(loc_, running, value.payload).getResult()
+                   : builder_.create<arith::MaximumFOp>(loc_, running, value.payload).getResult())
+            : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value.payload).getResult()
+                       : builder_.create<arith::MaxSIOp>(loc_, running, value.payload).getResult());
+    // The first value seen is the answer so far; there is nothing to compare
+    // it against, and zero would be the wrong thing to compare it against.
+    candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value.payload);
+    break;
+  }
+  }
+
+  SmallVector<Value> updated{builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
+  if (accumulator.tracksSeen())
+    updated.push_back(builder_.create<arith::OrIOp>(loc_, seen, counts));
+  return updated;
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::updateAccumulators(ArrayRef<FieldValue> row,
+                                                              ValueRange carried) {
+  // The measures region computes what the measures are over, and the
+  // measures themselves stand in it as the folds to perform.
+  DenseMap<Value, FieldValue> enclosing = bindings_;
+  auto restore = llvm::make_scope_exit([&] { bindings_ = enclosing; });
+
+  Block &block = aggregateOp_.getMeasures().front();
+  for (auto [argument, input] : llvm::zip_equal(block.getArguments(), row))
+    bindings_[argument] = input;
+
+  DenseMap<Value, FieldValue> measureArguments;
+  for (Operation &op : block) {
+    if (auto measureOp = dyn_cast<MeasureOp>(op)) {
+      measureArguments[measureOp.getResult()] =
+          measureOp.getArguments().empty() ? FieldValue{}
+                                           : bindings_.lookup(measureOp.getArguments().front());
+      continue;
+    }
+    if (isa<YieldOp>(op))
+      break;
+    FailureOr<FieldValue> value = emitOp(&op);
+    if (failed(value))
+      return failure();
+    bindings_[op.getResult(0)] = *value;
+  }
+
+  auto measuresYield = cast<YieldOp>(aggregateOp_.getMeasures().front().getTerminator());
+
+  SmallVector<Value> updated;
+  unsigned position = 0;
+  for (auto [accumulator, yielded] : llvm::zip_equal(accumulators_, measuresYield.getValues())) {
+    unsigned width = accumulator.tracksSeen() ? 2 : 1;
+    SmallVector<Value> folded = foldAccumulator(accumulator, carried.slice(position, width),
+                                                measureArguments.lookup(yielded));
+    updated.append(folded);
+    position += width;
+  }
+  return updated;
+}
+
+FieldValue UnitEmitter::finishAccumulator(const Accumulator &accumulator, ValueRange state) {
+  if (!accumulator.tracksSeen())
+    return FieldValue{state[0], Value()};
+  // SUM, MIN and MAX of no rows at all are NULL, not zero.
+  return FieldValue{state[0], negate(state[1])};
+}
+
+void UnitEmitter::storeAggregate(ValueRange carried, Value outputRowsPointer) {
+  Value firstRow = constantIndex(0);
+  unsigned position = 0;
+  for (auto [column, accumulator] : llvm::enumerate(accumulators_)) {
+    unsigned width = accumulator.tracksSeen() ? 2 : 1;
+    storeField(outputTable_, column, outputFieldTypes_[column], firstRow,
+               finishAccumulator(accumulator, carried.slice(position, width)));
+    position += width;
+  }
+  builder_.create<LLVM::StoreOp>(loc_, constantI64(1), outputRowsPointer);
+}
+
+//===----------------------------------------------------------------------===//
+// Whole units
+//===----------------------------------------------------------------------===//
 
 LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   FailureOr<SmallVector<Operation *>> pipeline = collectPipeline(rootOp);
@@ -771,6 +995,9 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   auto scanOp = cast<NamedTableOp>(pipeline->front());
   ArrayRef<Type> inputFieldTypes = scanOp.getResult().getType().getFieldTypes();
   outputFieldTypes_ = llvm::to_vector(rootOp.getRelationType().getFieldTypes());
+
+  if (aggregateOp_ && failed(collectAccumulators(aggregateOp_)))
+    return failure();
 
   Value start = arguments[0], stride = arguments[1], numRows = arguments[2];
   Value inputTable = arguments[3];
@@ -782,7 +1009,12 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   Value upper = builder_.create<arith::IndexCastOp>(loc_, index, numRows);
   Value step = builder_.create<arith::IndexCastOp>(loc_, index, stride);
 
-  auto forOp = builder_.create<scf::ForOp>(loc_, lower, upper, step, ValueRange{constantIndex(0)});
+  // What the loop carries is either where the next row goes, or the running
+  // totals. Either way a filter that drops a row passes it on untouched.
+  SmallVector<Value> initial =
+      aggregateOp_ ? initialAccumulators() : SmallVector<Value>{constantIndex(0)};
+
+  auto forOp = builder_.create<scf::ForOp>(loc_, lower, upper, step, initial);
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(forOp.getBody());
@@ -792,10 +1024,16 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     for (auto [column, fieldType] : llvm::enumerate(inputFieldTypes))
       scanned.push_back(loadField(inputTable, column, fieldType, row));
 
-    FailureOr<Value> advanced = emitStage(*pipeline, 1, scanned, forOp.getRegionIterArg(0));
+    FailureOr<SmallVector<Value>> advanced =
+        emitStage(*pipeline, 1, scanned, forOp.getRegionIterArgs());
     if (failed(advanced))
       return failure();
-    builder_.create<scf::YieldOp>(loc_, ValueRange{*advanced});
+    builder_.create<scf::YieldOp>(loc_, *advanced);
+  }
+
+  if (aggregateOp_) {
+    storeAggregate(forOp.getResults(), outputRowsPointer);
+    return success();
   }
 
   Value written =

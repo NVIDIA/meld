@@ -16,6 +16,8 @@
 #define MELD_EXECUTION_EXECUTIONUNITABI_H
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace mlir::meld {
 
@@ -64,6 +66,29 @@ using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numRows,
 
 /// The name the lowering gives the function it generates for a root.
 inline constexpr const char *executionUnitPrefix = "meld_unit_";
+
+/// The aggregate functions a unit knows how to accumulate.
+///
+/// A unit sees one chunk, so an aggregating one can only leave one row of
+/// running totals behind, which is what keeps the chunks independent. The
+/// runtime folds those rows into the one row the plan asked for, so both
+/// ends have to read a measure the same way; this is where they agree on it.
+enum class AggregateKind { Sum, Count, Min, Max };
+
+/// The kind the Substrait function key `name` asks for, `sum:fp64` being a
+/// sum, or nothing when it is not one of these.
+inline std::optional<AggregateKind> aggregateKindOf(std::string_view name) {
+  std::string_view bare = name.substr(0, name.find(':'));
+  if (bare == "sum")
+    return AggregateKind::Sum;
+  if (bare == "count")
+    return AggregateKind::Count;
+  if (bare == "min")
+    return AggregateKind::Min;
+  if (bare == "max")
+    return AggregateKind::Max;
+  return std::nullopt;
+}
 
 } // namespace mlir::meld
 
