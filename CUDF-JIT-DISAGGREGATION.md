@@ -76,7 +76,7 @@ attributes are set.
 | `meld.call @fn(…) options {…}` | Scalar function call | `ScalarFunction` |
 | `meld.measure @fn(…) options {…}` | Aggregate function call, in `measures` only | `AggregateFunction` |
 | `meld.if_then { … } …` | Condition and value regions per clause, then else; regions keep arms lazy | `IfThen` |
-| `meld.cast %x to T failure <error\|return_null>` | Cast with failure behaviour | `Cast` |
+| `meld.cast %x : T to U failure <error\|return_null>` | Cast with failure behaviour | `Cast` |
 | `meld.fragment<target> (%inputs) { … }` | Relations one backend executes | `ExtensionSingleRel` / `ExtensionMultiRel` |
 
 ### 1.4 Additions when needed

@@ -351,6 +351,48 @@ LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 }
 
 //===----------------------------------------------------------------------===//
+// CastOp
+//===----------------------------------------------------------------------===//
+
+static ParseResult parseCastFailureBehavior(OpAsmParser &parser,
+                                            CastFailureBehaviorAttr &behavior) {
+  SMLoc loc = parser.getCurrentLocation();
+  StringRef keyword;
+  if (parser.parseKeyword(&keyword))
+    return failure();
+
+  std::optional<CastFailureBehavior> value = symbolizeCastFailureBehavior(keyword);
+  if (!value)
+    return parser.emitError(loc) << "expected 'error' or 'return_null', got '" << keyword << "'";
+
+  behavior = CastFailureBehaviorAttr::get(parser.getContext(), *value);
+  return success();
+}
+
+static void printCastFailureBehavior(OpAsmPrinter &printer, Operation *,
+                                     CastFailureBehaviorAttr behavior) {
+  printer << stringifyCastFailureBehavior(behavior.getValue());
+}
+
+LogicalResult CastOp::verify() {
+  Type input = getInput().getType();
+  Type result = getResult().getType();
+
+  if (input == result)
+    return emitOpError() << "casts " << input << " to itself";
+
+  bool resultIsNullable = isa<NullableType>(result);
+  if (isa<NullableType>(input) && !resultIsNullable)
+    return emitOpError() << "casts from " << input << ", which may be NULL, to " << result
+                         << ", which may not";
+
+  if (getFailure() == CastFailureBehavior::ReturnNull && !resultIsNullable)
+    return emitOpError() << "returns NULL on failure, but " << result << " has no NULL to return";
+
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 

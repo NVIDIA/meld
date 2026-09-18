@@ -37,9 +37,11 @@ def Meld_Dialect : Dialect {
       pinned by hand.
   }];
 
+  let useDefaultAttributePrinterParser = 1;
   let useDefaultTypePrinterParser = 1;
 
   let extraClassDeclaration = [{
+    void registerAttributes();
     void registerOps();
     void registerTypes();
   }];

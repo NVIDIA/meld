@@ -9,6 +9,7 @@
 #ifndef MELD_DIALECT_MELD_IR_MELDOPS_TD
 #define MELD_DIALECT_MELD_IR_MELDOPS_TD
 
+include "meld/Dialect/Meld/IR/MeldAttrs.td"
 include "meld/Dialect/Meld/IR/MeldDialect.td"
 include "meld/Dialect/Meld/IR/MeldTypes.td"
 
@@ -372,6 +373,50 @@ def Meld_CallOp : Meld_Op<"call", [
   let assemblyFormat = [{
     $callee `(` $arguments `)` (`options` $options^)? attr-dict
     `:` functional-type($arguments, $result)
+  }];
+
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.cast
+//===----------------------------------------------------------------------===//
+
+def Meld_CastOp : Meld_Op<"cast", [Pure]> {
+  let summary = "a conversion between field types";
+  let description = [{
+    Substrait's `Cast`, with the failure behaviour it insists on: a value the
+    conversion cannot represent either raises an error or becomes NULL.
+
+    Two things follow from that, and are checked:
+
+    * `return_null` needs somewhere to put the NULL it returns, so the result
+      of such a cast is nullable.
+    * an input that may be NULL yields NULL, which is not a failure and not
+      governed by the failure behaviour, so the result of a cast from a
+      nullable type is nullable too.
+
+    A cast to the type the value already has says nothing, and the dialect
+    does not carry it.
+
+    ```mlir
+    %price = meld.cast %amount : i64 to !meld.nullable<f64> failure return_null
+    %exact = meld.cast %reading : !meld.nullable<f64> to !meld.nullable<i64>
+        failure error
+    ```
+  }];
+
+  let arguments = (ins
+    Meld_FieldType:$input,
+    Meld_CastFailureBehaviorAttr:$failure);
+
+  let results = (outs Meld_FieldType:$result);
+
+  // The behaviour is written as the bare keyword, not as the attribute's
+  // standalone spelling, which would repeat the operation's own name.
+  let assemblyFormat = [{
+    $input attr-dict `:` type($input) `to` type($result)
+    `failure` custom<CastFailureBehavior>($failure)
   }];
 
   let hasVerifier = 1;

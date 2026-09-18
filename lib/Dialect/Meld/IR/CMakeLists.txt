@@ -1,9 +1,11 @@
 add_mlir_library(MLIRMeldDialect
+  MeldAttrs.cpp
   MeldDialect.cpp
   MeldOps.cpp
   MeldTypes.cpp
 
   DEPENDS
+  MLIRMeldAttrsIncGen
   MLIRMeldDialectIncGen
   MLIRMeldEnumsIncGen
   MLIRMeldOpsIncGen

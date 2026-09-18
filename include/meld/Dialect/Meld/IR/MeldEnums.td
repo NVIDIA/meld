@@ -23,4 +23,17 @@ def Meld_TimeUnit : I32EnumAttr<"TimeUnit",
   let cppNamespace = "::mlir::meld";
 }
 
+// Substrait's FailureBehavior, without UNSPECIFIED: a cast that does not say
+// what a failure does cannot be run without guessing.
+def Meld_CastFailureBehavior : I32EnumAttr<"CastFailureBehavior",
+    "What a cast does with a value it cannot convert", [
+  I32EnumAttrCase<"Error", 0, "error">,
+  I32EnumAttrCase<"ReturnNull", 1, "return_null">,
+]> {
+  let cppNamespace = "::mlir::meld";
+  // The attribute is the dialect's own, defined in MeldAttrs.td, and not the
+  // integer wrapper an enumeration generates by default.
+  let genSpecializedAttr = 0;
+}
+
 #endif // MELD_DIALECT_MELD_IR_MELDENUMS_TD

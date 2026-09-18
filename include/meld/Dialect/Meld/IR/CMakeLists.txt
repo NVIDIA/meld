@@ -8,6 +8,11 @@ mlir_tablegen(MeldDialect.h.inc -gen-dialect-decls -dialect=meld)
 mlir_tablegen(MeldDialect.cpp.inc -gen-dialect-defs -dialect=meld)
 add_public_tablegen_target(MLIRMeldDialectIncGen)
 
+set(LLVM_TARGET_DEFINITIONS MeldAttrs.td)
+mlir_tablegen(MeldAttrs.h.inc -gen-attrdef-decls -attrdefs-dialect=meld)
+mlir_tablegen(MeldAttrs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=meld)
+add_public_tablegen_target(MLIRMeldAttrsIncGen)
+
 set(LLVM_TARGET_DEFINITIONS MeldTypes.td)
 mlir_tablegen(MeldTypes.h.inc -gen-typedef-decls -typedefs-dialect=meld)
 mlir_tablegen(MeldTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=meld)

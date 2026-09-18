@@ -9,6 +9,7 @@
 #ifndef MELD_DIALECT_MELD_IR_MELDOPS_H
 #define MELD_DIALECT_MELD_IR_MELDOPS_H
 
+#include "meld/Dialect/Meld/IR/MeldAttrs.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 #include "meld/Dialect/Meld/IR/MeldTypes.h"
 
