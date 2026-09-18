@@ -393,6 +393,102 @@ LogicalResult CastOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// IfThenOp
+//===----------------------------------------------------------------------===//
+
+ParseResult IfThenOp::parse(OpAsmParser &parser, OperationState &state) {
+  if (parser.parseOptionalAttrDictWithKeyword(state.attributes))
+    return failure();
+
+  // A condition, then its value, for as many clauses as are written, and the
+  // else arm last.
+  do {
+    if (parser.parseRegion(*state.addRegion()) || parser.parseKeyword("then") ||
+        parser.parseRegion(*state.addRegion()))
+      return failure();
+    if (parser.parseKeyword("else"))
+      return failure();
+  } while (succeeded(parser.parseOptionalKeyword("if")));
+
+  SMLoc otherwiseLoc = parser.getCurrentLocation();
+  Region *otherwise = state.addRegion();
+  if (parser.parseRegion(*otherwise))
+    return failure();
+
+  // The operation's type is the one the else arm yields, so an else arm that
+  // yields nothing recognisable leaves nothing to call the result.
+  if (otherwise->empty() || otherwise->front().empty())
+    return parser.emitError(otherwiseLoc) << "expected the else arm to yield one value";
+  auto yieldOp = dyn_cast<YieldOp>(otherwise->front().back());
+  if (!yieldOp || yieldOp.getValues().size() != 1)
+    return parser.emitError(otherwiseLoc) << "expected the else arm to yield one value";
+
+  state.addTypes(yieldOp.getValues().front().getType());
+  return success();
+}
+
+void IfThenOp::print(OpAsmPrinter &printer) {
+  printer.printOptionalAttrDictWithKeyword((*this)->getAttrs());
+  for (unsigned clause = 0, clauses = getNumClauses(); clause < clauses; ++clause) {
+    printer << (clause == 0 ? " " : " else if ");
+    printer.printRegion(getCondition(clause));
+    printer << " then ";
+    printer.printRegion(getValue(clause));
+  }
+  printer << " else ";
+  printer.printRegion(getOtherwise());
+}
+
+/// The type `region` yields, when it yields exactly one value. `expectation`
+/// completes "expected ..." in the error, as "a clause to yield exactly one
+/// condition".
+static FailureOr<Type> getYieldedType(Region &region, const Twine &expectation) {
+  auto yieldOp = cast<YieldOp>(region.front().getTerminator());
+  if (yieldOp.getValues().size() != 1) {
+    yieldOp.emitOpError() << "expected " << expectation << ", got "
+                          << counted(yieldOp.getValues().size(), "value");
+    return failure();
+  }
+  return yieldOp.getValues().front().getType();
+}
+
+LogicalResult IfThenOp::verify() {
+  size_t numArms = getArms().size();
+  if (numArms < 3 || numArms % 2 == 0)
+    return emitOpError() << "expected a condition and a value for each clause and a value "
+                            "for else, which is an odd number of at least three, got "
+                         << counted(numArms, "region");
+
+  Type resultType = getResult().getType();
+  for (unsigned clause = 0, clauses = getNumClauses(); clause < clauses; ++clause) {
+    FailureOr<Type> conditionType =
+        getYieldedType(getCondition(clause), "a clause to yield exactly one condition");
+    if (failed(conditionType))
+      return failure();
+    if (!isConditionType(*conditionType))
+      return emitOpError() << "expected the condition of clause " << clause
+                           << " to be of type i1 or !meld.nullable<i1>, got " << *conditionType;
+
+    FailureOr<Type> valueType =
+        getYieldedType(getValue(clause), "a clause to yield exactly one value");
+    if (failed(valueType))
+      return failure();
+    if (*valueType != resultType)
+      return emitOpError() << "expected clause " << clause << " to yield " << resultType
+                           << ", the type of the operation, got " << *valueType;
+  }
+
+  FailureOr<Type> otherwiseType =
+      getYieldedType(getOtherwise(), "the else arm to yield exactly one value");
+  if (failed(otherwiseType))
+    return failure();
+  if (*otherwiseType != resultType)
+    return emitOpError() << "expected the else arm to yield " << resultType
+                         << ", the type of the operation, got " << *otherwiseType;
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 

@@ -423,6 +423,79 @@ def Meld_CastOp : Meld_Op<"cast", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
+// meld.if_then
+//===----------------------------------------------------------------------===//
+
+def Meld_IfThenOp : Meld_Op<"if_then", [
+    Pure, NoRegionArguments, SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "the value of the first clause whose condition holds";
+  let description = [{
+    Substrait's `IfThen`. Each clause is two regions, a condition and the
+    value to take when it holds, and a last region gives the value to take
+    when none of them does.
+
+    The arms are regions rather than operands so that only the clauses that
+    are reached are evaluated. A later clause may divide by a value an
+    earlier condition has just ruled out, which is the shape SQL's `CASE`
+    takes and which operands would evaluate anyway.
+
+    A condition may be NULL, and a NULL condition does not hold, so the next
+    clause is tried. Every value arm yields the type of the operation
+    exactly; where Substrait's arms disagree, the importer inserts the casts
+    that reconcile them rather than leaving a backend to guess at one.
+
+    Substrait may leave `else` out, which makes the result NULL when no
+    condition holds. Here the arm is always written, and the importer
+    supplies a `meld.null` for it, so that a reader need not know the rule
+    to know what the operation produces.
+
+    The result type is not written: it is the type the else arm yields.
+
+    ```mlir
+    %bucket = meld.if_then {
+      %hot = meld.call @gt(%reading, %high) : (f64, f64) -> i1
+      meld.yield %hot : i1
+    } then {
+      %two = meld.literal 2 : i64
+      meld.yield %two : i64
+    } else if {
+      %warm = meld.call @gt(%reading, %low) : (f64, f64) -> i1
+      meld.yield %warm : i1
+    } then {
+      %one = meld.literal 1 : i64
+      meld.yield %one : i64
+    } else {
+      %zero = meld.literal 0 : i64
+      meld.yield %zero : i64
+    }
+    ```
+  }];
+
+  let results = (outs Meld_FieldType:$result);
+
+  // A condition and a value for each clause, and the else arm last, which is
+  // what makes the count odd.
+  let regions = (region VariadicRegion<SizedRegion<1>>:$arms);
+
+  let extraClassDeclaration = [{
+    /// The number of if/then clauses, which is at least one.
+    unsigned getNumClauses() { return (getArms().size() - 1) / 2; }
+
+    /// The region computing the condition of clause `clause`.
+    Region &getCondition(unsigned clause) { return getArms()[2 * clause]; }
+
+    /// The region computing the value of clause `clause`.
+    Region &getValue(unsigned clause) { return getArms()[2 * clause + 1]; }
+
+    /// The region computing the value taken when no condition holds.
+    Region &getOtherwise() { return getArms().back(); }
+  }];
+
+  let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // meld.yield
 //===----------------------------------------------------------------------===//
 
