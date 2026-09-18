@@ -16,11 +16,24 @@ class Pass;
 
 namespace meld {
 
+/// What kind of machine a unit is being compiled for. The loop body is the
+/// same for both; what differs is where a thread's first row and its stride
+/// come from, and how a thread claims the output row it writes.
+enum class UnitTarget {
+  /// One thread owns the output, and the loop carries where the next row
+  /// goes.
+  Cpu,
+
+  /// Many lanes share the output, and a lane claims a row by bumping the
+  /// count of them. Rows come out in no particular order.
+  Gpu,
+};
+
 /// Replaces each `meld.root` with the function that computes it: one loop
 /// over the rows of the root's scan, with its filters and projections fused
 /// into the body. See `meld/Execution/ExecutionUnitABI.h` for how the
 /// function is called.
-std::unique_ptr<Pass> createConvertMeldToExecutionUnitPass();
+std::unique_ptr<Pass> createConvertMeldToExecutionUnitPass(UnitTarget target = UnitTarget::Cpu);
 
 } // namespace meld
 } // namespace mlir

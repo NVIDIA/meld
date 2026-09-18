@@ -11,8 +11,10 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/JitEngine.h"
+#include "meld/Execution/PtxCompiler.h"
 #include "meld/Execution/RunPlan.h"
 #include "meld/Execution/Target.h"
 
@@ -81,6 +83,16 @@ cl::opt<unsigned> gridSize("gpu-grid-size",
 
 cl::opt<bool> printInputs("print-inputs", cl::desc("Print the tables read, before running"));
 
+#if MELD_ENABLE_NVPTX
+cl::opt<bool> printPtx("print-ptx",
+                       cl::desc("Compile the plan for a GPU, print the PTX and stop. Needs no "
+                                "GPU and reads no tables"));
+
+cl::opt<std::string>
+    architecture("gpu-arch", cl::desc("The compute capability to compile PTX for, as in sm_80"),
+                 cl::value_desc("sm_XX"), cl::init(defaultArchitecture));
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -96,6 +108,9 @@ int main(int argc, char **argv) {
 
   DialectRegistry registry;
   registerJitDialects(registry);
+#if MELD_ENABLE_NVPTX
+  registerPtxDialects(registry);
+#endif
   MLIRContext context(registry);
 
   llvm::SourceMgr sourceManager;
@@ -105,6 +120,18 @@ int main(int argc, char **argv) {
   OwningOpRef<ModuleOp> module = parseSourceFile<ModuleOp>(sourceManager, &context);
   if (!module)
     return 1;
+
+#if MELD_ENABLE_NVPTX
+  // Compiling a plan for a GPU does not need one, and neither does reading
+  // what came out, so this happens before any table is opened.
+  if (printPtx) {
+    FailureOr<std::string> ptx = compileToPtx(*module, architecture);
+    if (failed(ptx))
+      return 1;
+    llvm::outs() << *ptx;
+    return 0;
+  }
+#endif
 
   llvm::StringMap<std::string> pathsByTable;
   for (StringRef binding : tableBindings) {

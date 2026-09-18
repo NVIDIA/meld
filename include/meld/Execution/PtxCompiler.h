@@ -1,0 +1,52 @@
+//===- PtxCompiler.h - Compiling a plan for a GPU ---------------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// The other end of the same compiler. A plan lowers to the same loop for
+// both machines, and only the last step differs: where the CPU hands the
+// LLVM module to ORC, this hands it to the NVPTX backend and gets back the
+// text a driver will assemble.
+//
+// This needs no GPU, only LLVM's NVPTX target, so a machine with none can
+// still compile a plan for one and be tested on what comes out.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_EXECUTION_PTXCOMPILER_H
+#define MELD_EXECUTION_PTXCOMPILER_H
+
+#include "meld/Config.h"
+
+#if MELD_ENABLE_NVPTX
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/StringRef.h"
+
+#include <string>
+
+namespace mlir::meld {
+
+/// Registers what compiling a plan for a GPU needs to parse and translate.
+void registerPtxDialects(DialectRegistry &registry);
+
+/// Compiles the plans in `module` into PTX for `architecture`, which names
+/// a compute capability the way the toolchain does, as in `sm_80`.
+/// `module` is consumed.
+FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture, unsigned optimise = 3);
+
+/// The architecture to compile for when nothing says otherwise. Every GPU
+/// Meld is likely to meet can load PTX built for this and assemble it for
+/// itself, so it is a floor rather than a guess.
+inline constexpr const char *defaultArchitecture = "sm_70";
+
+} // namespace mlir::meld
+
+#endif // MELD_ENABLE_NVPTX
+
+#endif // MELD_EXECUTION_PTXCOMPILER_H

@@ -9,5 +9,6 @@ add_mlir_library(MLIRMeldConversion
   MLIRLLVMDialect
   MLIRPass
   MLIRSCFDialect
+  MLIRNVVMDialect
   MLIRSupport
   )

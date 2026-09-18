@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
   registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect, mlir::scf::SCFDialect,
                   mlir::LLVM::LLVMDialect>();
 
-  mlir::registerPass(mlir::meld::createConvertMeldToExecutionUnitPass);
+  mlir::registerPass([] { return mlir::meld::createConvertMeldToExecutionUnitPass(); });
 
   return mlir::asMainReturnCode(mlir::MlirOptMain(argc, argv, "Meld optimiser driver\n", registry));
 }

@@ -21,6 +21,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -79,16 +80,37 @@ struct Accumulator {
 
 class UnitEmitter {
 public:
-  UnitEmitter(OpBuilder &builder, Location loc, SymbolTable &planSymbols)
-      : builder_(builder), loc_(loc), planSymbols_(planSymbols) {}
+  UnitEmitter(OpBuilder &builder, Location loc, SymbolTable &planSymbols, UnitTarget unitTarget)
+      : builder_(builder), loc_(loc), planSymbols_(planSymbols), unitTarget_(unitTarget) {}
 
   /// Emits the body of the unit computing `rootOp` at the builder's
   /// insertion point, reading the unit's parameters from `arguments`. An
-  /// aggregating root leaves one row of running totals behind, which the
-  /// runtime combines with the rows the other chunks left.
+  /// aggregating root leaves a row of running totals behind, one per CPU
+  /// thread or GPU lane, which the runtime combines.
   LogicalResult emitRoot(RootOp rootOp, ValueRange arguments);
 
 private:
+  bool onGpu() const { return unitTarget_ == UnitTarget::Gpu; }
+
+  /// The rows this thread is to run, given the `start` and `stride` the
+  /// unit was called with.
+  ///
+  /// A CPU thread is told both outright. A GPU lane is told where in the
+  /// grid it is instead, and the two compose rather than one replacing the
+  /// other: the lane runs the rows `start + lane`, stepping by `stride`
+  /// times the number of lanes. Calling a kernel with 0 and 1, which is
+  /// what the runtime does, hands each lane its own rows.
+  std::pair<Value, Value> threadRows(Value start, Value stride);
+
+  /// The index of the output row this thread may write, and a claim on it.
+  ///
+  /// One CPU thread owns its output buffer, so the loop carries where the
+  /// next row goes and this is not used. On a GPU every lane writes to the
+  /// same buffer, and the count of rows written is also the claim on the
+  /// next one: bumping it atomically both reserves a row and keeps the
+  /// count. Nothing orders the lanes, so nothing orders the rows.
+  Value claimOutputRow();
+
   /// The type a field is held in, which is also how Arrow stores it: a date
   /// is a day count, a timestamp a tick count, everything else itself.
   Type payloadType(Type fieldType) const;
@@ -96,6 +118,16 @@ private:
   /// Whether a field's values buffer is a bitmap rather than an array of
   /// elements, which is how Arrow stores booleans.
   static bool isBitPacked(Type payloadType);
+
+  /// Ends the block being built with the state it carries to the next
+  /// iteration, if it carries any. MLIR's builders write the `scf.yield`
+  /// themselves for a loop or conditional with no results, and a block
+  /// takes only one terminator, so there is nothing left to do for those.
+  /// A loop carries nothing only when a GPU lane is streaming rows out: it
+  /// claims each output row as it writes it, so no position has to travel
+  /// with the loop. A GPU lane that aggregates carries its running totals,
+  /// the same as a CPU chunk.
+  void yieldState(ValueRange state);
 
   Value constantIndex(int64_t value);
   Value constantI64(int64_t value);
@@ -221,15 +253,17 @@ private:
   /// What an accumulator answers once every row has been through it.
   FieldValue finishAccumulator(const Accumulator &accumulator, ValueRange state);
 
-  /// Writes the single row an aggregate produces and reports it as one row.
-  void storeAggregate(ValueRange carried, Value outputRowsPointer);
+  /// Writes the row of running totals this thread arrived at.
+  void storeAggregate(ValueRange carried);
 
   OpBuilder &builder_;
   Location loc_;
   SymbolTable &planSymbols_;
+  UnitTarget unitTarget_;
 
   DenseMap<Value, FieldValue> bindings_;
   Value outputTable_;
+  Value outputRowsPointer_;
   SmallVector<Type> outputFieldTypes_;
 
   /// Null unless the root aggregates, in which case the loop carries
@@ -255,6 +289,12 @@ Type UnitEmitter::payloadType(Type fieldType) const {
 bool UnitEmitter::isBitPacked(Type payloadType) {
   auto intType = dyn_cast<IntegerType>(payloadType);
   return intType && intType.getWidth() == 1;
+}
+
+void UnitEmitter::yieldState(ValueRange state) {
+  if (state.empty())
+    return;
+  builder_.create<scf::YieldOp>(loc_, state);
 }
 
 Value UnitEmitter::constantIndex(int64_t value) {
@@ -286,6 +326,39 @@ Value UnitEmitter::negate(Value condition) {
 
 Value UnitEmitter::asOffset(Value indexValue) {
   return builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), indexValue);
+}
+
+//===----------------------------------------------------------------------===//
+// Which rows a thread runs, and where it puts them
+//===----------------------------------------------------------------------===//
+
+std::pair<Value, Value> UnitEmitter::threadRows(Value start, Value stride) {
+  if (!onGpu())
+    return {start, stride};
+
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  auto widen = [&](Value value) -> Value {
+    return builder_.create<arith::ExtUIOp>(loc_, i64, value);
+  };
+
+  Value lane = builder_.create<arith::AddIOp>(
+      loc_, widen(builder_.create<NVVM::ThreadIdXOp>(loc_, i32)),
+      builder_.create<arith::MulIOp>(loc_, widen(builder_.create<NVVM::BlockIdXOp>(loc_, i32)),
+                                     widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32))));
+  Value lanes =
+      builder_.create<arith::MulIOp>(loc_, widen(builder_.create<NVVM::GridDimXOp>(loc_, i32)),
+                                     widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32)));
+
+  return {builder_.create<arith::AddIOp>(loc_, start, lane),
+          builder_.create<arith::MulIOp>(loc_, stride, lanes)};
+}
+
+Value UnitEmitter::claimOutputRow() {
+  Value claimed =
+      builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, outputRowsPointer_,
+                                         constantI64(1), LLVM::AtomicOrdering::monotonic);
+  return builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), claimed);
 }
 
 //===----------------------------------------------------------------------===//
@@ -781,9 +854,14 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
     if (aggregateOp_)
       return updateAccumulators(row, carried);
 
-    Value outputRow = carried.front();
+    // On a GPU the row is claimed here and the loop carries nothing; on the
+    // CPU it is what the loop carries, and carrying the next one on is how
+    // a kept row is told from a dropped one.
+    Value outputRow = onGpu() ? claimOutputRow() : carried.front();
     for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
       storeField(outputTable_, column, fieldType, outputRow, row[column]);
+    if (onGpu())
+      return SmallVector<Value>{};
     return SmallVector<Value>{builder_.create<arith::AddIOp>(loc_, outputRow, constantIndex(1))};
   }
 
@@ -811,10 +889,10 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
     if (failed(advanced))
       ok = false;
     else
-      builder_.create<scf::YieldOp>(loc_, *advanced);
+      yieldState(*advanced);
 
     builder_.setInsertionPointToStart(ifOp.elseBlock());
-    builder_.create<scf::YieldOp>(loc_, carried);
+    yieldState(carried);
   }
   if (!ok)
     return failure();
@@ -971,16 +1049,20 @@ FieldValue UnitEmitter::finishAccumulator(const Accumulator &accumulator, ValueR
   return FieldValue{state[0], negate(state[1])};
 }
 
-void UnitEmitter::storeAggregate(ValueRange carried, Value outputRowsPointer) {
-  Value firstRow = constantIndex(0);
+void UnitEmitter::storeAggregate(ValueRange carried) {
+  // Every GPU lane arrives at running totals of its own and leaves them as
+  // a row, exactly as every CPU chunk does. The runtime folds all of those
+  // rows into the one the plan asked for, however many threads left them.
+  Value row = onGpu() ? claimOutputRow() : constantIndex(0);
   unsigned position = 0;
   for (auto [column, accumulator] : llvm::enumerate(accumulators_)) {
     unsigned width = accumulator.tracksSeen() ? 2 : 1;
-    storeField(outputTable_, column, outputFieldTypes_[column], firstRow,
+    storeField(outputTable_, column, outputFieldTypes_[column], row,
                finishAccumulator(accumulator, carried.slice(position, width)));
     position += width;
   }
-  builder_.create<LLVM::StoreOp>(loc_, constantI64(1), outputRowsPointer);
+  if (!onGpu())
+    builder_.create<LLVM::StoreOp>(loc_, constantI64(1), outputRowsPointer_);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1002,17 +1084,21 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   Value start = arguments[0], stride = arguments[1], numRows = arguments[2];
   Value inputTable = arguments[3];
   outputTable_ = arguments[4];
-  Value outputRowsPointer = arguments[5];
+  outputRowsPointer_ = arguments[5];
 
+  auto [firstRow, rowStride] = threadRows(start, stride);
   Type index = builder_.getIndexType();
-  Value lower = builder_.create<arith::IndexCastOp>(loc_, index, start);
+  Value lower = builder_.create<arith::IndexCastOp>(loc_, index, firstRow);
   Value upper = builder_.create<arith::IndexCastOp>(loc_, index, numRows);
-  Value step = builder_.create<arith::IndexCastOp>(loc_, index, stride);
+  Value step = builder_.create<arith::IndexCastOp>(loc_, index, rowStride);
 
-  // What the loop carries is either where the next row goes, or the running
-  // totals. Either way a filter that drops a row passes it on untouched.
-  SmallVector<Value> initial =
-      aggregateOp_ ? initialAccumulators() : SmallVector<Value>{constantIndex(0)};
+  // What the loop carries is the running totals, or where the next row
+  // goes, or on a GPU nothing at all, because a lane claims each row as it
+  // writes it. Either way a filter that drops a row passes the state on
+  // untouched.
+  SmallVector<Value> initial = aggregateOp_ ? initialAccumulators()
+                               : onGpu()    ? SmallVector<Value>{}
+                                            : SmallVector<Value>{constantIndex(0)};
 
   auto forOp = builder_.create<scf::ForOp>(loc_, lower, upper, step, initial);
   {
@@ -1028,17 +1114,21 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
         emitStage(*pipeline, 1, scanned, forOp.getRegionIterArgs());
     if (failed(advanced))
       return failure();
-    builder_.create<scf::YieldOp>(loc_, *advanced);
+    yieldState(*advanced);
   }
 
   if (aggregateOp_) {
-    storeAggregate(forOp.getResults(), outputRowsPointer);
+    storeAggregate(forOp.getResults());
     return success();
   }
 
+  // On a GPU the rows counted themselves as they were claimed.
+  if (onGpu())
+    return success();
+
   Value written =
       builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), forOp.getResult(0));
-  builder_.create<LLVM::StoreOp>(loc_, written, outputRowsPointer);
+  builder_.create<LLVM::StoreOp>(loc_, written, outputRowsPointer_);
   return success();
 }
 
@@ -1050,6 +1140,12 @@ struct ConvertMeldToExecutionUnitPass
     : public PassWrapper<ConvertMeldToExecutionUnitPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertMeldToExecutionUnitPass)
 
+  ConvertMeldToExecutionUnitPass() = default;
+  ConvertMeldToExecutionUnitPass(const ConvertMeldToExecutionUnitPass &other) : PassWrapper(other) {
+    target = other.target;
+  }
+  explicit ConvertMeldToExecutionUnitPass(UnitTarget target) { this->target = target; }
+
   StringRef getArgument() const final { return "meld-to-execution-unit"; }
 
   StringRef getDescription() const final {
@@ -1057,8 +1153,15 @@ struct ConvertMeldToExecutionUnitPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const final {
-    registry.insert<arith::ArithDialect, func::FuncDialect, scf::SCFDialect, LLVM::LLVMDialect>();
+    registry.insert<arith::ArithDialect, func::FuncDialect, scf::SCFDialect, LLVM::LLVMDialect,
+                    NVVM::NVVMDialect>();
   }
+
+  Option<UnitTarget> target{
+      *this, "target", llvm::cl::desc("The machine the units are to run on"),
+      llvm::cl::init(UnitTarget::Cpu),
+      llvm::cl::values(clEnumValN(UnitTarget::Cpu, "cpu", "One thread per chunk"),
+                       clEnumValN(UnitTarget::Gpu, "gpu", "One GPU lane per stride"))};
 
   void runOnOperation() final;
 };
@@ -1082,7 +1185,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
       Block *entry = funcOp.addEntryBlock();
 
       OpBuilder bodyBuilder(entry, entry->begin());
-      UnitEmitter emitter(bodyBuilder, rootOp.getLoc(), planSymbols);
+      UnitEmitter emitter(bodyBuilder, rootOp.getLoc(), planSymbols, target);
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
       bodyBuilder.create<func::ReturnOp>(rootOp.getLoc());
@@ -1094,6 +1197,6 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
 } // namespace
 
-std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass() {
-  return std::make_unique<ConvertMeldToExecutionUnitPass>();
+std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass(UnitTarget target) {
+  return std::make_unique<ConvertMeldToExecutionUnitPass>(target);
 }
