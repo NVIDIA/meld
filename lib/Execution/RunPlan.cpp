@@ -12,6 +12,7 @@
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/CudaDevice.h"
+#include "meld/Execution/CudfRunner.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
@@ -373,9 +374,13 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
                                       << " target: " << unavailableBecause(options.target);
 
+  // cuDF is not another way of compiling the plan but another thing to
+  // run it, so it takes the plan as it stands and none of what follows
+  // applies to it.
+#if MELD_ENABLE_CUDF
   if (options.target == Target::Cudf)
-    return emitError(module.getLoc())
-           << "the " << targetName(options.target) << " target is not wired up to run plans yet";
+    return runPlanWithCudf(module, tables);
+#endif
 
   // What each root produces has to be read off the plan before compiling,
   // because compiling replaces the plan with its code. What each root reads

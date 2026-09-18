@@ -19,6 +19,10 @@ if(MELD_ENABLE_CUDA)
   list(APPEND MELD_EXECUTION_SOURCES CudaDevice.cpp)
 endif()
 
+if(MELD_ENABLE_CUDF)
+  list(APPEND MELD_EXECUTION_SOURCES CudfRunner.cpp)
+endif()
+
 add_mlir_library(MLIRMeldExecution
   ${MELD_EXECUTION_SOURCES}
 
@@ -53,4 +57,27 @@ if(MELD_ENABLE_CUDA)
   target_include_directories(MLIRMeldExecution SYSTEM
     PRIVATE ${MELD_CUDA_INCLUDE_DIR})
   target_link_libraries(MLIRMeldExecution PUBLIC ${MELD_CUDA_DRIVER_LIBRARY})
+endif()
+
+if(MELD_ENABLE_CUDF)
+  # libcudf's own dependencies are named but not located: it looks for
+  # them beside itself and nowhere else, which is not where a wheel puts
+  # them. Linking them here as well makes them the binary's dependencies
+  # too, and the binary does know where they were found. --no-as-needed
+  # because none of their symbols are called from Meld, only from cuDF.
+  set(MELD_CUDF_LIBS cudf::cudf)
+  foreach(dependency kvikio::kvikio rapids_logger::rapids_logger
+                     nvcomp::nvcomp)
+    if(TARGET ${dependency})
+      list(APPEND MELD_CUDF_LIBS ${dependency})
+    endif()
+  endforeach()
+  target_link_libraries(MLIRMeldExecution PUBLIC
+    -Wl,--no-as-needed ${MELD_CUDF_LIBS} -Wl,--as-needed)
+  # cuDF reports a failure by throwing, so the one file that calls it is
+  # built with exceptions and RTTI where the rest of Meld follows LLVM in
+  # having neither. A source property rather than a target one, so that it
+  # lands after the flags LLVM's rules put on the target and wins.
+  set_source_files_properties(CudfRunner.cpp PROPERTIES
+    COMPILE_OPTIONS "-fexceptions;-frtti")
 endif()

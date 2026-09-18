@@ -99,9 +99,48 @@ find_path(MELD_CUDA_INCLUDE_DIR
 cmake_dependent_option(MELD_ENABLE_CUDA "Run compiled plans on NVIDIA GPUs"
   ON "MELD_ENABLE_NVPTX;MELD_CUDA_DRIVER_LIBRARY;MELD_CUDA_INCLUDE_DIR" OFF)
 
+# cuDF's config file expects the targets it was built against to be there
+# already and does not go looking for them, so they are found first. None
+# of this is required: a build that cannot find them simply has no cuDF
+# backend.
+foreach(dependency CCCL nvtx3 rapids_logger rmm bs_thread_pool kvikio nvcomp)
+  find_package(${dependency} CONFIG QUIET)
+endforeach()
 find_package(cudf CONFIG QUIET)
+
 cmake_dependent_option(MELD_ENABLE_CUDF "Run relations through cuDF's kernels"
-  ON "MELD_ENABLE_CUDA;cudf_FOUND" OFF)
+  ON "MELD_ENABLE_CUDA;cudf_FOUND;rmm_FOUND" OFF)
+
+if(MELD_ENABLE_CUDF)
+  # cuDF is most easily had as a Python wheel, which puts its libraries
+  # where the loader does not look and leaves them not pointing at each
+  # other. Recording where they were found is what makes a binary built
+  # against them runnable without a wrapper setting LD_LIBRARY_PATH.
+  foreach(dependency cudf::cudf kvikio::kvikio rapids_logger::rapids_logger
+                     nvcomp::nvcomp)
+    if(NOT TARGET ${dependency})
+      continue()
+    endif()
+    get_target_property(location ${dependency} IMPORTED_LOCATION_RELWITHDEBINFO)
+    if(NOT location)
+      get_target_property(location ${dependency} IMPORTED_LOCATION_RELEASE)
+    endif()
+    if(NOT location)
+      get_target_property(location ${dependency} IMPORTED_LOCATION)
+    endif()
+    if(location)
+      get_filename_component(directory "${location}" DIRECTORY)
+      list(APPEND CMAKE_BUILD_RPATH "${directory}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
+
+  # And recorded the old way, because the new way is not inherited: it is
+  # libcudf that cannot find libkvikio, not Meld, and a RUNPATH on Meld's
+  # binaries would never be consulted for it.
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--disable-new-dtags")
+  string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--disable-new-dtags")
+endif()
 
 message(STATUS "Compiling plans to PTX: ${MELD_ENABLE_NVPTX}")
 message(STATUS "Running plans on a GPU: ${MELD_ENABLE_CUDA}")

@@ -1,0 +1,593 @@
+//===- CudfRunner.cpp - Running a plan through cuDF ------------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+#include "meld/Execution/CudfRunner.h"
+
+#if MELD_ENABLE_CUDF
+
+#include "meld/Dialect/Meld/IR/MeldOps.h"
+#include "meld/Execution/ArrowTable.h"
+
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/SymbolTable.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+
+#include <arrow/api.h>
+#include <arrow/c/bridge.h>
+
+#include <cudf/aggregation.hpp>
+#include <cudf/ast/expressions.hpp>
+#include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/interop.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/stream_compaction.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/transform.hpp>
+#include <cudf/types.hpp>
+
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+using namespace mlir;
+using namespace mlir::meld;
+
+namespace {
+
+namespace ast = cudf::ast;
+
+//===----------------------------------------------------------------------===//
+// Arrow and cuDF
+//===----------------------------------------------------------------------===//
+
+/// Moves `table` onto the GPU as a cuDF table.
+///
+/// The two libraries meet over Arrow's C data interface, which is what
+/// both of them speak and neither of them owns, so nothing here has to
+/// know how the other lays a column out.
+arrow::Result<std::unique_ptr<cudf::table>> toCudf(const arrow::Table &table) {
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> contiguous, table.CombineChunks());
+  arrow::TableBatchReader reader(*contiguous);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  ARROW_RETURN_NOT_OK(reader.ReadNext(&batch));
+  if (!batch) {
+    // An empty table has no batch to export, and cuDF still needs columns
+    // of the right types to run over.
+    ARROW_ASSIGN_OR_RAISE(batch, arrow::RecordBatch::MakeEmpty(contiguous->schema()));
+  }
+
+  ArrowSchema schema{};
+  ArrowArray array{};
+  ARROW_RETURN_NOT_OK(arrow::ExportRecordBatch(*batch, &array, &schema));
+
+  ArrowDeviceArray deviceArray{};
+  deviceArray.array = array;
+  deviceArray.device_id = -1;
+  deviceArray.device_type = ARROW_DEVICE_CPU;
+
+  std::unique_ptr<cudf::table> result;
+  try {
+    result = cudf::from_arrow_host(&schema, &deviceArray);
+  } catch (const std::exception &error) {
+    if (array.release)
+      array.release(&array);
+    if (schema.release)
+      schema.release(&schema);
+    return arrow::Status::ExecutionError("cuDF could not read the input: ", error.what());
+  }
+  if (array.release)
+    array.release(&array);
+  if (schema.release)
+    schema.release(&schema);
+  return result;
+}
+
+/// Brings `view` back as an Arrow table shaped the way the plan promised.
+arrow::Result<std::shared_ptr<arrow::Table>> toArrow(cudf::table_view view,
+                                                     const std::shared_ptr<arrow::Schema> &schema) {
+  std::vector<cudf::column_metadata> metadata;
+  for (const std::shared_ptr<arrow::Field> &field : schema->fields())
+    metadata.emplace_back(field->name());
+
+  cudf::unique_schema_t cudfSchema = cudf::to_arrow_schema(view, metadata);
+  cudf::unique_device_array_t cudfArray = cudf::to_arrow_host(view);
+
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::RecordBatch> batch,
+                        arrow::ImportRecordBatch(&cudfArray->array, cudfSchema.get()));
+
+  // cuDF reports a column as nullable when it has room for nulls; the plan
+  // says whether it may have them. Both describe the same values, so the
+  // plan's schema is the one kept, once the types have been checked.
+  arrow::ArrayVector columns;
+  for (auto [index, field] : llvm::enumerate(schema->fields())) {
+    std::shared_ptr<arrow::Array> column = batch->column(index);
+    if (!column->type()->Equals(field->type()))
+      return arrow::Status::TypeError("cuDF answered '", field->name(), "' as ",
+                                      column->type()->ToString(), " where the plan says ",
+                                      field->type()->ToString());
+    if (!field->nullable() && column->null_count() != 0)
+      return arrow::Status::Invalid("cuDF answered '", field->name(),
+                                    "' with nulls where the plan promised "
+                                    "none");
+    columns.push_back(std::move(column));
+  }
+  return arrow::Table::Make(schema, columns, batch->num_rows());
+}
+
+//===----------------------------------------------------------------------===//
+// Expressions
+//===----------------------------------------------------------------------===//
+
+/// Builds cuDF's expression trees out of Meld's.
+///
+/// The two are close enough to map node for node: cuDF evaluates an
+/// expression over a table in one pass, which is the same fusion Meld's
+/// own lowering does, reached by describing the expression rather than
+/// generating it.
+class TreeBuilder {
+public:
+  explicit TreeBuilder(SymbolTable &planSymbols) : planSymbols_(planSymbols) {}
+
+  /// Builds every expression `region` yields, over the columns of the
+  /// table it reads. The results point into this builder and last as long
+  /// as it does.
+  FailureOr<SmallVector<const ast::expression *>> build(Region &region);
+
+  /// Builds `region` and returns the expression for `wanted`, one of the
+  /// values it computes along the way. An aggregate's measures region
+  /// yields the measures rather than what they are over, so what a
+  /// measure reduces has to be asked for by name.
+  FailureOr<const ast::expression *> buildValue(Region &region, Value wanted);
+
+private:
+  /// Builds the operations of `region`, binding its arguments to the
+  /// columns of the table it reads.
+  LogicalResult populate(Region &region);
+
+  FailureOr<const ast::expression *> buildOp(Operation *op);
+  FailureOr<const ast::expression *> buildCall(CallOp callOp);
+  FailureOr<const ast::expression *> buildCast(CastOp castOp);
+  FailureOr<const ast::expression *> buildLiteral(LiteralOp literalOp);
+
+  /// Keeps a scalar alive for as long as the expression pointing at it.
+  /// cuDF's literals borrow their values rather than holding them.
+  template <typename T> const ast::literal &literalOf(T value) {
+    auto scalar = std::make_unique<cudf::numeric_scalar<T>>(value);
+    auto &reference = *scalar;
+    scalars_.push_back(std::move(scalar));
+    return tree_.push(ast::literal(reference));
+  }
+
+  ast::tree tree_;
+  std::vector<std::unique_ptr<cudf::scalar>> scalars_;
+  SymbolTable &planSymbols_;
+  DenseMap<Value, const ast::expression *> bindings_;
+};
+
+FailureOr<const ast::expression *> TreeBuilder::buildLiteral(LiteralOp literalOp) {
+  Attribute value = literalOp.getValue();
+  if (auto floatValue = dyn_cast<FloatAttr>(value)) {
+    Type type = floatValue.getType();
+    if (type.isF64())
+      return &literalOf<double>(floatValue.getValueAsDouble());
+    if (type.isF32())
+      return &literalOf<float>(static_cast<float>(floatValue.getValueAsDouble()));
+  }
+  if (auto intValue = dyn_cast<IntegerAttr>(value)) {
+    unsigned width = cast<IntegerType>(intValue.getType()).getWidth();
+    int64_t raw = intValue.getValue().getSExtValue();
+    switch (width) {
+    case 1:
+      return &literalOf<bool>(raw != 0);
+    case 8:
+      return &literalOf<int8_t>(static_cast<int8_t>(raw));
+    case 16:
+      return &literalOf<int16_t>(static_cast<int16_t>(raw));
+    case 32:
+      return &literalOf<int32_t>(static_cast<int32_t>(raw));
+    case 64:
+      return &literalOf<int64_t>(raw);
+    default:
+      break;
+    }
+  }
+  return literalOp.emitError() << "cuDF has no literal of type " << literalOp.getResult().getType();
+}
+
+FailureOr<const ast::expression *> TreeBuilder::buildCall(CallOp callOp) {
+  auto functionOp = planSymbols_.lookup<FunctionOp>(callOp.getCallee());
+  if (!functionOp)
+    return callOp.emitError() << "callee is not declared in this plan";
+
+  StringRef key = functionOp.getName();
+  StringRef name = key.take_front(key.find(':'));
+
+  SmallVector<const ast::expression *> arguments = llvm::map_to_vector(
+      callOp.getArguments(), [&](Value operand) { return bindings_.lookup(operand); });
+
+  auto wrongArity = [&](unsigned expected) {
+    return callOp.emitError() << "'" << name << "' takes " << expected << " arguments, got "
+                              << arguments.size();
+  };
+  auto binary = [&](ast::ast_operator op) -> const ast::expression * {
+    return &tree_.push(ast::operation(op, *arguments[0], *arguments[1]));
+  };
+
+  static const llvm::StringMap<ast::ast_operator> strictBinary = {
+      {"add", ast::ast_operator::ADD},      {"subtract", ast::ast_operator::SUB},
+      {"multiply", ast::ast_operator::MUL}, {"divide", ast::ast_operator::DIV},
+      {"equal", ast::ast_operator::EQUAL},  {"not_equal", ast::ast_operator::NOT_EQUAL},
+      {"lt", ast::ast_operator::LESS},      {"lte", ast::ast_operator::LESS_EQUAL},
+      {"gt", ast::ast_operator::GREATER},   {"gte", ast::ast_operator::GREATER_EQUAL},
+  };
+  if (auto found = strictBinary.find(name); found != strictBinary.end()) {
+    if (arguments.size() != 2)
+      return wrongArity(2);
+    return binary(found->second);
+  }
+
+  // Substrait's `between` is inclusive at both ends and strict in all
+  // three arguments, which is LOGICAL_AND rather than NULL_LOGICAL_AND:
+  // cuDF's plain conjunction is the one that propagates a NULL.
+  if (name == "between") {
+    if (arguments.size() != 3)
+      return wrongArity(3);
+    const ast::expression &atLeast =
+        tree_.push(ast::operation(ast::ast_operator::GREATER_EQUAL, *arguments[0], *arguments[1]));
+    const ast::expression &atMost =
+        tree_.push(ast::operation(ast::ast_operator::LESS_EQUAL, *arguments[0], *arguments[2]));
+    return &tree_.push(ast::operation(ast::ast_operator::LOGICAL_AND, atLeast, atMost));
+  }
+
+  if (name == "not") {
+    if (arguments.size() != 1)
+      return wrongArity(1);
+    return &tree_.push(ast::operation(ast::ast_operator::NOT, *arguments[0]));
+  }
+
+  // `and` and `or` are the ones that are not strict, and cuDF spells
+  // three-valued logic with the NULL_ prefix: a false beside a NULL
+  // settles a conjunction, and cuDF knows it.
+  if (name == "and" || name == "or") {
+    if (arguments.empty())
+      return callOp.emitError() << "'" << name << "' takes at least one argument, got none";
+    ast::ast_operator op =
+        name == "and" ? ast::ast_operator::NULL_LOGICAL_AND : ast::ast_operator::NULL_LOGICAL_OR;
+    const ast::expression *result = arguments.front();
+    for (const ast::expression *next : ArrayRef(arguments).drop_front())
+      result = &tree_.push(ast::operation(op, *result, *next));
+    return result;
+  }
+
+  return callOp.emitError() << "cuDF has no expression for the function '" << key << "'";
+}
+
+FailureOr<const ast::expression *> TreeBuilder::buildCast(CastOp castOp) {
+  const ast::expression *input = bindings_.lookup(castOp.getInput());
+  Type to = castOp.getResult().getType();
+  if (auto nullableType = dyn_cast<NullableType>(to))
+    to = nullableType.getValueType();
+
+  // cuDF's AST casts to these three and no others, so a cast it cannot
+  // make is reported rather than approximated.
+  if (to.isF64())
+    return &tree_.push(ast::operation(ast::ast_operator::CAST_TO_FLOAT64, *input));
+  if (to.isSignlessInteger(64))
+    return &tree_.push(ast::operation(ast::ast_operator::CAST_TO_INT64, *input));
+
+  return castOp.emitError() << "cuDF has no cast to " << to;
+}
+
+FailureOr<const ast::expression *> TreeBuilder::buildOp(Operation *op) {
+  if (auto literalOp = dyn_cast<LiteralOp>(op))
+    return buildLiteral(literalOp);
+  if (auto callOp = dyn_cast<CallOp>(op))
+    return buildCall(callOp);
+  if (auto castOp = dyn_cast<CastOp>(op))
+    return buildCast(castOp);
+
+  // A typed NULL and a conditional both need a value cuDF's AST cannot
+  // name: it has no null literal, and its operations take two operands at
+  // most, so there is nowhere to put a three-armed `if`.
+  return op->emitError() << "cuDF has no expression for this operation";
+}
+
+LogicalResult TreeBuilder::populate(Region &region) {
+  Block &block = region.front();
+
+  // A field of the row being read is a column of the table being read,
+  // and in the same place: the region's arguments are the columns of what
+  // it reads, in order.
+  for (auto [index, argument] : llvm::enumerate(block.getArguments()))
+    bindings_[argument] = &tree_.push(ast::column_reference(static_cast<cudf::size_type>(index)));
+
+  for (Operation &op : block) {
+    // A measure is not an expression but a reduction of one, and is
+    // handled where the reductions are.
+    if (isa<YieldOp, MeasureOp>(op))
+      continue;
+
+    FailureOr<const ast::expression *> built = buildOp(&op);
+    if (failed(built))
+      return failure();
+    bindings_[op.getResult(0)] = *built;
+  }
+  return success();
+}
+
+FailureOr<SmallVector<const ast::expression *>> TreeBuilder::build(Region &region) {
+  if (failed(populate(region)))
+    return failure();
+  auto yieldOp = cast<YieldOp>(region.front().getTerminator());
+  return llvm::map_to_vector(yieldOp.getValues(),
+                             [&](Value yielded) { return bindings_.lookup(yielded); });
+}
+
+FailureOr<const ast::expression *> TreeBuilder::buildValue(Region &region, Value wanted) {
+  if (failed(populate(region)))
+    return failure();
+  const ast::expression *found = bindings_.lookup(wanted);
+  assert(found && "a value the region computes has an expression");
+  return found;
+}
+
+//===----------------------------------------------------------------------===//
+// The pipeline
+//===----------------------------------------------------------------------===//
+
+/// The relational operations between a root's scan and what it yields,
+/// scan first, with any aggregation at the top reported separately.
+FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp &aggregateOp) {
+  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
+  SmallVector<Operation *> pipeline;
+
+  Value relation = yieldOp.getValues().front();
+  while (Operation *definingOp = relation.getDefiningOp()) {
+    if (isa<NamedTableOp>(definingOp)) {
+      pipeline.push_back(definingOp);
+      std::reverse(pipeline.begin(), pipeline.end());
+      return pipeline;
+    }
+    if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
+      pipeline.push_back(definingOp);
+      relation = filterOp.getInput();
+      continue;
+    }
+    if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
+      pipeline.push_back(definingOp);
+      relation = projectOp.getInput();
+      continue;
+    }
+    if (auto found = dyn_cast<AggregateOp>(definingOp); found && pipeline.empty()) {
+      aggregateOp = found;
+      relation = found.getInput();
+      continue;
+    }
+    return definingOp->emitError() << "cuDF has no operation for this relational operation";
+  }
+  return rootOp.emitError() << "the root does not read a table";
+}
+
+/// How cuDF names the type a field is held in.
+FailureOr<cudf::data_type> cudfType(Operation *op, Type fieldType) {
+  if (auto nullableType = dyn_cast<NullableType>(fieldType))
+    fieldType = nullableType.getValueType();
+
+  if (fieldType.isF64())
+    return cudf::data_type(cudf::type_id::FLOAT64);
+  if (fieldType.isF32())
+    return cudf::data_type(cudf::type_id::FLOAT32);
+  if (auto intType = dyn_cast<IntegerType>(fieldType)) {
+    switch (intType.getWidth()) {
+    case 1:
+      return cudf::data_type(cudf::type_id::BOOL8);
+    case 8:
+      return cudf::data_type(cudf::type_id::INT8);
+    case 16:
+      return cudf::data_type(cudf::type_id::INT16);
+    case 32:
+      return cudf::data_type(cudf::type_id::INT32);
+    case 64:
+      return cudf::data_type(cudf::type_id::INT64);
+    default:
+      break;
+    }
+  }
+  return op->emitError() << "cuDF has no type for " << fieldType;
+}
+
+/// Reduces `column` the way `measureOp` asks, as a column of one row.
+FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, StringRef name,
+                                                      cudf::column_view column,
+                                                      cudf::data_type resultType, int64_t rows) {
+  if (measureOp.getInvocation() == AggregateInvocation::Distinct)
+    return measureOp.emitError() << "cuDF is not asked for a distinct "
+                                    "aggregate yet";
+
+  // A count is not a reduction: cuDF already knows how many rows a column
+  // has and how many of them are null, so counting is subtraction.
+  if (name == "count") {
+    int64_t counted = measureOp.getArguments().empty() ? rows : column.size() - column.null_count();
+    cudf::numeric_scalar<int64_t> value(counted);
+    return cudf::make_column_from_scalar(value, 1);
+  }
+
+  std::unique_ptr<cudf::reduce_aggregation> aggregation;
+  if (name == "sum")
+    aggregation = cudf::make_sum_aggregation<cudf::reduce_aggregation>();
+  else if (name == "min")
+    aggregation = cudf::make_min_aggregation<cudf::reduce_aggregation>();
+  else if (name == "max")
+    aggregation = cudf::make_max_aggregation<cudf::reduce_aggregation>();
+  else
+    return measureOp.emitError() << "cuDF has no reduction for the aggregate function '" << name
+                                 << "'";
+
+  std::unique_ptr<cudf::scalar> reduced = cudf::reduce(column, *aggregation, resultType);
+  // A reduction over no values answers with a scalar that is not valid,
+  // which is a NULL: a sum of nothing is not zero.
+  return cudf::make_column_from_scalar(*reduced, 1);
+}
+
+/// Reduces `table`, the rows that reached the aggregate, to the one row it
+/// answers with: a column per measure, in the order they are yielded.
+FailureOr<std::unique_ptr<cudf::table>>
+reduceTable(AggregateOp aggregateOp, SymbolTable &planSymbols, cudf::table_view table) {
+  auto keysYield = cast<YieldOp>(aggregateOp.getKeys().front().getTerminator());
+  if (!keysYield.getValues().empty())
+    return aggregateOp.emitError() << "cuDF is not asked for a grouped aggregation yet; this "
+                                      "one groups by "
+                                   << keysYield.getValues().size() << " key(s)";
+
+  // The measures region computes what the measures are over, so it is a
+  // projection standing in front of the reductions.
+  auto measuresYield = cast<YieldOp>(aggregateOp.getMeasures().front().getTerminator());
+  std::vector<std::unique_ptr<cudf::column>> reduced;
+  for (Value yielded : measuresYield.getValues()) {
+    auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
+    auto functionOp = planSymbols.lookup<FunctionOp>(measureOp.getCallee());
+    if (!functionOp)
+      return measureOp.emitError() << "callee is not declared in this plan";
+    StringRef key = functionOp.getName();
+    StringRef measureName = key.take_front(key.find(':'));
+
+    // What a measure reduces is an expression of the incoming row, and a
+    // column once cuDF has evaluated it. `count()` reduces nothing at all
+    // and only needs the row count.
+    cudf::column_view over = table.column(0);
+    std::unique_ptr<cudf::column> owned;
+    if (!measureOp.getArguments().empty()) {
+      TreeBuilder builder(planSymbols);
+      FailureOr<const ast::expression *> argument =
+          builder.buildValue(aggregateOp.getMeasures(), measureOp.getArguments().front());
+      if (failed(argument))
+        return failure();
+      owned = cudf::compute_column(table, **argument);
+      over = owned->view();
+    }
+
+    FailureOr<cudf::data_type> resultType = cudfType(measureOp, measureOp.getResult().getType());
+    if (failed(resultType))
+      return failure();
+
+    FailureOr<std::unique_ptr<cudf::column>> column =
+        reduceColumn(measureOp, measureName, over, *resultType, table.num_rows());
+    if (failed(column))
+      return failure();
+    reduced.push_back(std::move(*column));
+  }
+  return std::make_unique<cudf::table>(std::move(reduced));
+}
+
+} // namespace
+
+//===----------------------------------------------------------------------===//
+// Running a plan
+//===----------------------------------------------------------------------===//
+
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+mlir::meld::runPlanWithCudf(ModuleOp module,
+                            const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
+  Location loc = module.getLoc();
+  std::vector<std::shared_ptr<arrow::Table>> outputs;
+
+  for (PlanOp planOp : module.getOps<PlanOp>()) {
+    SymbolTable planSymbols(planOp);
+
+    for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
+      AggregateOp aggregateOp;
+      FailureOr<SmallVector<Operation *>> pipeline = pipelineOf(rootOp, aggregateOp);
+      if (failed(pipeline))
+        return failure();
+
+      auto scanOp = cast<NamedTableOp>(pipeline->front());
+      std::string name;
+      llvm::raw_string_ostream stream(name);
+      llvm::interleave(
+          scanOp.getTable().getAsValueRange<StringAttr>(), stream,
+          [&](StringRef part) { stream << part; }, ".");
+
+      auto table = tables.find(name);
+      if (table == tables.end())
+        return emitError(loc) << "no table bound to '" << name << "'";
+
+      SmallVector<StringRef> resultNames =
+          llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
+      arrow::Result<std::shared_ptr<arrow::Schema>> outputSchema =
+          toArrowSchema(rootOp.getRelationType(), resultNames);
+      if (!outputSchema.ok())
+        return rootOp.emitError() << "the result has no Arrow schema: "
+                                  << outputSchema.status().message();
+
+      // cuDF works on whole columns, so the table goes over whole. What
+      // Meld's own backends gain from chunking, cuDF finds inside its
+      // kernels instead.
+      arrow::Result<std::unique_ptr<cudf::table>> input = toCudf(*table->second);
+      if (!input.ok())
+        return emitError(loc) << input.status().message();
+
+      std::unique_ptr<cudf::table> current = std::move(*input);
+
+      try {
+        for (Operation *stage : ArrayRef(*pipeline).drop_front()) {
+          if (auto filterOp = dyn_cast<FilterOp>(stage)) {
+            TreeBuilder builder(planSymbols);
+            FailureOr<SmallVector<const ast::expression *>> condition =
+                builder.build(filterOp.getCondition());
+            if (failed(condition))
+              return failure();
+
+            // A row is kept when the condition is true, and cuDF drops a
+            // row whose mask is NULL, which is what a NULL condition
+            // should do.
+            std::unique_ptr<cudf::column> mask =
+                cudf::compute_column(current->view(), *condition->front());
+            current = cudf::apply_boolean_mask(current->view(), mask->view());
+            continue;
+          }
+
+          auto projectOp = cast<ProjectOp>(stage);
+          TreeBuilder builder(planSymbols);
+          FailureOr<SmallVector<const ast::expression *>> expressions =
+              builder.build(projectOp.getExpressions());
+          if (failed(expressions))
+            return failure();
+
+          std::vector<std::unique_ptr<cudf::column>> projected;
+          for (const ast::expression *expression : *expressions)
+            projected.push_back(cudf::compute_column(current->view(), *expression));
+          current = std::make_unique<cudf::table>(std::move(projected));
+        }
+
+        if (aggregateOp) {
+          FailureOr<std::unique_ptr<cudf::table>> reduced =
+              reduceTable(aggregateOp, planSymbols, current->view());
+          if (failed(reduced))
+            return failure();
+          current = std::move(*reduced);
+        }
+      } catch (const std::exception &error) {
+        return emitError(loc) << "cuDF could not run the plan: " << error.what();
+      }
+
+      arrow::Result<std::shared_ptr<arrow::Table>> result = toArrow(current->view(), *outputSchema);
+      if (!result.ok())
+        return emitError(loc) << result.status().message();
+      outputs.push_back(*result);
+    }
+  }
+
+  return outputs;
+}
+
+#endif // MELD_ENABLE_CUDF
