@@ -28,7 +28,7 @@ class Meld_Type<string name, string typeMnemonic, list<Trait> traits = []>
 // Only the temporal types need a definition here.
 
 def Meld_DateType : Meld_Type<"Date", "date"> {
-  let summary = "A date, as a count of days from the epoch";
+  let summary = "a date, as a count of days from the epoch";
   let description = [{
     Substrait's `date`: days since 1970-01-01, with no time of day and no
     time zone.
@@ -40,7 +40,7 @@ def Meld_DateType : Meld_Type<"Date", "date"> {
 }
 
 def Meld_TimestampType : Meld_Type<"Timestamp", "timestamp"> {
-  let summary = "A timestamp at a stated resolution, with no time zone";
+  let summary = "a timestamp at a stated resolution, with no time zone";
   let description = [{
     Substrait's `precision_timestamp`: an offset from 1970-01-01T00:00:00 at
     the stated resolution, with no time zone.
@@ -59,7 +59,7 @@ def Meld_TimestampType : Meld_Type<"Timestamp", "timestamp"> {
 //===----------------------------------------------------------------------===//
 
 def Meld_NullableType : Meld_Type<"Nullable", "nullable"> {
-  let summary = "A scalar type extended with NULL";
+  let summary = "a scalar type extended with NULL";
   let description = [{
     Nullability is part of the type rather than a flag beside it, so that a
     function's signature fixes whether its arguments and result admit NULL,
@@ -91,7 +91,7 @@ def Meld_NullableType : Meld_Type<"Nullable", "nullable"> {
 // every field reference to spell the whole row type again.
 
 def Meld_RelationType : Meld_Type<"Relation", "relation"> {
-  let summary = "A relation's output fields, by position";
+  let summary = "a relation's output fields, by position";
   let description = [{
     The type of a relational value: the fields a relation produces, in order.
     It says nothing about how many rows there are, how they are partitioned,

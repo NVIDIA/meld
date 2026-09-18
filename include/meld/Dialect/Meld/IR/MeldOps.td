@@ -30,7 +30,7 @@ def Meld_VersionNumber : ConfinedAttr<I32Attr, [IntNonNegative]>;
 def Meld_PlanOp : Meld_Op<"plan", [
     IsolatedFromAbove, NoRegionArguments, NoTerminator, SingleBlock,
     SymbolTable]> {
-  let summary = "A plan: its function declarations and its roots";
+  let summary = "a plan: its function declarations and its roots";
   let description = [{
     Substrait's `Plan`. The body holds the plan's extension declarations and
     its roots, and nothing else.
@@ -75,7 +75,7 @@ def Meld_PlanOp : Meld_Op<"plan", [
 
 def Meld_ExtensionUrnOp : Meld_Op<"extension_urn", [
     Symbol, HasParent<"PlanOp">]> {
-  let summary = "Declare a function namespace, by its URN";
+  let summary = "declare a function namespace, by its URN";
   let description = [{
     Substrait's `SimpleExtensionURN`. The URN names a namespace of functions:
     one of Substrait's own extension files, or a namespace Meld assigns, such
@@ -96,7 +96,7 @@ def Meld_ExtensionUrnOp : Meld_Op<"extension_urn", [
 def Meld_FunctionOp : Meld_Op<"function", [
     Symbol, HasParent<"PlanOp">,
     DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
-  let summary = "Declare a function in a namespace";
+  let summary = "declare a function in a namespace";
   let description = [{
     Substrait's `ExtensionFunction`. `name` is the function key as Substrait
     writes it: the function's name, and for a compound key its argument
@@ -128,7 +128,7 @@ def Meld_FunctionOp : Meld_Op<"function", [
 def Meld_RootOp : Meld_Op<"root", [
     HasParent<"PlanOp">, NoRegionArguments,
     SingleBlockImplicitTerminator<"YieldOp">]> {
-  let summary = "A root relation, and the names of its output fields";
+  let summary = "a root relation, and the names of its output fields";
   let description = [{
     Substrait's `PlanRel.root`: a relation the plan produces, together with
     the names its fields are known by. The body yields exactly one relation,
@@ -157,7 +157,7 @@ def Meld_RootOp : Meld_Op<"root", [
 //===----------------------------------------------------------------------===//
 
 def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
-  let summary = "Read named columns of a named table";
+  let summary = "read named columns of a named table";
   let description = [{
     Substrait's `ReadRel` over a `NamedTable`. The scan is logical: it names
     the table and the columns wanted, and the result type gives those
@@ -198,7 +198,7 @@ def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
 //===----------------------------------------------------------------------===//
 
 def Meld_YieldOp : Meld_Op<"yield", [Pure, ReturnLike, Terminator]> {
-  let summary = "The result of a region";
+  let summary = "the result of a region";
   let description = [{
     Terminates a region of the dialect: the relation a root or a fragment
     produces, the condition a filter tests, or the row a projection builds.
