@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(meld
+  VERSION 0.1.0
+  DESCRIPTION "A modular JIT compiler and execution runtime for data analytics"
+  LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20 CACHE STRING "C++ standard to build with")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(MLIR REQUIRED CONFIG)
+message(STATUS "Using MLIRConfig.cmake in ${MLIR_DIR}")
+message(STATUS "Using LLVMConfig.cmake in ${LLVM_DIR}")
+
+list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}" "${LLVM_CMAKE_DIR}")
+include(TableGen)
+include(AddLLVM)
+include(AddMLIR)
+include(HandleLLVMOptions)
+
+# Add LLVM's executable and library rules place their output in these, which
+# default to unset for an out-of-tree project and then scatter binaries across
+# the build tree. A single bin/ and lib/ is what the test harness looks in.
+set(LLVM_RUNTIME_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/bin)
+set(LLVM_LIBRARY_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/lib)
+
+# HandleLLVMOptions leaves the C++ standard alone but does reset warning and
+# exception flags, so the project's own options come after it.
+add_compile_options(-Wall -Wextra)
+
+# SYSTEM, because LLVM 21's headers are not warning-clean under C++20 with GCC
+# and their diagnostics would otherwise bury Meld's own.
+include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
+include_directories(SYSTEM ${MLIR_INCLUDE_DIRS})
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/include")
+include_directories("${CMAKE_CURRENT_BINARY_DIR}/include")
+link_directories(${LLVM_BUILD_LIBRARY_DIR})
+add_definitions(${LLVM_DEFINITIONS})
+
+set(MELD_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(MELD_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR})
+
+add_subdirectory(include/meld)
+add_subdirectory(lib)
+add_subdirectory(tools)
