@@ -117,4 +117,8 @@ def Meld_ScalarType : Type<
     CPred<"::mlir::meld::isScalarType($_self)">,
     "a Meld scalar type", "::mlir::Type">;
 
+def Meld_FieldType : Type<
+    CPred<"::mlir::meld::isFieldType($_self)">,
+    "a Meld scalar type, optionally nullable", "::mlir::Type">;
+
 #endif // MELD_DIALECT_MELD_IR_MELDTYPES_TD

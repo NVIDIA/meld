@@ -315,6 +315,42 @@ LogicalResult ProjectOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// CallOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult CallOp::verify() {
+  DictionaryAttr options = getOptionsAttr();
+  if (!options)
+    return success();
+
+  // Substrait's FunctionOption is a name and the preferences for it, in the
+  // order they should be tried, so an option with no preference says nothing.
+  for (NamedAttribute option : options) {
+    auto preferences = dyn_cast<ArrayAttr>(option.getValue());
+    if (!preferences)
+      return emitOpError() << "expected option '" << option.getName().getValue()
+                           << "' to be an array of preferences, got " << option.getValue();
+    if (preferences.empty())
+      return emitOpError() << "expected option '" << option.getName().getValue()
+                           << "' to state at least one preference";
+    for (auto [position, preference] : llvm::enumerate(preferences)) {
+      auto preferenceAttr = dyn_cast<StringAttr>(preference);
+      if (!preferenceAttr || preferenceAttr.empty())
+        return emitOpError() << "expected preference " << position << " of option '"
+                             << option.getName().getValue() << "' to be a non-empty string, got "
+                             << preference;
+    }
+  }
+  return success();
+}
+
+LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  if (!symbolTable.lookupNearestSymbolFrom<FunctionOp>(*this, getCalleeAttr()))
+    return emitOpError() << "'" << getCallee() << "' does not name a meld.function";
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 

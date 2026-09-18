@@ -326,6 +326,58 @@ def Meld_NullOp : Meld_Op<"null", [Pure]> {
 }
 
 //===----------------------------------------------------------------------===//
+// meld.call
+//===----------------------------------------------------------------------===//
+
+def Meld_CallOp : Meld_Op<"call", [
+    Pure, DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "a scalar function call";
+  let description = [{
+    Substrait's `ScalarFunction`. The callee names a `meld.function`, which
+    holds the function key and whose URN names the namespace it belongs to.
+
+    The dialect never resolves the callee, never rewrites a call into an
+    operation of its own, and never infers anything from the key. Each
+    backend resolves functions in its own lowering, which is what lets a
+    namespace outside Substrait's, such as cuDF's AST operators under
+    `urn:meld:cudf:ast`, pass through unchanged.
+
+    `options` are Substrait's function options: a name, and the preferences
+    for it in the order they should be tried. cuDF's extra arguments to
+    `ast::jit::operation`, `error_policy` and `target_scale`, arrive as
+    options of exactly this shape.
+
+    Argument types are written, because MLIR's parser cannot recover an
+    operand's type from its definition and the dialect will not read the
+    function key to find out.
+
+    ```mlir
+    %after = meld.call @gte_date(%ship, %from) : (!meld.date, !meld.date) -> i1
+    %doubled = meld.call @mul_overflow(%b, %two) options {
+        error_policy = ["NULLIFY"]} : (!meld.nullable<i64>, i64)
+        -> !meld.nullable<i64>
+    ```
+
+    Substrait's type and enum function arguments are not in the dialect yet;
+    only value arguments are.
+  }];
+
+  let arguments = (ins
+    FlatSymbolRefAttr:$callee,
+    Variadic<Meld_FieldType>:$arguments,
+    OptionalAttr<DictionaryAttr>:$options);
+
+  let results = (outs Meld_FieldType:$result);
+
+  let assemblyFormat = [{
+    $callee `(` $arguments `)` (`options` $options^)? attr-dict
+    `:` functional-type($arguments, $result)
+  }];
+
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // meld.yield
 //===----------------------------------------------------------------------===//
 

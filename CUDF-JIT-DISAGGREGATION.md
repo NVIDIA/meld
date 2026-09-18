@@ -115,21 +115,25 @@ meld.plan version "0.99" {
          %ship: !meld.date):
       %from = meld.literal date "1994-01-01" : !meld.date
       %to = meld.literal date "1995-01-01" : !meld.date
-      %after = meld.call @gte_date(%ship, %from) : i1
-      %before = meld.call @lt_date(%ship, %to) : i1
+      %after = meld.call @gte_date(%ship, %from) : (!meld.date, !meld.date) -> i1
+      %before = meld.call @lt_date(%ship, %to) : (!meld.date, !meld.date) -> i1
       %low = meld.literal 0.05 : f64
       %high = meld.literal 0.07 : f64
-      %in_range = meld.call @between(%discount, %low, %high) : !meld.nullable<i1>
+      %in_range = meld.call @between(%discount, %low, %high)
+          : (!meld.nullable<f64>, f64, f64) -> !meld.nullable<i1>
       %limit = meld.literal 24.0 : f64
-      %small = meld.call @lt(%quantity, %limit) : !meld.nullable<i1>
-      %keep = meld.call @and(%after, %before, %in_range, %small) : !meld.nullable<i1>
+      %small = meld.call @lt(%quantity, %limit)
+          : (!meld.nullable<f64>, f64) -> !meld.nullable<i1>
+      %keep = meld.call @and(%after, %before, %in_range, %small)
+          : (i1, i1, !meld.nullable<i1>, !meld.nullable<i1>) -> !meld.nullable<i1>
       meld.yield %keep : !meld.nullable<i1>
-    } : !meld.relation<!meld.nullable<f64>, f64, !meld.nullable<f64>, !meld.date>
+    }
 
     %revenue = meld.project %selected {
     ^bb0(%quantity: !meld.nullable<f64>, %price: f64, %discount: !meld.nullable<f64>,
          %ship: !meld.date):
-      %product = meld.call @multiply(%price, %discount) : !meld.nullable<f64>
+      %product = meld.call @multiply(%price, %discount)
+          : (f64, !meld.nullable<f64>) -> !meld.nullable<f64>
       meld.yield %product : !meld.nullable<f64>
     } : !meld.relation<!meld.nullable<f64>>
 
@@ -202,7 +206,8 @@ auto& same = tree.push(cudf::ast::operation(cudf::ast::ast_operator::NULL_EQUAL,
 - **Operations** become calls under cuDF namespaces:
   - `urn:meld:cudf:ast` for classic `ast_operator`s;
   - `urn:meld:cudf:row_ir` for `ast::jit::op`s.
-- **The two extra arguments of `ast::jit::operation`** become call options:
+- **The two extra arguments of `ast::jit::operation`** become call options, each a list of
+  preferences in the order they should be tried, as Substrait's `FunctionOption` is:
   - `error_policy`: whether a fallible operation, such as `MUL_OVERFLOW`, reports an error
     (`PROPAGATE`) or turns the row into NULL (`NULLIFY`);
   - `target_scale`: the decimal scale that `RESCALE`, the only operation that takes one, converts
@@ -221,13 +226,15 @@ auto& same = tree.push(cudf::ast::operation(cudf::ast::ast_operator::NULL_EQUAL,
     %kept = meld.filter %input {
     ^bb0(%a: !meld.nullable<i64>, %b: !meld.nullable<i64>):
       %three = meld.literal 3 : i64
-      %mod = meld.call @pymod(%a, %three) : !meld.nullable<i64>
+      %mod = meld.call @pymod(%a, %three)
+          : (!meld.nullable<i64>, i64) -> !meld.nullable<i64>
       %two = meld.literal 2 : i64
-      %doubled = meld.call @mul_overflow(%b, %two) options {error_policy = "NULLIFY"}
-          : !meld.nullable<i64>
-      %same = meld.call @null_equal(%mod, %doubled) : i1
+      %doubled = meld.call @mul_overflow(%b, %two) options {error_policy = ["NULLIFY"]}
+          : (!meld.nullable<i64>, i64) -> !meld.nullable<i64>
+      %same = meld.call @null_equal(%mod, %doubled)
+          : (!meld.nullable<i64>, !meld.nullable<i64>) -> i1
       meld.yield %same : i1
-    } : !meld.relation<!meld.nullable<i64>, !meld.nullable<i64>>
+    }
 ```
 
 ## 3. Running CUDA fragments on cuDF
