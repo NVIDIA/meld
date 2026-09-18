@@ -40,6 +40,7 @@ def Meld_Dialect : Dialect {
   let useDefaultTypePrinterParser = 1;
 
   let extraClassDeclaration = [{
+    void registerOps();
     void registerTypes();
   }];
 }

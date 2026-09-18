@@ -12,3 +12,8 @@ set(LLVM_TARGET_DEFINITIONS MeldTypes.td)
 mlir_tablegen(MeldTypes.h.inc -gen-typedef-decls -typedefs-dialect=meld)
 mlir_tablegen(MeldTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=meld)
 add_public_tablegen_target(MLIRMeldTypesIncGen)
+
+set(LLVM_TARGET_DEFINITIONS MeldOps.td)
+mlir_tablegen(MeldOps.h.inc -gen-op-decls)
+mlir_tablegen(MeldOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(MLIRMeldOpsIncGen)
