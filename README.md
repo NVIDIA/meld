@@ -9,10 +9,10 @@ plans run on cuDF; [CUDF-DIALECT-PLAN.md.md](./CUDF-DIALECT-PLAN.md) tracks the 
 
 ## Status
 
-Early, but it runs queries. A plan that scans a table, filters it, projects it and aggregates it
-with no grouping compiles to machine code and executes over Arrow inputs, including TPC-H Q6 in
-[test/Execution](./test/Execution). Joins, sorting, grouped aggregation, the GPU backend and the
-Substrait importer are still to come.
+Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
+it and aggregates it with no grouping runs over Arrow inputs by three routes that agree — TPC-H Q6
+in [test/Execution](./test/Execution) answers the same on all of them. Joins, sorting, grouped
+aggregation and the Substrait importer are still to come.
 
 What is there:
 
@@ -25,6 +25,28 @@ What is there:
 - a JIT over MLIR's ORC-backed engine, and a runtime that hands the compiled code Arrow buffers
   directly, runs a table's chunks in parallel and folds the running totals they leave behind.
 
+## Where a plan runs
+
+`--target` chooses, and the answer does not depend on the choice.
+
+- `cpu`, the default: Meld's own code on this machine's cores, one thread per chunk.
+- `gpu`: the same code compiled to PTX, one lane per stride. The loop body is the same; a CPU
+  thread is told which rows to run and a GPU lane works it out from where in the grid it is.
+  `--gpu-block-size` and `--gpu-grid-size` shape the launch, and `--print-ptx` shows what was
+  compiled without needing a GPU to look at it.
+- `cudf`: not Meld's code at all, but cuDF's kernels — a filter becomes a mask and a gather, an
+  aggregate a reduction. It is there to be compared against.
+
+A filter on the GPU answers with the same rows as one on the CPU but not in the same order: lanes
+claim their output rows as they reach them, and nothing decides which lane gets there first.
+
+Three kinds of machine build Meld and pass its tests: one with no GPU, one with a GPU but no cuDF,
+and one with both. `MELD_ENABLE_NVPTX`, `MELD_ENABLE_CUDA` and `MELD_ENABLE_CUDF` are each detected
+and each overridable, and a test that needs a backend the build does not have is reported
+unsupported rather than failing. Compiling a plan for a GPU is separated from running it, because
+the first needs only LLVM's NVPTX target: a machine with no GPU can still compile a plan for one
+and check what comes out.
+
 ## Running a plan
 
 ```bash
@@ -35,7 +57,8 @@ build/bin/meld-run test/Execution/tpch-q6.mlir \
 A plan states the type of every column it reads, so an input file only has to supply values: CSV
 works as well as Arrow IPC, which keeps test fixtures readable. `--chunk-rows` splits the input
 into the chunks that run in parallel, and `--jobs` says how many run at once; neither changes the
-answer. `meld-opt --meld-to-execution-unit` prints the code a plan compiles to.
+answer. `meld-opt --meld-to-execution-unit` prints the code a plan compiles to, and
+`--meld-to-execution-unit=target=gpu` the code it compiles to for a GPU.
 
 ## Building
 
@@ -52,6 +75,23 @@ cmake --build build
 `MLIR_DIR` locates `MLIRConfig.cmake`, which in turn locates the matching LLVM. Any LLVM 21
 installation works; adjust the path to match.
 
+Running plans on a GPU additionally needs the CUDA driver and its headers, which the build looks
+for and does without if they are not there. cuDF is most easily had as a wheel, whose libraries
+CMake has to be pointed at:
+
+```bash
+uv venv && uv pip install --extra-index-url https://pypi.nvidia.com libcudf-cu13
+packages=$PWD/.venv/lib/python3.12/site-packages
+cmake -G Ninja -B build \
+  -DMLIR_DIR=/usr/lib/llvm-21/lib/cmake/mlir \
+  -DCMAKE_PREFIX_PATH="$packages/libcudf/lib64/cmake;$packages/librmm/lib64/cmake;\
+$packages/librmm/lib64/rapids/cmake;$packages/libkvikio/lib64/cmake;\
+$packages/rapids_logger/lib64/cmake;$packages/nvidia/libnvcomp/lib64/cmake"
+```
+
+The configuration reports which of the three it found, and `-DMELD_ENABLE_CUDF=OFF` and its
+siblings turn any of them off.
+
 ## Testing
 
 ```bash
@@ -59,7 +99,8 @@ cmake --build build --target check-meld
 ```
 
 The tests are lit and FileCheck tests under [test/](./test), driven by the `lit` from the same LLVM
-installation.
+installation. The GPU and cuDF tests mostly run the very plans the CPU tests run, with `--target`
+changed and the same expectations, so that a backend disagreeing with the others is a failure.
 
 ## Licence
 
