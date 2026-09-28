@@ -5,9 +5,19 @@
 // bitmap when nothing in the column is NULL, so the flag has to allow for
 // the pointer being absent.
 
-// Reading a bit is a function of its own, shared by every unit: byte
-// `index / 8`, and within it the bit `index % 8` from the least significant
-// end. Private, so that inlining it later leaves nothing behind.
+// Reading and writing a bit are functions of their own, shared by every
+// unit: byte `index / 8`, and within it the bit `index % 8` from the least
+// significant end. Private, so that inlining them leaves nothing behind.
+
+// CHECK-LABEL: func.func private @meld_store_bit
+// CHECK-SAME: (%[[TARGET:.*]]: !llvm.ptr, %{{.*}}: index, %[[SET:.*]]: i1)
+// The buffer arrives zeroed, so a bit is set and never cleared: the byte is
+// read, the one bit is or-ed in, and the byte goes back.
+// CHECK: %[[MASK:.*]] = arith.shli
+// CHECK: %[[BITS:.*]] = arith.select %[[SET]], %[[MASK]]
+// CHECK: %[[BYTE_SET:.*]] = arith.ori %{{.*}}, %[[BITS]]
+// CHECK: llvm.store %[[BYTE_SET]]
+
 // CHECK-LABEL: func.func private @meld_load_bit
 // CHECK-SAME: (%[[BITMAP:.*]]: !llvm.ptr, %[[INDEX:.*]]: index) -> i1
 // CHECK: %[[BYTE_INDEX:.*]] = arith.shrui %[[INDEX]], %{{.*}} : index
@@ -37,12 +47,16 @@
 // CHECK: %[[KEEP:.*]] = arith.andi %{{.*}}, %[[NOT_NULL]]
 // CHECK: scf.if %[[KEEP]]
 
-// What the compile pipelines do with the call, and the reason the function
-// is private: once nothing calls it, the inliner drops it, and the module
-// is left with the units alone. The inliner reaches it only through the
-// dialect interfaces the drivers register, so this is also what says they
-// still do.
+// The row that survives is written the same way it was read.
+// CHECK: func.call @meld_store_bit
+
+// What the compile pipelines do with the calls, and the reason the
+// functions are private: once nothing calls them, the inliner drops them
+// and the module is left with the units alone. The inliner reaches a call
+// only through the dialect interfaces the drivers register, so this is also
+// what says they still do.
 // INLINED-NOT: meld_load_bit
+// INLINED-NOT: meld_store_bit
 // INLINED-LABEL: func.func @meld_unit_0
 // INLINED: arith.shrui
 // INLINED: arith.trunci

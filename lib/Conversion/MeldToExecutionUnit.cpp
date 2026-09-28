@@ -42,6 +42,7 @@ using namespace mlir::meld;
 namespace {
 
 constexpr StringLiteral bitLoaderName = "meld_load_bit";
+constexpr StringLiteral bitStorerName = "meld_store_bit";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -155,6 +156,7 @@ private:
   /// Sets bit `index` of `bitmap` when `value` is true. The buffer arrives
   /// zeroed, so a bit is only ever set and never cleared.
   void storeBit(Value bitmap, Value index, Value value);
+  func::FuncOp storeBitFunc();
 
   /// The `which`th pointer of a flat array of buffer pointers.
   Value loadBufferPointer(Value table, int64_t which);
@@ -415,8 +417,34 @@ func::FuncOp UnitEmitter::loadBitFunc() {
 }
 
 void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
+  builder_.create<func::CallOp>(loc_, storeBitFunc(), ValueRange{bitmap, index, value});
+}
+
+// Resulting function signature: @meld_store_bit(%arg0: !llvm.ptr, %arg1: index, %arg2: i1)
+func::FuncOp UnitEmitter::storeBitFunc() {
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(bitStorerName))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
   Type i8 = builder_.getI8Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, bitStorerName,
+      moduleBuilder.getFunctionType({pointer, builder_.getIndexType(), i1}, {}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value bitmap = entry->getArgument(0);
+  Value index = entry->getArgument(1);
+  Value value = entry->getArgument(2);
 
   // Setting a bit is a read and a write of the byte around it, and on a
   // GPU the other bits of that byte belong to other lanes: eight rows to
@@ -444,9 +472,9 @@ void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
 
     builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
                                        LLVM::AtomicOrdering::monotonic);
-    return;
+    builder_.create<func::ReturnOp>(loc_);
+    return funcOp;
   }
-
   Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
   Value bytePointer =
       builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap, ValueRange{asOffset(byteIndex)});
@@ -460,6 +488,8 @@ void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
                                                 builder_.create<arith::ConstantIntOp>(loc_, i8, 0));
   builder_.create<LLVM::StoreOp>(loc_, builder_.create<arith::OrIOp>(loc_, byte, bits),
                                  bytePointer);
+  builder_.create<func::ReturnOp>(loc_);
+  return funcOp;
 }
 
 Value UnitEmitter::loadBufferPointer(Value table, int64_t which) {

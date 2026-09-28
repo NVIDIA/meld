@@ -5,6 +5,12 @@
 // lanes run at once: the runtime folds the rows they leave, however many
 // threads left them.
 
+// A lane's validity bit shares a byte with seven rows other lanes may be
+// writing, so setting it is one atomic step on the word around it rather
+// than a read and a write of the byte.
+// CHECK-LABEL: func.func private @meld_store_bit
+// CHECK: llvm.atomicrmw _or
+
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK-SAME: (%{{.*}}: i64, %{{.*}}: i64, %{{.*}}: i64,
 // CHECK-SAME: %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr,
@@ -23,8 +29,8 @@
 // CHECK: %[[POS:.*]] = arith.index_cast %[[CLAIMED]] : i64 to index
 // CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]
 
-// And that is the whole of it: no second function to combine the rows.
-// CHECK-NOT: func.func
+// And that is the whole of it: no second unit to combine the rows.
+// CHECK-NOT: func.func @meld_unit
 
 meld.plan version "0.99.0" {
   meld.extension_urn @u "https://example.com/functions_arithmetic.yaml"
