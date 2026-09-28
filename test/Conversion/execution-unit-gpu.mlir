@@ -10,25 +10,30 @@
 // CHECK: %[[CLAIMED:.*]] = llvm.atomicrmw add %{{.*}}, %{{.*}} monotonic
 // CHECK: arith.index_cast %[[CLAIMED]] : i64 to index
 
+// A lane is told where in the grid it is rather than which rows to run, and
+// works the rest out: it starts at its own index past `start` and steps by
+// `stride` lanes at a time.
+// CHECK-LABEL: func.func private @meld_thread_rows
+// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64) -> (i64, i64)
+// CHECK-DAG: nvvm.read.ptx.sreg.tid.x
+// CHECK-DAG: nvvm.read.ptx.sreg.ctaid.x
+// CHECK-DAG: nvvm.read.ptx.sreg.ntid.x
+// CHECK-DAG: nvvm.read.ptx.sreg.nctaid.x
+// CHECK: %[[FIRST:.*]] = arith.addi %[[START]], %{{.*}} : i64
+// CHECK: %[[STEP64:.*]] = arith.muli %[[STRIDE]], %{{.*}} : i64
+// CHECK: return %[[FIRST]], %[[STEP64]]
+
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK-SAME: (%[[START:.*]]: i64, %[[STRIDE:.*]]: i64, %[[ROWS:.*]]: i64,
 // CHECK-SAME: %[[IN:.*]]: !llvm.ptr, %[[OUT:.*]]: !llvm.ptr,
 // CHECK-SAME: %[[WRITTEN:.*]]: !llvm.ptr)
 
-// A lane is told where in the grid it is rather than which rows to run, and
-// works the rest out: it starts at its own index past `start` and steps by
-// `stride` lanes at a time.
-// CHECK-DAG: %[[TID:.*]] = nvvm.read.ptx.sreg.tid.x
-// CHECK-DAG: %[[CTAID:.*]] = nvvm.read.ptx.sreg.ctaid.x
-// CHECK-DAG: %[[NTID:.*]] = nvvm.read.ptx.sreg.ntid.x
-// CHECK-DAG: %[[NCTAID:.*]] = nvvm.read.ptx.sreg.nctaid.x
+// What the unit was told, as the lane running it has to read it.
+// CHECK: %[[RANGE:.*]]:2 = call @meld_thread_rows(%[[START]], %[[STRIDE]])
 
-// CHECK: %[[FIRST:.*]] = arith.addi %[[START]], %{{.*}} : i64
-// CHECK: %[[STEP64:.*]] = arith.muli %[[STRIDE]], %{{.*}} : i64
-
-// CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[FIRST]]
+// CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[RANGE]]#0
 // CHECK-DAG: %[[UPPER:.*]] = arith.index_cast %[[ROWS]]
-// CHECK-DAG: %[[STEP:.*]] = arith.index_cast %[[STEP64]]
+// CHECK-DAG: %[[STEP:.*]] = arith.index_cast %[[RANGE]]#1
 
 // The loop carries nothing: every lane shares the output, so there is no
 // running position for one of them to hold.

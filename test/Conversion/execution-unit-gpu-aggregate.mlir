@@ -14,12 +14,15 @@
 // CHECK-LABEL: func.func private @meld_claim_row
 // CHECK: llvm.atomicrmw add
 
+// CHECK-LABEL: func.func private @meld_thread_rows
+// CHECK: nvvm.read.ptx.sreg.tid.x
+
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK-SAME: (%{{.*}}: i64, %{{.*}}: i64, %{{.*}}: i64,
 // CHECK-SAME: %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr,
 // CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
-// CHECK: nvvm.read.ptx.sreg.tid.x
+// CHECK: call @meld_thread_rows
 
 // The running totals are the loop's, one lane's worth: a sum and whether it
 // has seen a row, which is how a sum of nothing stays NULL.

@@ -44,6 +44,7 @@ namespace {
 constexpr StringLiteral bitLoaderName = "meld_load_bit";
 constexpr StringLiteral bitStorerName = "meld_store_bit";
 constexpr StringLiteral rowClaimerName = "meld_claim_row";
+constexpr StringLiteral threadRowsName = "meld_thread_rows";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -108,6 +109,7 @@ private:
   /// times the number of lanes. Calling a kernel with 0 and 1, which is
   /// what the runtime does, hands each lane its own rows.
   std::pair<Value, Value> threadRows(Value start, Value stride);
+  func::FuncOp threadRowsFunc();
 
   /// The index of the output row this thread may write, and a claim on it.
   ///
@@ -347,8 +349,32 @@ std::pair<Value, Value> UnitEmitter::threadRows(Value start, Value stride) {
   if (!onGpu())
     return {start, stride};
 
+  auto callOp = builder_.create<func::CallOp>(loc_, threadRowsFunc(), ValueRange{start, stride});
+  return {callOp.getResult(0), callOp.getResult(1)};
+}
+
+// Resulting function signature: @meld_thread_rows(%arg0: i64, %arg1: i64) -> (i64, i64)
+func::FuncOp UnitEmitter::threadRowsFunc() {
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(threadRowsName))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
   Type i32 = builder_.getI32Type();
   Type i64 = builder_.getI64Type();
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, threadRowsName, moduleBuilder.getFunctionType({i64, i64}, {i64, i64}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value start = entry->getArgument(0);
+  Value stride = entry->getArgument(1);
   auto widen = [&](Value value) -> Value {
     return builder_.create<arith::ExtUIOp>(loc_, i64, value);
   };
@@ -361,8 +387,11 @@ std::pair<Value, Value> UnitEmitter::threadRows(Value start, Value stride) {
       builder_.create<arith::MulIOp>(loc_, widen(builder_.create<NVVM::GridDimXOp>(loc_, i32)),
                                      widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32)));
 
-  return {builder_.create<arith::AddIOp>(loc_, start, lane),
-          builder_.create<arith::MulIOp>(loc_, stride, lanes)};
+  Value firstRow = builder_.create<arith::AddIOp>(loc_, start, lane);
+  Value rowStride = builder_.create<arith::MulIOp>(loc_, stride, lanes);
+
+  builder_.create<func::ReturnOp>(loc_, ValueRange{firstRow, rowStride});
+  return funcOp;
 }
 
 Value UnitEmitter::claimOutputRow() {
