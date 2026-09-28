@@ -5,7 +5,7 @@ represents them in an MLIR dialect, and runs them on NVIDIA GPUs and on x86-64 /
 
 The design is in [DESIGN.md](./DESIGN.md).
 [CUDF-JIT-DISAGGREGATION.md](./CUDF-JIT-DISAGGREGATION.md) defines the `meld` dialect and how its
-plans run on cuDF; [CUDF-DIALECT-PLAN.md.md](./CUDF-DIALECT-PLAN.md) tracks the order of that work.
+plans run on cuDF; [CUDF-DIALECT-PLAN.md](./CUDF-DIALECT-PLAN.md) tracks the order of that work.
 
 ## Status
 
