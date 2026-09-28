@@ -76,18 +76,23 @@ public:
 
   Value emitFold(EmitSite &site, Value running, Value value, Value seen) const override {
     OpBuilder &builder = site.builder();
-    Location loc = site.loc();
 
-    Value against =
-        isa<FloatType>(running.getType())
-            ? (wantLeast_ ? builder.create<arith::MinimumFOp>(loc, running, value).getResult()
-                          : builder.create<arith::MaximumFOp>(loc, running, value).getResult())
-            : (wantLeast_ ? builder.create<arith::MinSIOp>(loc, running, value).getResult()
-                          : builder.create<arith::MaxSIOp>(loc, running, value).getResult());
+    // The value it would take if this were not the first row it has seen.
+    Value against;
+    {
+      EmitSite::Scope scope(site, "against");
+      Location loc = site.loc();
+      against =
+          isa<FloatType>(running.getType())
+              ? (wantLeast_ ? builder.create<arith::MinimumFOp>(loc, running, value).getResult()
+                            : builder.create<arith::MaximumFOp>(loc, running, value).getResult())
+              : (wantLeast_ ? builder.create<arith::MinSIOp>(loc, running, value).getResult()
+                            : builder.create<arith::MaxSIOp>(loc, running, value).getResult());
+    }
 
     // The first value seen is the answer so far: there is nothing to
     // compare it against, and the identity is the wrong thing to.
-    return builder.create<arith::SelectOp>(loc, seen, against, value);
+    return builder.create<arith::SelectOp>(site.loc(), seen, against, value);
   }
 
   std::optional<LLVM::AtomicBinOp> atomicFold(Type payload) const override {

@@ -13,8 +13,6 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
-#include "llvm/Support/SaveAndRestore.h"
-
 using namespace mlir;
 using namespace mlir::meld;
 
@@ -59,11 +57,15 @@ Value EmitContext::constantOf(TypedAttr value) {
     body = body->getParentOp()->getParentRegion();
   Block *entry = &body->front();
 
+  // The constant serves the whole function, so it takes the function's
+  // location rather than that of whatever asked for it first. That also
+  // leaves `arith` to name it: `%c1_i64` and `%true` say what they are,
+  // which the name of the code that happens to need them would not.
   Value &cached = constants_[{entry, value}];
   if (!cached) {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(entry);
-    cached = builder_.create<arith::ConstantOp>(loc_, value);
+    cached = builder_.create<arith::ConstantOp>(body->getParentOp()->getLoc(), value);
   }
   return cached;
 }
@@ -154,7 +156,7 @@ func::FuncOp EmitContext::emitOrLookupFunc(StringRef name, FunctionType signatur
 
   OpBuilder::InsertionGuard guard(builder_);
   builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+  Scope shared(*this, loc);
   emitBody(entry);
   return funcOp;
 }

@@ -30,6 +30,8 @@
 
 #include "llvm/ADT/SmallVector.h"
 
+#include <string>
+
 namespace mlir::meld {
 
 /// What an aggregate function keeps between rows.
@@ -48,6 +50,10 @@ struct Accumulator {
   /// Whether the measure is over a value at all. `count()` is not, and
   /// counts rows.
   bool hasArgument = true;
+  /// What the measure is called and where in the plan it stands: the name
+  /// the code folding it takes, and where the chain under that name leads.
+  std::string name;
+  LocationAttr source;
 
   bool foldsValue() const { return fold->foldsValue(); }
   bool tracksSeen() const { return fold->tracksSeen(); }

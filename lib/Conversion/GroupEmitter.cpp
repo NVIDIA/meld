@@ -114,6 +114,10 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
 
 void GroupEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned column, Value slot,
                                        FieldValue value) {
+  // Named after the measure, the same as a fold the loop carries, though
+  // there is no result to name and the call says so through its location.
+  EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
+
   // A count is the one measure with no value of its own to fold. What it
   // folds is one, at every row it counts, which the fold then treats as
   // any other contribution.

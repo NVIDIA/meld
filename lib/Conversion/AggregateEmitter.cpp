@@ -98,6 +98,10 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       accumulator.fold = fold;
       accumulator.payload = context_.payloadType(column.fieldType);
       accumulator.hasArgument = hasArgument;
+      // A measure answering in more than one column, which is an average,
+      // names each after what it folds: `avg.sum` and `avg.count`.
+      accumulator.name = columns->size() == 1 ? name.str() : (name + "." + fold->name()).str();
+      accumulator.source = measureOp.getLoc();
 
       // A group keeps its running total in the output column and the flag
       // saying whether it has seen a row in that column's validity bit, so
@@ -188,6 +192,13 @@ FieldValue AggregateEmitter::finishAccumulator(const Accumulator &accumulator, V
 
 SmallVector<Value> AggregateEmitter::foldAccumulator(const Accumulator &accumulator,
                                                      ValueRange state, FieldValue value) {
+  // The fold answers for one measure, so the call is named after it: what
+  // comes out of a `sum(...)` is `%sum`, folding in `%sum.counts`, and back
+  // through the chain to the measure in the plan. The function behind the
+  // call serves every measure of the aggregate and type, and is named for
+  // those instead.
+  EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
+
   SmallVector<Value> arguments{state[0]};
   if (accumulator.tracksSeen())
     arguments.push_back(state[1]);
@@ -195,7 +206,10 @@ SmallVector<Value> AggregateEmitter::foldAccumulator(const Accumulator &accumula
   // and whether this is one of them is the whole of what it needs.
   if (accumulator.foldsValue())
     arguments.push_back(value.payload);
-  arguments.push_back(measureCounts(accumulator, value));
+  {
+    EmitSite::Scope scope(context_, "counts");
+    arguments.push_back(measureCounts(accumulator, value));
+  }
 
   auto callOp = builder_.create<func::CallOp>(loc_, foldAccumulatorFunc(accumulator), arguments);
   return SmallVector<Value>(callOp.getResults());
@@ -239,12 +253,18 @@ func::FuncOp AggregateEmitter::foldAccumulatorFunc(const Accumulator &accumulato
         Value value = tracksSeen ? entry->getArgument(2) : Value();
         Value counts = entry->getArguments().back();
 
-        Value candidate = accumulator.fold->emitFold(context_, running, value, seen);
+        Value candidate;
+        {
+          EmitSite::Scope scope(context_, "candidate");
+          candidate = accumulator.fold->emitFold(context_, running, value, seen);
+        }
 
         SmallVector<Value> updated{
             builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
-        if (tracksSeen)
+        if (tracksSeen) {
+          EmitSite::Scope scope(context_, "seen");
           updated.push_back(builder_.create<arith::OrIOp>(loc_, seen, counts));
+        }
 
         builder_.create<func::ReturnOp>(loc_, updated);
       });

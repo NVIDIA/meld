@@ -16,7 +16,11 @@
 #define MELD_CONVERSION_EMITSITE_H
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Location.h"
 #include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/Twine.h"
 
 namespace mlir::meld {
 
@@ -51,6 +55,46 @@ public:
 
   /// The value one of an integer `type`: the row a count adds.
   virtual Value oneOf(Type type) = 0;
+
+  /// Names the code being emitted, so that what comes out says what put it
+  /// there. The name becomes the prefix of the values defined under it,
+  /// which `--mlir-use-nameloc-as-prefix` prints, and the chain beneath it
+  /// leads back to the operation in the plan that asked for the code.
+  class Scope {
+  public:
+    /// A scope within the one in force, named after it, so that the parts
+    /// of folding a measure come out `sum.counts` and `sum.candidate`.
+    Scope(EmitSite &site, const Twine &name) : Scope(site) {
+      SmallString<64> qualified;
+      if (auto enclosing = dyn_cast<NameLoc>(savedLoc_))
+        qualified.append({enclosing.getName().strref(), "."});
+      name.toVector(qualified);
+      site_.loc() = NameLoc::get(site_.builder().getStringAttr(qualified), savedLoc_);
+    }
+
+    /// A scope for what `source` asked for, which starts a chain there
+    /// rather than continuing the one around it.
+    Scope(EmitSite &site, const Twine &name, Location source) : Scope(site) {
+      site_.loc() = NameLoc::get(site_.builder().getStringAttr(name), source);
+    }
+
+    /// Code belonging to `source` and to no measure or column in
+    /// particular, which is every function the units share: one is emitted
+    /// the first time something happens to need it, and is no more that
+    /// thing's than anything else's.
+    Scope(EmitSite &site, Location source) : Scope(site) { site_.loc() = source; }
+
+    ~Scope() { site_.loc() = savedLoc_; }
+
+    Scope(const Scope &) = delete;
+    Scope &operator=(const Scope &) = delete;
+
+  private:
+    explicit Scope(EmitSite &site) : site_(site), savedLoc_(site.loc()) {}
+
+    EmitSite &site_;
+    Location savedLoc_;
+  };
 };
 
 } // namespace mlir::meld
