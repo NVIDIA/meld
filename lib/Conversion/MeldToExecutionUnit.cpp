@@ -43,6 +43,7 @@ namespace {
 
 constexpr StringLiteral bitLoaderName = "meld_load_bit";
 constexpr StringLiteral bitStorerName = "meld_store_bit";
+constexpr StringLiteral rowClaimerName = "meld_claim_row";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -116,6 +117,7 @@ private:
   /// next one: bumping it atomically both reserves a row and keeps the
   /// count. Nothing orders the lanes, so nothing orders the rows.
   Value claimOutputRow();
+  func::FuncOp claimOutputRowFunc();
 
   /// The type a field is held in, which is also how Arrow stores it: a date
   /// is a day count, a timestamp a tick count, everything else itself.
@@ -364,10 +366,37 @@ std::pair<Value, Value> UnitEmitter::threadRows(Value start, Value stride) {
 }
 
 Value UnitEmitter::claimOutputRow() {
-  Value claimed =
-      builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, outputRowsPointer_,
-                                         constantI64(1), LLVM::AtomicOrdering::monotonic);
-  return builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), claimed);
+  return builder_.create<func::CallOp>(loc_, claimOutputRowFunc(), ValueRange{outputRowsPointer_})
+      .getResult(0);
+}
+
+// Resulting function signature: @meld_claim_row(%arg0: !llvm.ptr) -> index
+func::FuncOp UnitEmitter::claimOutputRowFunc() {
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(rowClaimerName))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, rowClaimerName, moduleBuilder.getFunctionType({pointer}, {indexType}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value claimed = builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add,
+                                                     entry->getArgument(0), constantI64(1),
+                                                     LLVM::AtomicOrdering::monotonic);
+  Value row = builder_.create<arith::IndexCastOp>(loc_, indexType, claimed);
+
+  builder_.create<func::ReturnOp>(loc_, row);
+  return funcOp;
 }
 
 //===----------------------------------------------------------------------===//

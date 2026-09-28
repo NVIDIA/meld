@@ -4,6 +4,12 @@
 // the same code; what differs is which rows a thread runs and how it claims
 // the row it writes.
 
+// Claiming a row and counting it are the same act, which is a function of
+// its own like the rest of what a unit does to a buffer.
+// CHECK-LABEL: func.func private @meld_claim_row
+// CHECK: %[[CLAIMED:.*]] = llvm.atomicrmw add %{{.*}}, %{{.*}} monotonic
+// CHECK: arith.index_cast %[[CLAIMED]] : i64 to index
+
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK-SAME: (%[[START:.*]]: i64, %[[STRIDE:.*]]: i64, %[[ROWS:.*]]: i64,
 // CHECK-SAME: %[[IN:.*]]: !llvm.ptr, %[[OUT:.*]]: !llvm.ptr,
@@ -30,9 +36,8 @@
 
 // CHECK: %[[VALUE:.*]] = llvm.load %{{.*}} : !llvm.ptr -> i64
 
-// Claiming a row and counting it are the same act.
-// CHECK: %[[CLAIMED:.*]] = llvm.atomicrmw add %[[WRITTEN]], %{{.*}} monotonic
-// CHECK: %[[POS:.*]] = arith.index_cast %[[CLAIMED]] : i64 to index
+// The lane claims the row it is about to write.
+// CHECK: %[[POS:.*]] = func.call @meld_claim_row(%[[WRITTEN]])
 // CHECK: llvm.store %[[VALUE]]
 
 // So nothing writes the count at the end; the atomic left it behind.

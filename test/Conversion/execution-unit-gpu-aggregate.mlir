@@ -11,6 +11,9 @@
 // CHECK-LABEL: func.func private @meld_store_bit
 // CHECK: llvm.atomicrmw _or
 
+// CHECK-LABEL: func.func private @meld_claim_row
+// CHECK: llvm.atomicrmw add
+
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK-SAME: (%{{.*}}: i64, %{{.*}}: i64, %{{.*}}: i64,
 // CHECK-SAME: %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr,
@@ -25,8 +28,7 @@
 
 // One row per lane, at the index the lane claimed. Claiming it is also how
 // it is counted, so nothing stores the count.
-// CHECK: %[[CLAIMED:.*]] = llvm.atomicrmw add %[[WRITTEN]], %{{.*}} monotonic
-// CHECK: %[[POS:.*]] = arith.index_cast %[[CLAIMED]] : i64 to index
+// CHECK: func.call @meld_claim_row(%[[WRITTEN]])
 // CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]
 
 // And that is the whole of it: no second unit to combine the rows.
