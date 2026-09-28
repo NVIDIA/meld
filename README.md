@@ -7,6 +7,7 @@ represents them in an MLIR dialect, and runs them on NVIDIA GPUs and on x86-64 /
 plans run on cuDF; [CUDF-DIALECT-PLAN.md](./CUDF-DIALECT-PLAN.md) tracks the order of that work.
 
 [DESIGN.md](./DESIGN.md) is more of a broad vision document than a concrete plan, at least for now.
+Could use some editing / trimming.
 
 ## Status
 
