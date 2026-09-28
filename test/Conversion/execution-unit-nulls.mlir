@@ -18,6 +18,17 @@
 // CHECK: %[[BYTE_SET:.*]] = arith.ori %{{.*}}, %[[BITS]]
 // CHECK: llvm.store %[[BYTE_SET]]
 
+// Writing the column is a function as well, and a nullable one takes both
+// halves of the field: the payload goes to the values buffer, the flag to the
+// validity bitmap.
+// CHECK-LABEL: func.func private @meld_store_field_nullable_i1
+// CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %[[ROW:[^:]*]]: index,
+// CHECK-SAME: %[[PAYLOAD:[^:]*]]: i1, %[[IS_NULL:[^:]*]]: i1)
+// CHECK: call @meld_store_bit(%{{.*}}, %[[ROW]], %[[PAYLOAD]])
+// A set bit means valid, so it is the flag negated that gets written.
+// CHECK: %[[VALID:.*]] = arith.xori %[[IS_NULL]]
+// CHECK: call @meld_store_bit(%{{.*}}, %[[ROW]], %[[VALID]])
+
 // CHECK-LABEL: func.func private @meld_load_bit
 // CHECK-SAME: (%[[BITMAP:.*]]: !llvm.ptr, %[[INDEX:.*]]: index) -> i1
 // CHECK: %[[BYTE_INDEX:.*]] = arith.shrui %[[INDEX]], %{{.*}} : index
@@ -28,7 +39,11 @@
 // CHECK: %[[BIT:.*]] = arith.trunci %[[SHIFTED]] : i8 to i1
 // CHECK: return %[[BIT]]
 
-// CHECK-LABEL: func.func @meld_unit_0
+// Reading the column is one function too, and a nullable one answers with
+// both halves of the field at once.
+// CHECK-LABEL: func.func private @meld_load_field_nullable_i1
+// CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index) -> (i1, i1)
+// CHECK: %[[PAYLOAD:.*]] = call @meld_load_bit
 // CHECK: %[[NONE:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK: %[[ABSENT:.*]] = llvm.icmp "eq" %{{.*}}, %[[NONE]]
 // CHECK: %[[IS_NULL:.*]] = scf.if %[[ABSENT]] -> (i1) {
@@ -40,15 +55,20 @@
 // CHECK:   %[[NEGATED:.*]] = arith.xori %[[VALID]]
 // CHECK:   scf.yield %[[NEGATED]]
 // CHECK: }
+// CHECK: return %[[PAYLOAD]], %[[IS_NULL]]
+
+// CHECK-LABEL: func.func @meld_unit_0
+// CHECK: %[[FIELD:.*]]:2 = func.call @meld_load_field_nullable_i1
 
 // A NULL condition drops the row, so the guard is the payload and the flag
 // together, not the payload alone.
-// CHECK: %[[NOT_NULL:.*]] = arith.xori %[[IS_NULL]]
-// CHECK: %[[KEEP:.*]] = arith.andi %{{.*}}, %[[NOT_NULL]]
+// CHECK: %[[NOT_NULL:.*]] = arith.xori %[[FIELD]]#1
+// CHECK: %[[KEEP:.*]] = arith.andi %[[FIELD]]#0, %[[NOT_NULL]]
 // CHECK: scf.if %[[KEEP]]
 
-// The row that survives is written the same way it was read.
-// CHECK: func.call @meld_store_bit
+// The row that survives is written as a whole field, flag and all.
+// CHECK: func.call @meld_store_field_nullable_i1
+// CHECK-SAME: %[[FIELD]]#0, %[[FIELD]]#1)
 
 // What the compile pipelines do with the calls, and the reason the
 // functions are private: once nothing calls them, the inliner drops them
@@ -57,6 +77,8 @@
 // what says they still do.
 // INLINED-NOT: meld_load_bit
 // INLINED-NOT: meld_store_bit
+// INLINED-NOT: meld_load_field
+// INLINED-NOT: meld_store_field
 // INLINED-LABEL: func.func @meld_unit_0
 // INLINED: arith.shrui
 // INLINED: arith.trunci

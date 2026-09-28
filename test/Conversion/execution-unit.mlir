@@ -4,6 +4,23 @@
 // the same body serve a CPU thread and a GPU lane, and they go straight into
 // the loop bounds.
 
+// A column that admits no NULL is a load and nothing more: no validity
+// pointer is read, and there is no second result to carry a flag in. One
+// function reads every i64 column of every unit, the column it reads being
+// an argument like the row; writing one is the mirror of it.
+// CHECK-LABEL: func.func private @meld_store_field_i64
+// CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index, %[[STORED:[^:]*]]: i64)
+// CHECK: %[[SLOT:.*]] = llvm.getelementptr %{{.*}} -> !llvm.ptr, i64
+// CHECK: llvm.store %[[STORED]], %[[SLOT]]
+
+// CHECK-LABEL: func.func private @meld_load_field_i64
+// CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index) -> i64
+// CHECK: %[[VALUES:.*]] = llvm.load
+// CHECK: %[[ELEMENT:.*]] = llvm.getelementptr %[[VALUES]]
+// CHECK-SAME: -> !llvm.ptr, i64
+// CHECK: %[[VALUE:.*]] = llvm.load %[[ELEMENT]] : !llvm.ptr -> i64
+// CHECK: return %[[VALUE]]
+
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK-SAME: (%[[START:.*]]: i64, %[[STRIDE:.*]]: i64, %[[ROWS:.*]]: i64,
 // CHECK-SAME: %[[IN:.*]]: !llvm.ptr, %[[OUT:.*]]: !llvm.ptr,
@@ -18,17 +35,12 @@
 // CHECK: %[[COUNT:.*]] = scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]]
 // CHECK-SAME: step %[[STEP]] iter_args(%[[POS:.*]] = %{{.*}}) -> (index)
 
-// A column that admits no NULL is a load and nothing more: no validity
-// pointer is read, and no flag is carried.
-// CHECK: %[[VALUES:.*]] = llvm.load
-// CHECK: %[[ELEMENT:.*]] = llvm.getelementptr %[[VALUES]]
-// CHECK-SAME: -> !llvm.ptr, i64
-// CHECK: %[[VALUE:.*]] = llvm.load %[[ELEMENT]] : !llvm.ptr -> i64
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_field_i64(%[[IN]], %{{.*}}, %[[ROW]])
 
 // Nothing filters, so the row is stored where the loop says, with no
 // condition around it.
 // CHECK-NOT: scf.if
-// CHECK: llvm.store %[[VALUE]]
+// CHECK: func.call @meld_store_field_i64(%[[OUT]], %{{.*}}, %[[POS]], %[[VALUE]])
 // CHECK: %[[NEXT:.*]] = arith.addi %[[POS]], %{{.*}}
 // CHECK: scf.yield %[[NEXT]]
 

@@ -4,11 +4,17 @@
 // the same code; what differs is which rows a thread runs and how it claims
 // the row it writes.
 
+// Reading and writing a column are the same functions a CPU unit calls: the
+// buffers are laid out the same way whoever is walking them.
+// CHECK-LABEL: func.func private @meld_store_field_i64
+
 // Claiming a row and counting it are the same act, which is a function of
 // its own like the rest of what a unit does to a buffer.
 // CHECK-LABEL: func.func private @meld_claim_row
 // CHECK: %[[CLAIMED:.*]] = llvm.atomicrmw add %{{.*}}, %{{.*}} monotonic
 // CHECK: arith.index_cast %[[CLAIMED]] : i64 to index
+
+// CHECK-LABEL: func.func private @meld_load_field_i64
 
 // A lane is told where in the grid it is rather than which rows to run, and
 // works the rest out: it starts at its own index past `start` and steps by
@@ -39,11 +45,11 @@
 // running position for one of them to hold.
 // CHECK: scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]] step %[[STEP]] {
 
-// CHECK: %[[VALUE:.*]] = llvm.load %{{.*}} : !llvm.ptr -> i64
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_field_i64(%[[IN]], %{{.*}}, %[[ROW]])
 
 // The lane claims the row it is about to write.
 // CHECK: %[[POS:.*]] = func.call @meld_claim_row(%[[WRITTEN]])
-// CHECK: llvm.store %[[VALUE]]
+// CHECK: func.call @meld_store_field_i64(%[[OUT]], %{{.*}}, %[[POS]], %[[VALUE]])
 
 // So nothing writes the count at the end; the atomic left it behind.
 // CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]

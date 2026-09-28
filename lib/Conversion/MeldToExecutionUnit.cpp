@@ -45,6 +45,8 @@ constexpr StringLiteral bitLoaderName = "meld_load_bit";
 constexpr StringLiteral bitStorerName = "meld_store_bit";
 constexpr StringLiteral rowClaimerName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
+constexpr StringLiteral fieldLoaderPrefix = "meld_load_field_";
+constexpr StringLiteral fieldStorerPrefix = "meld_store_field_";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -163,12 +165,22 @@ private:
   func::FuncOp storeBitFunc();
 
   /// The `which`th pointer of a flat array of buffer pointers.
-  Value loadBufferPointer(Value table, int64_t which);
-  Value valuesPointer(Value table, int64_t column);
-  Value validityPointer(Value table, int64_t column);
+  Value loadBufferPointer(Value table, Value which);
+  Value valuesPointer(Value table, Value column);
+  Value validityPointer(Value table, Value column);
 
+  /// Where column `column`'s `which` pointer sits in that array.
+  Value bufferSlot(Value column, int64_t which);
+
+  /// Reads column `column` of `table` at `row`. One function serves every
+  /// column of a type, so the name carries the type rather than the column.
   FieldValue loadField(Value table, int64_t column, Type fieldType, Value row);
+  func::FuncOp loadFieldFunc(Type fieldType);
+
+  /// Writes `value` into column `column` of `table` at `row`, named after the
+  /// type the same way the loader is.
   void storeField(Value table, int64_t column, Type fieldType, Value row, FieldValue value);
+  func::FuncOp storeFieldFunc(Type fieldType);
 
   /// Evaluates `region` with `inputs` bound to its block arguments and
   /// returns what it yields. Bindings made inside are dropped afterwards,
@@ -550,26 +562,76 @@ func::FuncOp UnitEmitter::storeBitFunc() {
   return funcOp;
 }
 
-Value UnitEmitter::loadBufferPointer(Value table, int64_t which) {
+Value UnitEmitter::loadBufferPointer(Value table, Value which) {
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
   Value slot =
-      builder_.create<LLVM::GEPOp>(loc_, pointer, pointer, table, ValueRange{constantI64(which)});
+      builder_.create<LLVM::GEPOp>(loc_, pointer, pointer, table, ValueRange{asOffset(which)});
   return builder_.create<LLVM::LoadOp>(loc_, pointer, slot);
 }
 
-Value UnitEmitter::valuesPointer(Value table, int64_t column) {
-  return loadBufferPointer(table, column * ExecutionUnitABI::pointersPerColumn +
-                                      ExecutionUnitABI::valuesPointerOffset);
+Value UnitEmitter::valuesPointer(Value table, Value column) {
+  return loadBufferPointer(table, bufferSlot(column, ExecutionUnitABI::valuesPointerOffset));
 }
 
-Value UnitEmitter::validityPointer(Value table, int64_t column) {
-  return loadBufferPointer(table, column * ExecutionUnitABI::pointersPerColumn +
-                                      ExecutionUnitABI::validityPointerOffset);
+Value UnitEmitter::validityPointer(Value table, Value column) {
+  return loadBufferPointer(table, bufferSlot(column, ExecutionUnitABI::validityPointerOffset));
+}
+
+Value UnitEmitter::bufferSlot(Value column, int64_t which) {
+  Value slot = builder_.create<arith::MulIOp>(
+      loc_, column, constantIndex(ExecutionUnitABI::pointersPerColumn));
+  if (which == 0)
+    return slot;
+  return builder_.create<arith::AddIOp>(loc_, slot, constantIndex(which));
 }
 
 FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, Value row) {
+  auto callOp = builder_.create<func::CallOp>(loc_, loadFieldFunc(fieldType),
+                                              ValueRange{table, constantIndex(column), row});
+  Value isNull = isa<NullableType>(fieldType) ? callOp.getResult(1) : Value();
+  return FieldValue{callOp.getResult(0), isNull};
+}
+
+// Resulting function signature, the second result there only for a field
+// that admits NULL:
+//   @meld_load_field_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> (i64, i1)
+func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
   Type payload = payloadType(fieldType);
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  bool nullable = isa<NullableType>(fieldType);
+
+  // A date and an i32 are the same load, so they are the same function: the
+  // name says what is read, not what the plan called it.
+  std::string name = fieldLoaderPrefix.str();
+  if (nullable)
+    name += "nullable_";
+  llvm::raw_string_ostream(name) << payload;
+
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  SmallVector<Type> results{payload};
+  if (nullable)
+    results.push_back(i1);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType}, results));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value table = entry->getArgument(0);
+  Value column = entry->getArgument(1);
+  Value row = entry->getArgument(2);
   Value values = valuesPointer(table, column);
 
   Value loaded;
@@ -581,8 +643,10 @@ FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, V
     loaded = builder_.create<LLVM::LoadOp>(loc_, payload, element);
   }
 
-  if (!isa<NullableType>(fieldType))
-    return FieldValue{loaded, Value()};
+  if (!nullable) {
+    builder_.create<func::ReturnOp>(loc_, loaded);
+    return funcOp;
+  }
 
   // Arrow leaves out a validity bitmap whose every bit is set, and the
   // runtime passes a null pointer in its place. Nothing is NULL then.
@@ -590,7 +654,7 @@ FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, V
   Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
                                                builder_.create<LLVM::ZeroOp>(loc_, pointer));
 
-  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{builder_.getI1Type()}, absent,
+  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, absent,
                                          /*withElseRegion=*/true);
   {
     OpBuilder::InsertionGuard guard(builder_);
@@ -600,30 +664,77 @@ FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, V
     builder_.setInsertionPointToStart(ifOp.elseBlock());
     builder_.create<scf::YieldOp>(loc_, ValueRange{negate(loadBit(validity, row))});
   }
-  return FieldValue{loaded, ifOp.getResult(0)};
+
+  builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, ifOp.getResult(0)});
+  return funcOp;
 }
 
 void UnitEmitter::storeField(Value table, int64_t column, Type fieldType, Value row,
                              FieldValue value) {
+  SmallVector<Value> arguments{table, constantIndex(column), row, value.payload};
+  // A column that admits NULL takes the flag even from a value that cannot be
+  // one, which then says so.
+  if (isa<NullableType>(fieldType))
+    arguments.push_back(value.nullable() ? value.isNull : constantFalse());
+  builder_.create<func::CallOp>(loc_, storeFieldFunc(fieldType), arguments);
+}
+
+// Resulting function signature, the last argument there only for a field that
+// admits NULL:
+//   @meld_store_field_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index, %arg3: i64, %arg4: i1)
+func::FuncOp UnitEmitter::storeFieldFunc(Type fieldType) {
   Type payload = payloadType(fieldType);
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  bool nullable = isa<NullableType>(fieldType);
+
+  std::string name = fieldStorerPrefix.str();
+  if (nullable)
+    name += "nullable_";
+  llvm::raw_string_ostream(name) << payload;
+
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  SmallVector<Type> arguments{pointer, indexType, indexType, payload};
+  if (nullable)
+    arguments.push_back(i1);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(loc, name,
+                                                   moduleBuilder.getFunctionType(arguments, {}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value table = entry->getArgument(0);
+  Value column = entry->getArgument(1);
+  Value row = entry->getArgument(2);
+  Value stored = entry->getArgument(3);
   Value values = valuesPointer(table, column);
 
   if (isBitPacked(payload)) {
-    storeBit(values, row, value.payload);
+    storeBit(values, row, stored);
   } else {
     Value element =
         builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
-    builder_.create<LLVM::StoreOp>(loc_, value.payload, element);
+    builder_.create<LLVM::StoreOp>(loc_, stored, element);
   }
-
-  if (!isa<NullableType>(fieldType))
-    return;
 
   // The validity bitmap arrives zeroed, which reads as every row NULL, so
   // only the rows that are not get a bit.
-  Value valid = value.nullable() ? negate(value.isNull) : constantTrue();
-  storeBit(validityPointer(table, column), row, valid);
+  if (nullable)
+    storeBit(validityPointer(table, column), row, negate(entry->getArgument(4)));
+
+  builder_.create<func::ReturnOp>(loc_);
+  return funcOp;
 }
 
 //===----------------------------------------------------------------------===//
