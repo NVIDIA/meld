@@ -38,13 +38,16 @@ add_mlir_library(MLIRMeldExecution
   MLIRBuiltinToLLVMIRTranslation
   MLIRControlFlowToLLVM
   MLIRExecutionEngine
+  MLIRFuncInlinerExtension
   MLIRFuncToLLVM
   MLIRIR
   MLIRIndexToLLVM
+  MLIRLLVMIRTransforms
   MLIRLLVMToLLVMIRTranslation
   MLIRPass
   MLIRReconcileUnrealizedCasts
   MLIRSCFToControlFlow
+  MLIRTransforms
   Arrow::arrow_shared
   )
 

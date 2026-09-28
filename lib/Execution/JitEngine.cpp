@@ -19,8 +19,10 @@
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/ExecutionEngine/ExecutionEngine.h"
 #include "mlir/ExecutionEngine/OptUtils.h"
@@ -28,6 +30,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "mlir/Transforms/Passes.h"
 
 #include "llvm/Support/TargetSelect.h"
 
@@ -37,6 +40,14 @@ using namespace mlir::meld;
 void mlir::meld::registerJitDialects(DialectRegistry &registry) {
   registry.insert<MeldDialect, arith::ArithDialect, cf::ControlFlowDialect, func::FuncDialect,
                   scf::SCFDialect, LLVM::LLVMDialect>();
+
+  // Allow the inliner to see a call and the body behind it. A dialect is
+  // asked whether its operations may be inlined, and func and LLVM answer
+  // only once these are registered: without them the pass runs over the
+  // units and changes nothing at all.
+  func::registerInlinerExtension(registry);
+  LLVM::registerInlinerInterface(registry);
+
   registerBuiltinDialectTranslation(registry);
   registerLLVMDialectTranslation(registry);
 }
@@ -51,6 +62,7 @@ FailureOr<std::unique_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsign
   // the point: the units are ordinary code by the time LLVM sees them.
   PassManager passManager(module.getContext());
   passManager.addPass(createConvertMeldToExecutionUnitPass());
+  passManager.addPass(createInlinerPass());
   passManager.addPass(createSCFToControlFlowPass());
   passManager.addPass(createConvertIndexToLLVMPass());
   passManager.addPass(createArithToLLVMConversionPass());

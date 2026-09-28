@@ -1,8 +1,22 @@
 // RUN: meld-opt %s --meld-to-execution-unit | FileCheck %s
+// RUN: meld-opt %s --meld-to-execution-unit --inline | FileCheck %s --check-prefix=INLINED
 
 // A nullable column is a payload and a flag. Arrow leaves out a validity
 // bitmap when nothing in the column is NULL, so the flag has to allow for
 // the pointer being absent.
+
+// Reading a bit is a function of its own, shared by every unit: byte
+// `index / 8`, and within it the bit `index % 8` from the least significant
+// end. Private, so that inlining it later leaves nothing behind.
+// CHECK-LABEL: func.func private @meld_load_bit
+// CHECK-SAME: (%[[BITMAP:.*]]: !llvm.ptr, %[[INDEX:.*]]: index) -> i1
+// CHECK: %[[BYTE_INDEX:.*]] = arith.shrui %[[INDEX]], %{{.*}} : index
+// CHECK: %[[BYTE_POINTER:.*]] = llvm.getelementptr %[[BITMAP]][%{{.*}}]
+// CHECK: %[[BYTE:.*]] = llvm.load %[[BYTE_POINTER]] : !llvm.ptr -> i8
+// CHECK: %[[BIT_INDEX:.*]] = arith.andi %[[INDEX]], %{{.*}} : index
+// CHECK: %[[SHIFTED:.*]] = arith.shrui %[[BYTE]], %{{.*}} : i8
+// CHECK: %[[BIT:.*]] = arith.trunci %[[SHIFTED]] : i8 to i1
+// CHECK: return %[[BIT]]
 
 // CHECK-LABEL: func.func @meld_unit_0
 // CHECK: %[[NONE:.*]] = llvm.mlir.zero : !llvm.ptr
@@ -12,7 +26,7 @@
 // CHECK:   scf.yield %[[FALSE]]
 // CHECK: } else {
 // The bit says valid, so the flag is its negation.
-// CHECK:   %[[VALID:.*]] = arith.trunci
+// CHECK:   %[[VALID:.*]] = func.call @meld_load_bit
 // CHECK:   %[[NEGATED:.*]] = arith.xori %[[VALID]]
 // CHECK:   scf.yield %[[NEGATED]]
 // CHECK: }
@@ -22,6 +36,16 @@
 // CHECK: %[[NOT_NULL:.*]] = arith.xori %[[IS_NULL]]
 // CHECK: %[[KEEP:.*]] = arith.andi %{{.*}}, %[[NOT_NULL]]
 // CHECK: scf.if %[[KEEP]]
+
+// What the compile pipelines do with the call, and the reason the function
+// is private: once nothing calls it, the inliner drops it, and the module
+// is left with the units alone. The inliner reaches it only through the
+// dialect interfaces the drivers register, so this is also what says they
+// still do.
+// INLINED-NOT: meld_load_bit
+// INLINED-LABEL: func.func @meld_unit_0
+// INLINED: arith.shrui
+// INLINED: arith.trunci
 
 meld.plan version "0.99.0" {
   meld.root names ["x"] {

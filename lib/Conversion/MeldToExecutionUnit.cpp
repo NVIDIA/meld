@@ -32,6 +32,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 #include <algorithm>
 
@@ -39,6 +40,8 @@ using namespace mlir;
 using namespace mlir::meld;
 
 namespace {
+
+constexpr StringLiteral bitLoaderName = "meld_load_bit";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -80,8 +83,10 @@ struct Accumulator {
 
 class UnitEmitter {
 public:
-  UnitEmitter(OpBuilder &builder, Location loc, SymbolTable &planSymbols, UnitTarget unitTarget)
-      : builder_(builder), loc_(loc), planSymbols_(planSymbols), unitTarget_(unitTarget) {}
+  UnitEmitter(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
+              UnitTarget unitTarget)
+      : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
+        unitTarget_(unitTarget) {}
 
   /// Emits the body of the unit computing `rootOp` at the builder's
   /// insertion point, reading the unit's parameters from `arguments`. An
@@ -145,6 +150,7 @@ private:
   /// `index / 8`, and within it the bit `index % 8` counting from the least
   /// significant end.
   Value loadBit(Value bitmap, Value index);
+  func::FuncOp loadBitFunc();
 
   /// Sets bit `index` of `bitmap` when `value` is true. The buffer arrives
   /// zeroed, so a bit is only ever set and never cleared.
@@ -258,6 +264,7 @@ private:
 
   OpBuilder &builder_;
   Location loc_;
+  ModuleOp module_;
   SymbolTable &planSymbols_;
   UnitTarget unitTarget_;
 
@@ -366,8 +373,32 @@ Value UnitEmitter::claimOutputRow() {
 //===----------------------------------------------------------------------===//
 
 Value UnitEmitter::loadBit(Value bitmap, Value index) {
+  return builder_.create<func::CallOp>(loc_, loadBitFunc(), ValueRange{bitmap, index}).getResult(0);
+}
+
+// Resulting function signature: @meld_load_bit(%arg0: !llvm.ptr, %arg1: index) -> i1
+func::FuncOp UnitEmitter::loadBitFunc() {
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(bitLoaderName))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
   Type i8 = builder_.getI8Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, bitLoaderName, moduleBuilder.getFunctionType({pointer, builder_.getIndexType()}, {i1}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value bitmap = entry->getArgument(0);
+  Value index = entry->getArgument(1);
 
   Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
   Value bytePointer =
@@ -377,7 +408,10 @@ Value UnitEmitter::loadBit(Value bitmap, Value index) {
   Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
   Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
   Value shifted = builder_.create<arith::ShRUIOp>(loc_, byte, shift);
-  return builder_.create<arith::TruncIOp>(loc_, builder_.getI1Type(), shifted);
+  Value bit = builder_.create<arith::TruncIOp>(loc_, i1, shifted);
+
+  builder_.create<func::ReturnOp>(loc_, bit);
+  return funcOp;
 }
 
 void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
@@ -1229,7 +1263,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
       Block *entry = funcOp.addEntryBlock();
 
       OpBuilder bodyBuilder(entry, entry->begin());
-      UnitEmitter emitter(bodyBuilder, rootOp.getLoc(), planSymbols, target);
+      UnitEmitter emitter(bodyBuilder, rootOp.getLoc(), module, planSymbols, target);
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
       bodyBuilder.create<func::ReturnOp>(rootOp.getLoc());
