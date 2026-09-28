@@ -3,9 +3,10 @@
 A modular JIT compiler and execution runtime for data analytics. Meld consumes Substrait plans,
 represents them in an MLIR dialect, and runs them on NVIDIA GPUs and on x86-64 / ARM64 CPUs.
 
-The design is in [DESIGN.md](./DESIGN.md).
 [CUDF-JIT-DISAGGREGATION.md](./CUDF-JIT-DISAGGREGATION.md) defines the `meld` dialect and how its
 plans run on cuDF; [CUDF-DIALECT-PLAN.md](./CUDF-DIALECT-PLAN.md) tracks the order of that work.
+
+[DESIGN.md](./DESIGN.md) is more of a broad vision document than a concrete design, at least for now.
 
 ## Status
 
