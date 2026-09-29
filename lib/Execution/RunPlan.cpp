@@ -16,6 +16,7 @@
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
+#include "meld/Runtime/GroupTable.h"
 
 #include "mlir/IR/Diagnostics.h"
 
@@ -55,6 +56,31 @@ NamedTableOp scanOf(RootOp rootOp) {
 /// Whether Arrow stores a field's values as a bitmap rather than as an array
 /// of elements. Matches the lowering's own reading of the same type.
 bool isBitPacked(const arrow::DataType &type) { return type.id() == arrow::Type::BOOL; }
+
+/// How many bytes one value of `type` takes, or nothing when the runtime
+/// has no reading of the type. A boolean is a bit and takes none of its
+/// own. A date is the day count it is stored as and a timestamp the tick
+/// count, which is how the generated code reads them too.
+std::optional<int32_t> valueBytes(const arrow::DataType &type) {
+  switch (type.id()) {
+  case arrow::Type::BOOL:
+    return 0;
+  case arrow::Type::INT8:
+    return 1;
+  case arrow::Type::INT16:
+    return 2;
+  case arrow::Type::INT32:
+  case arrow::Type::DATE32:
+  case arrow::Type::FLOAT:
+    return 4;
+  case arrow::Type::INT64:
+  case arrow::Type::TIMESTAMP:
+  case arrow::Type::DOUBLE:
+    return 8;
+  default:
+    return std::nullopt;
+  }
+}
 
 /// The buffers of one column, as an execution unit reads or writes them.
 struct ColumnBuffers {
@@ -139,6 +165,21 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunksOf(const a
   return chunks;
 }
 
+/// The aggregation a root ends in, empty value when it's a non-aggregating root.
+struct Aggregation {
+  bool aggregates = false;
+
+  /// How many of the columns the root answers with are grouping keys.
+  /// The measures are the columns after them.
+  unsigned keys = 0;
+
+  /// How the running totals the chunks leave behind combine, one per
+  /// measure, in the order the measure columns appear.
+  SmallVector<AggregateKind> measures;
+
+  bool groups() const { return keys != 0; }
+};
+
 /// Something that runs one compiled unit over one chunk. Where the unit
 /// runs is the whole of what the two targets disagree about: chunking,
 /// combining running totals and assembling the answer are the same work
@@ -147,11 +188,14 @@ using ChunkRunner = std::function<arrow::Result<std::shared_ptr<arrow::RecordBat
     const arrow::RecordBatch &, const std::shared_ptr<arrow::Schema> &)>;
 
 /// Runs `unit` over one chunk on this machine and returns the rows it
-/// produced.
+/// produced. A unit that groups reads its output buffers as a hash table,
+/// so it is given more room in them than the rows it will answer with.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
-         const std::shared_ptr<arrow::Schema> &outputSchema) {
+         const std::shared_ptr<arrow::Schema> &outputSchema, const Aggregation &aggregation) {
+  bool grouped = aggregation.groups();
   int64_t rows = chunk.num_rows();
+  int64_t slots = grouped ? groupTableCapacity(rows) : rows;
 
   // The arrays are held on to as well as their pointers, because compacting
   // a sliced array produces a new one that has to outlive the call.
@@ -163,17 +207,45 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
     inputs.push_back(buffers);
   }
 
-  // Nothing widens a chunk, so room for its own row count is enough.
+  // Nothing widens a chunk, so room for its own row count is enough, bar
+  // the slots a table needs over and above the groups it holds.
   std::vector<std::shared_ptr<arrow::ArrayData>> outputData;
   SmallVector<ColumnBuffers> outputs;
+  SmallVector<MeldColumn> outputColumns;
   for (const std::shared_ptr<arrow::Field> &field : outputSchema->fields()) {
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data, allocateOutput(*field, rows));
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data, allocateOutput(*field, slots));
     outputs.push_back(outputBuffers(*data));
+
+    if (grouped) {
+      // All the runtime does with a column is move a value from one slot
+      // to another, so all it is told is how wide one is. The Arrow types
+      // are here and nowhere in the generated code, so this is where the
+      // width is worked out.
+      std::optional<int32_t> bytes = valueBytes(*field->type());
+      if (!bytes)
+        return arrow::Status::NotImplemented("no grouping of a column of type ",
+                                             field->type()->ToString());
+      outputColumns.push_back(MeldColumn{outputs.back().values,
+                                         static_cast<uint8_t *>(outputs.back().validity), *bytes});
+    }
+
     outputData.push_back(std::move(data));
   }
 
   SmallVector<void *> inputPointers = flatten(inputs);
   SmallVector<void *> outputPointers = flatten(outputs);
+
+  // What the columns cannot say about the table follows them. The occupancy
+  // bitmap arrives zeroed, which is an empty table.
+  std::shared_ptr<arrow::Buffer> occupancy;
+  MeldGroupTable groupTable{};
+  if (grouped) {
+    ARROW_ASSIGN_OR_RAISE(occupancy, arrow::AllocateEmptyBitmap(slots));
+    groupTable =
+        MeldGroupTable{outputColumns.data(), static_cast<int32_t>(outputColumns.size()),
+                       static_cast<int32_t>(aggregation.keys), occupancy->mutable_data(), slots};
+    outputPointers.push_back(&groupTable);
+  }
 
   int64_t written = 0;
   unit(/*start=*/0, /*stride=*/1, rows, inputPointers.data(), outputPointers.data(), &written);
@@ -215,15 +287,17 @@ runChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::RecordBatch
   return results;
 }
 
-/// The measures an aggregating root ends in, in the order of the columns it
-/// answers with, or nothing when the root does not aggregate.
-FailureOr<SmallVector<AggregateKind>> measuresOf(RootOp rootOp, SymbolTable &planSymbols) {
-  SmallVector<AggregateKind> measures;
+FailureOr<Aggregation> aggregationOf(RootOp rootOp, SymbolTable &planSymbols) {
+  Aggregation aggregation;
 
   auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
   auto aggregateOp = dyn_cast_or_null<AggregateOp>(yieldOp.getValues().front().getDefiningOp());
   if (!aggregateOp)
-    return measures;
+    return aggregation;
+
+  aggregation.aggregates = true;
+  auto keysYield = cast<YieldOp>(aggregateOp.getKeys().front().getTerminator());
+  aggregation.keys = keysYield.getValues().size();
 
   auto measuresYield = cast<YieldOp>(aggregateOp.getMeasures().front().getTerminator());
   for (Value yielded : measuresYield.getValues()) {
@@ -236,9 +310,9 @@ FailureOr<SmallVector<AggregateKind>> measuresOf(RootOp rootOp, SymbolTable &pla
     std::optional<AggregateKind> kind = aggregateKindOf(key);
     if (!kind)
       return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
-    measures.push_back(*kind);
+    aggregation.measures.push_back(*kind);
   }
-  return measures;
+  return aggregation;
 }
 
 /// Folds one column of the running totals the chunks left behind into the
@@ -388,9 +462,9 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   struct RootShape {
     std::string tableName;
     std::shared_ptr<arrow::Schema> outputSchema;
-    /// How the running totals a root's chunks leave behind combine, one per
-    /// output column, or empty when the root does not aggregate.
-    SmallVector<AggregateKind> measures;
+    /// What the root's chunks leave behind for the runtime to fold
+    /// together, or nothing much when the root does not aggregate.
+    Aggregation aggregation;
   };
   SmallVector<RootShape> shapes;
 
@@ -406,11 +480,11 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
         return rootOp.emitError() << "the result has no Arrow schema: "
                                   << schema.status().message();
 
-      FailureOr<SmallVector<AggregateKind>> measures = measuresOf(rootOp, planSymbols);
-      if (failed(measures))
+      FailureOr<Aggregation> aggregation = aggregationOf(rootOp, planSymbols);
+      if (failed(aggregation))
         return failure();
 
-      shapes.push_back({inputs[shapes.size()].tableName, *schema, std::move(*measures)});
+      shapes.push_back({inputs[shapes.size()].tableName, *schema, std::move(*aggregation)});
     }
   }
 
@@ -419,7 +493,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   // Compiling is where the targets part company, and the only place they
   // do: what comes back either way is something that runs one unit over
   // one chunk, and everything below works in those terms.
-  std::function<FailureOr<ChunkRunner>(unsigned index, bool aggregates)> unitRunner;
+  std::function<FailureOr<ChunkRunner>(unsigned index, const Aggregation &)> unitRunner;
   std::unique_ptr<JitEngine> engine;
 #if MELD_ENABLE_CUDA
   std::unique_ptr<CudaDevice> device;
@@ -431,13 +505,14 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
       return failure();
     engine = std::move(*compiled);
 
-    unitRunner = [&engine](unsigned index, bool) -> FailureOr<ChunkRunner> {
+    unitRunner = [&engine](unsigned index,
+                           const Aggregation &aggregation) -> FailureOr<ChunkRunner> {
       FailureOr<ExecutionUnitFn> unit = engine->lookupUnit(index);
       if (failed(unit))
         return failure();
-      return ChunkRunner([unit = *unit](const arrow::RecordBatch &chunk,
-                                        const std::shared_ptr<arrow::Schema> &schema) {
-        return runChunk(unit, chunk, schema);
+      return ChunkRunner([unit = *unit, aggregation](const arrow::RecordBatch &chunk,
+                                                     const std::shared_ptr<arrow::Schema> &schema) {
+        return runChunk(unit, chunk, schema, aggregation);
       });
     };
   } else {
@@ -457,12 +532,13 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
       return emitError(loc) << status.message();
 
     LaunchShape requested{options.blockSize, options.gridSize};
-    unitRunner = [&device, requested](unsigned index, bool aggregates) -> FailureOr<ChunkRunner> {
+    unitRunner = [&device, requested](unsigned index,
+                                      const Aggregation &aggregation) -> FailureOr<ChunkRunner> {
       std::string name = executionUnitPrefix + std::to_string(index);
 
       return ChunkRunner(
-          [&device, requested, name, aggregates](const arrow::RecordBatch &chunk,
-                                                 const std::shared_ptr<arrow::Schema> &schema) {
+          [&device, requested, name, aggregates = aggregation.aggregates](
+              const arrow::RecordBatch &chunk, const std::shared_ptr<arrow::Schema> &schema) {
             int64_t rows = chunk.num_rows();
             LaunchShape shape = requested.resolve(rows);
             // A lane that aggregates leaves one row and a lane with no rows
@@ -482,7 +558,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
 
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
-    FailureOr<ChunkRunner> unit = unitRunner(index, !shape.measures.empty());
+    FailureOr<ChunkRunner> unit = unitRunner(index, shape.aggregation);
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
 
@@ -504,13 +580,21 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
-    if (!shape.measures.empty()) {
+    if (shape.aggregation.groups()) {
+      // Two chunks can each meet the same group and each answer for it,
+      // and folding those two rows into the one row the group is owed is
+      // not written yet.
+      if (results->size() > 1)
+        return emitError(loc) << "no combining of a grouped aggregation across chunks yet; this "
+                                 "one ran over "
+                              << results->size() << " chunks";
+    } else if (shape.aggregation.aggregates) {
       // Each chunk left rows of running totals behind, which is what kept
       // them independent: one row per CPU chunk, one per GPU lane that had
       // rows. Folding them is the rest of the aggregate, and small enough
       // to do here.
       arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
-          combinePartials(*results, shape.measures, shape.outputSchema);
+          combinePartials(*results, shape.aggregation.measures, shape.outputSchema);
       if (!combined.ok())
         return emitError(loc) << "could not combine the running totals: "
                               << combined.status().message();

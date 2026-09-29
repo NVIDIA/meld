@@ -15,6 +15,8 @@
 #ifndef MELD_EXECUTION_EXECUTIONUNITABI_H
 #define MELD_EXECUTION_EXECUTIONUNITABI_H
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -49,6 +51,9 @@ namespace mlir::meld {
 /// how many it wrote through `outputRows`. Output buffers hold room for
 /// `numRows` rows, which is what a unit produces when nothing filters, and
 /// they arrive zeroed so that a bitmap only ever has bits set into it.
+///
+/// A unit that groups is given more room than that and uses it as a hash
+/// table, which is what `groupTableCapacity` below is about.
 struct ExecutionUnitABI {
   /// The number of pointers a column contributes to `inputs` or `outputs`.
   static constexpr int64_t pointersPerColumn = 2;
@@ -63,6 +68,38 @@ struct ExecutionUnitABI {
   /// counted from the end of the columns.
   static constexpr int64_t groupTablePointerOffset = 0;
 };
+
+/// The room a grouped unit's output buffers are given over `numRows` rows:
+/// twice the rows, rounded up to a power of two.
+///
+/// A grouped aggregation has to keep one running total per group, and it
+/// keeps them where those totals are going anyway — in the output buffers
+/// themselves, read as a hash table rather than as a list of rows. A slot
+/// is a row: a group's keys are the key columns of that row and its
+/// running totals the measure columns, so nothing has to be copied from
+/// one place to another, and a measure needs no separate flag saying
+/// whether it has seen a row, because its validity bit already says so.
+/// The unit finishes by moving the slots it used down to the front, and
+/// answers with how many there were.
+///
+/// One pointer follows the columns in `outputs`: a `MeldGroupTable`, which
+/// says what the runtime needs to know to find a group in those buffers —
+/// where each column is and how wide its values are, which slots are taken
+/// and how many there are. The unit passes it back unread, because
+/// everything done with it is done in the runtime.
+///
+/// Twice the rows is what makes the rest of it hold: a chunk cannot have
+/// more groups than rows, so the table is at most half full, a probe
+/// always finds a free slot, and the unit neither grows the table nor
+/// rehashes. Sizing it from how many groups there turn out to be is what a
+/// cardinality estimate would buy, and waits for there to be one.
+///
+/// TODO(asuhan): use a count distinct sketch (for example HyperLogLog) and
+///               also allow retries with exponential backoff.
+inline int64_t groupTableCapacity(int64_t numRows) {
+  return static_cast<int64_t>(
+      std::bit_ceil(static_cast<uint64_t>(std::max<int64_t>(numRows, 1)) * 2));
+}
 
 /// The type of a compiled execution unit, as the runtime calls it.
 using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numRows, void **inputs,
