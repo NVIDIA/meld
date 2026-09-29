@@ -58,6 +58,10 @@ struct ExecutionUnitABI {
 
   /// The offset of a column's validity bitmap within those pointers.
   static constexpr int64_t validityPointerOffset = 1;
+
+  /// Where a grouped unit finds the description of its table in `outputs`,
+  /// counted from the end of the columns.
+  static constexpr int64_t groupTablePointerOffset = 0;
 };
 
 /// The type of a compiled execution unit, as the runtime calls it.

@@ -20,24 +20,76 @@ meld.plan version "0.99.0" {
 
 // -----
 
-// Grouping is not lowered yet: one running total per group needs somewhere
-// to keep the groups, which a loop's carried state is not.
+// A key that admits NULL is not grouped by yet. The runtime tells one
+// slot's NULL from another's, but a NULL key also has to survive being
+// read back out of the answer and folded with what the other chunks made
+// of it, and that end is not written yet.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @sum in @arithmetic "sum:fp64"
+
+  meld.root names ["key", "total"] {
+    %t = meld.named_table ["t"] columns ["k", "x"]
+        : !meld.relation<!meld.nullable<i64>, f64>
+    // expected-error @+1 {{no lowering for a group key that admits NULL yet}}
+    %total = meld.aggregate %t keys {
+    ^bb0(%k: !meld.nullable<i64>, %x: f64):
+      meld.yield %k : !meld.nullable<i64>
+    } measures {
+    ^bb0(%k: !meld.nullable<i64>, %x: f64):
+      %sum = meld.measure all @sum(%x) : (f64) -> !meld.nullable<f64>
+      meld.yield %sum : !meld.nullable<f64>
+    } : !meld.relation<!meld.nullable<i64>, !meld.nullable<f64>>
+    meld.yield %total : !meld.relation<!meld.nullable<i64>, !meld.nullable<f64>>
+  }
+}
+
+// -----
+
+// A grouped measure keeps its running total in its output column and the
+// flag saying it has seen a row in that column's validity bit, so a column
+// admitting no NULL has nowhere to keep the flag. Nor could it answer for
+// a group whose every value was NULL, which has no total.
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
   meld.function @sum in @arithmetic "sum:fp64"
 
   meld.root names ["key", "total"] {
     %t = meld.named_table ["t"] columns ["k", "x"] : !meld.relation<i64, f64>
-    // expected-error @+1 {{no lowering for a grouped aggregation yet}}
     %total = meld.aggregate %t keys {
     ^bb0(%k: i64, %x: f64):
       meld.yield %k : i64
     } measures {
     ^bb0(%k: i64, %x: f64):
+      // expected-error @+1 {{no lowering for a grouped 'sum' answering in a type admitting no NULL}}
       %sum = meld.measure all @sum(%x) : (f64) -> f64
       meld.yield %sum : f64
     } : !meld.relation<i64, f64>
     meld.yield %total : !meld.relation<i64, f64>
+  }
+}
+
+// -----
+
+// A group's running total is a value of the column it is kept in, and a
+// boolean column is a bitmap of a bit to a row. Nothing Meld can add up
+// answers in one.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @count in @arithmetic "count:fp64"
+
+  meld.root names ["key", "any"] {
+    %t = meld.named_table ["t"] columns ["k", "x"] : !meld.relation<i64, f64>
+    %counted = meld.aggregate %t keys {
+    ^bb0(%k: i64, %x: f64):
+      meld.yield %k : i64
+    } measures {
+    ^bb0(%k: i64, %x: f64):
+      // expected-error @+1 {{no lowering for a grouped 'count' answering in a boolean}}
+      %any = meld.measure all @count(%x) : (f64) -> i1
+      meld.yield %any : i1
+    } : !meld.relation<i64, i1>
+    meld.yield %counted : !meld.relation<i64, i1>
   }
 }
 

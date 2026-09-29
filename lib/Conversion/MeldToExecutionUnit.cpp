@@ -9,7 +9,10 @@
 // Turns a root into one function over rows. A scan, the filters above it and
 // the projections above those become a single loop with no buffer between
 // them: a row is read, tested and rewritten in registers, and only what
-// comes out the far end is written to memory.
+// comes out the far end is written to memory. An aggregation at the top of
+// that is what the loop carries when it groups by nothing, and a call into
+// the runtime when it groups: the table it builds is the same for every
+// plan, so the unit only says what a row's keys and measures came to.
 //
 //===----------------------------------------------------------------------===//
 
@@ -17,6 +20,7 @@
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Runtime/GroupTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -159,8 +163,7 @@ private:
   Value loadBit(Value bitmap, Value index);
   func::FuncOp loadBitFunc();
 
-  /// Sets bit `index` of `bitmap` when `value` is true. The buffer arrives
-  /// zeroed, so a bit is only ever set and never cleared.
+  /// Writes `value` into bit `index` of `bitmap`.
   void storeBit(Value bitmap, Value index, Value value);
   func::FuncOp storeBitFunc();
 
@@ -262,10 +265,15 @@ private:
   FailureOr<SmallVector<Value>> emitStage(ArrayRef<Operation *> pipeline, size_t stage,
                                           ArrayRef<FieldValue> row, ValueRange carried);
 
-  /// Reads the measures of `aggregateOp` and how they accumulate.
+  /// Reads the keys and measures of `aggregateOp` and how they accumulate.
   LogicalResult collectAccumulators(AggregateOp aggregateOp);
 
   SmallVector<Value> initialAccumulators();
+
+  /// Evaluates the measures region over `row` and returns what each
+  /// measure is to accumulate, in the order of `accumulators_`. A measure
+  /// over nothing at all, which is `count()`, has no value here.
+  FailureOr<SmallVector<FieldValue>> measureArguments(ArrayRef<FieldValue> row);
 
   /// Folds one row's measure arguments into the running state.
   FailureOr<SmallVector<Value>> updateAccumulators(ArrayRef<FieldValue> row, ValueRange carried);
@@ -279,6 +287,32 @@ private:
 
   /// Writes the row of running totals this thread arrived at.
   void storeAggregate(ValueRange carried);
+
+  /// Whether the aggregation groups, which is what puts a hash table in
+  /// the output buffers instead of running totals in the loop.
+  bool grouped() const { return groupKeys_ != 0; }
+
+  /// A declaration of one of the runtime's functions, added to the module
+  /// the first time it is asked for.
+  LLVM::LLVMFuncOp runtimeFunction(StringRef name, Type result, ArrayRef<Type> arguments);
+
+  /// Room for `words` words of a row, in the unit's own frame. One array
+  /// serves every row: it is written and read within the call below it.
+  Value keyBuffer(size_t words);
+
+  /// A key spelled the one way the table is to see it, so that two keys
+  /// standing for one value are the same bits. Only a float needs it.
+  FieldValue canonicalKey(FieldValue key);
+
+  /// A payload as the single word the runtime is handed it in.
+  Value valueBits(Value payload);
+
+  /// Writes `values` into `buffer`, a word each, and answers with the mask
+  /// of which of them are NULL.
+  Value packWords(Value buffer, ArrayRef<FieldValue> values);
+
+  /// Accumulates one row into the group it belongs to.
+  LogicalResult emitGroupUpdate(ArrayRef<FieldValue> row);
 
   OpBuilder &builder_;
   Location loc_;
@@ -295,6 +329,17 @@ private:
   /// running totals rather than writing a row per row.
   AggregateOp aggregateOp_;
   SmallVector<Accumulator> accumulators_;
+
+  /// How many of the output columns are grouping keys, which is none when
+  /// the aggregation groups by nothing. The measures are the columns after
+  /// them.
+  unsigned groupKeys_ = 0;
+
+  /// What the runtime is handed to find a row's slot in the table a
+  /// grouped aggregation builds in the output buffers, and the keys it is
+  /// handed one row at a time in.
+  Value groupTable_;
+  Value keyWords_;
 };
 
 //===----------------------------------------------------------------------===//
@@ -431,9 +476,9 @@ func::FuncOp UnitEmitter::claimOutputRowFunc() {
   builder_.setInsertionPointToStart(entry);
   llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
 
-  Value claimed = builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add,
-                                                     entry->getArgument(0), constantI64(1),
-                                                     LLVM::AtomicOrdering::monotonic);
+  Value claimed =
+      builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, entry->getArgument(0),
+                                         constantI64(1), LLVM::AtomicOrdering::monotonic);
   Value row = builder_.create<arith::IndexCastOp>(loc_, indexType, claimed);
 
   builder_.create<func::ReturnOp>(loc_, row);
@@ -578,8 +623,8 @@ Value UnitEmitter::validityPointer(Value table, Value column) {
 }
 
 Value UnitEmitter::bufferSlot(Value column, int64_t which) {
-  Value slot = builder_.create<arith::MulIOp>(
-      loc_, column, constantIndex(ExecutionUnitABI::pointersPerColumn));
+  Value slot = builder_.create<arith::MulIOp>(loc_, column,
+                                              constantIndex(ExecutionUnitABI::pointersPerColumn));
   if (which == 0)
     return slot;
   return builder_.create<arith::AddIOp>(loc_, slot, constantIndex(which));
@@ -705,8 +750,8 @@ func::FuncOp UnitEmitter::storeFieldFunc(Type fieldType) {
 
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
   Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(loc, name,
-                                                   moduleBuilder.getFunctionType(arguments, {}));
+  auto funcOp =
+      moduleBuilder.create<func::FuncOp>(loc, name, moduleBuilder.getFunctionType(arguments, {}));
   funcOp.setPrivate();
   Block *entry = funcOp.addEntryBlock();
 
@@ -729,7 +774,7 @@ func::FuncOp UnitEmitter::storeFieldFunc(Type fieldType) {
   }
 
   // The validity bitmap arrives zeroed, which reads as every row NULL, so
-  // only the rows that are not get a bit.
+  // a row that is not says so with its bit.
   if (nullable)
     storeBit(validityPointer(table, column), row, negate(entry->getArgument(4)));
 
@@ -1113,8 +1158,15 @@ FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) 
 FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipeline, size_t stage,
                                                      ArrayRef<FieldValue> row, ValueRange carried) {
   if (stage == pipeline.size()) {
-    if (aggregateOp_)
-      return updateAccumulators(row, carried);
+    if (aggregateOp_) {
+      if (!grouped())
+        return updateAccumulators(row, carried);
+      // The table holds what a grouped aggregation has worked out so far,
+      // so the loop has nothing to carry from one row to the next.
+      if (failed(emitGroupUpdate(row)))
+        return failure();
+      return SmallVector<Value>{};
+    }
 
     // On a GPU the row is claimed here and the loop carries nothing; on the
     // CPU it is what the loop carries, and carrying the next one on is how
@@ -1167,9 +1219,30 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
 
 LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
   auto keysYield = cast<YieldOp>(aggregate.getKeys().front().getTerminator());
-  if (!keysYield.getValues().empty())
-    return aggregate.emitError() << "no lowering for a grouped aggregation yet; this one groups by "
-                                 << keysYield.getValues().size() << " key(s)";
+  groupKeys_ = keysYield.getValues().size();
+
+  if (grouped()) {
+    // One table, and every lane of a GPU wanting to claim a slot in it at
+    // once. Claiming has to become one indivisible step for that, which
+    // is not the plain store a CPU chunk makes of it. It is also the
+    // runtime that claims a slot now, and only its host half is built.
+    if (onGpu())
+      return aggregate.emitError() << "no lowering for a grouped aggregation on a GPU yet";
+
+    // NULL is a group like any other and the runtime tells one from
+    // another, but a NULL key also has to survive being read back out of
+    // the answer and folded with what the other chunks made of it, and
+    // that end is not written yet.
+    for (Value key : keysYield.getValues())
+      if (isa<NullableType>(key.getType()))
+        return aggregate.emitError() << "no lowering for a group key that admits NULL yet";
+  }
+
+  // A row's keys are handed to the runtime as a word each, with the NULLs
+  // among them in a word of bits, which is what sets the ceiling.
+  if (groupKeys_ > static_cast<unsigned>(meldMaxGroupKeys))
+    return aggregate.emitError() << "no lowering for a grouped aggregation of more than "
+                                 << meldMaxGroupKeys << " keys";
 
   auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
 
@@ -1201,6 +1274,23 @@ LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
         payloadType(measureOp.getArguments().front().getType()) != accumulator.payload)
       return measureOp.emitError()
              << "no lowering for '" << name << "' answering in a type other than its argument's";
+
+    // A group keeps its running total in the output column and the flag
+    // saying whether it has seen a row in that column's validity bit, so
+    // a measure that needs the flag needs a column with one. That is not
+    // only where to put it: a group every row of which was NULL has no
+    // total, and a column admitting no NULL cannot answer with one.
+    if (grouped() && accumulator.tracksSeen() &&
+        !isa<NullableType>(measureOp.getResult().getType()))
+      return measureOp.emitError()
+             << "no lowering for a grouped '" << name << "' answering in a type admitting no NULL";
+
+    // A group's running total is written over at every row of the group,
+    // and a boolean is a bit of a bitmap, which the unit can set and not
+    // clear. Nothing Meld can add up answers in one anyway.
+    if (grouped() && isBitPacked(accumulator.payload))
+      return measureOp.emitError()
+             << "no lowering for a grouped '" << name << "' answering in a boolean";
 
     accumulators_.push_back(accumulator);
   }
@@ -1263,8 +1353,7 @@ SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, 
   return updated;
 }
 
-FailureOr<SmallVector<Value>> UnitEmitter::updateAccumulators(ArrayRef<FieldValue> row,
-                                                              ValueRange carried) {
+FailureOr<SmallVector<FieldValue>> UnitEmitter::measureArguments(ArrayRef<FieldValue> row) {
   // The measures region computes what the measures are over, and the
   // measures themselves stand in it as the folds to perform.
   DenseMap<Value, FieldValue> enclosing = bindings_;
@@ -1274,12 +1363,12 @@ FailureOr<SmallVector<Value>> UnitEmitter::updateAccumulators(ArrayRef<FieldValu
   for (auto [argument, input] : llvm::zip_equal(block.getArguments(), row))
     bindings_[argument] = input;
 
-  DenseMap<Value, FieldValue> measureArguments;
+  DenseMap<Value, FieldValue> arguments;
   for (Operation &op : block) {
     if (auto measureOp = dyn_cast<MeasureOp>(op)) {
-      measureArguments[measureOp.getResult()] =
-          measureOp.getArguments().empty() ? FieldValue{}
-                                           : bindings_.lookup(measureOp.getArguments().front());
+      arguments[measureOp.getResult()] = measureOp.getArguments().empty()
+                                             ? FieldValue{}
+                                             : bindings_.lookup(measureOp.getArguments().front());
       continue;
     }
     if (isa<YieldOp>(op))
@@ -1290,15 +1379,22 @@ FailureOr<SmallVector<Value>> UnitEmitter::updateAccumulators(ArrayRef<FieldValu
     bindings_[op.getResult(0)] = *value;
   }
 
-  auto measuresYield = cast<YieldOp>(aggregateOp_.getMeasures().front().getTerminator());
+  auto measuresYield = cast<YieldOp>(block.getTerminator());
+  return llvm::map_to_vector(measuresYield.getValues(),
+                             [&](Value yielded) { return arguments.lookup(yielded); });
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::updateAccumulators(ArrayRef<FieldValue> row,
+                                                              ValueRange carried) {
+  FailureOr<SmallVector<FieldValue>> arguments = measureArguments(row);
+  if (failed(arguments))
+    return failure();
 
   SmallVector<Value> updated;
   unsigned position = 0;
-  for (auto [accumulator, yielded] : llvm::zip_equal(accumulators_, measuresYield.getValues())) {
+  for (auto [accumulator, argument] : llvm::zip_equal(accumulators_, *arguments)) {
     unsigned width = accumulator.tracksSeen() ? 2 : 1;
-    SmallVector<Value> folded = foldAccumulator(accumulator, carried.slice(position, width),
-                                                measureArguments.lookup(yielded));
-    updated.append(folded);
+    updated.append(foldAccumulator(accumulator, carried.slice(position, width), argument));
     position += width;
   }
   return updated;
@@ -1328,6 +1424,124 @@ void UnitEmitter::storeAggregate(ValueRange carried) {
 }
 
 //===----------------------------------------------------------------------===//
+// Grouping
+//===----------------------------------------------------------------------===//
+
+LLVM::LLVMFuncOp UnitEmitter::runtimeFunction(StringRef name, Type result,
+                                              ArrayRef<Type> arguments) {
+  auto module = builder_.getBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (auto declared = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
+    return declared;
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(module.getBody());
+  return builder_.create<LLVM::LLVMFuncOp>(loc_, name,
+                                           LLVM::LLVMFunctionType::get(result, arguments));
+}
+
+Value UnitEmitter::keyBuffer(size_t words) {
+  Value count = constantI64(static_cast<int64_t>(words));
+  return builder_.create<LLVM::AllocaOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
+                                         builder_.getI64Type(), count);
+}
+
+FieldValue UnitEmitter::canonicalKey(FieldValue key) {
+  auto floatType = dyn_cast<FloatType>(key.payload.getType());
+  if (!floatType)
+    return key;
+
+  // Grouping asks whether two keys are the same value, which is not the
+  // question floating-point equality answers: to it a NaN is not even
+  // itself, and -0.0 and 0.0 are one value though their bits differ. Both
+  // are the wrong way round for a group, so adding zero settles the
+  // second, which leaves every other value alone, and one NaN is made to
+  // stand for all of them. What is left is a key that says the same thing
+  // as its bits, which is all the table compares.
+  Value isNan =
+      builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::UNO, key.payload, key.payload);
+  Value quietNan = builder_.create<arith::ConstantFloatOp>(
+      loc_, floatType, APFloat::getQNaN(floatType.getFloatSemantics()));
+  Value signless = builder_.create<arith::AddFOp>(loc_, key.payload, zeroOf(floatType));
+  return FieldValue{builder_.create<arith::SelectOp>(loc_, isNan, quietNan, signless), key.isNull};
+}
+
+Value UnitEmitter::valueBits(Value payload) {
+  Type i64 = builder_.getI64Type();
+  if (auto floatType = dyn_cast<FloatType>(payload.getType()))
+    payload = builder_.create<arith::BitcastOp>(loc_, builder_.getIntegerType(floatType.getWidth()),
+                                                payload);
+  if (payload.getType() == i64)
+    return payload;
+  return builder_.create<arith::ExtUIOp>(loc_, i64, payload);
+}
+
+Value UnitEmitter::packWords(Value buffer, ArrayRef<FieldValue> values) {
+  Type i64 = builder_.getI64Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+
+  Value nulls = constantI64(0);
+  for (auto [position, value] : llvm::enumerate(values)) {
+    Value at =
+        builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer, ValueRange{constantI64(position)});
+    builder_.create<LLVM::StoreOp>(loc_, valueBits(value.payload), at);
+
+    if (!value.nullable())
+      continue;
+    Value bit = builder_.create<arith::ShLIOp>(
+        loc_, builder_.create<arith::ExtUIOp>(loc_, i64, value.isNull), constantI64(position));
+    nulls = builder_.create<arith::OrIOp>(loc_, nulls, bit);
+  }
+  return nulls;
+}
+
+LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
+  FailureOr<SmallVector<FieldValue>> keys = emitRegion(aggregateOp_.getKeys(), row);
+  if (failed(keys))
+    return failure();
+  for (FieldValue &key : *keys)
+    key = canonicalKey(key);
+
+  FailureOr<SmallVector<FieldValue>> arguments = measureArguments(row);
+  if (failed(arguments))
+    return failure();
+
+  // Which slot a row's keys belong in is a question about memory: probing
+  // a table, and claiming a slot in it if this is the group's first row.
+  // Nothing in it depends on the plan, so the runtime answers it, and all
+  // the unit says is what the keys came to — a word each, and which of
+  // them are NULL.
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Type i64 = builder_.getI64Type();
+  LLVM::LLVMFuncOp find = runtimeFunction("meld_group_slot", i64, {pointer, pointer, i64});
+
+  Value keyNulls = packWords(keyWords_, *keys);
+  auto callOp =
+      builder_.create<LLVM::CallOp>(loc_, find, ValueRange{groupTable_, keyWords_, keyNulls});
+  Value slot =
+      builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), callOp.getResult());
+
+  // Folding a row into the group is arithmetic on a typed value, and the
+  // unit has both the value and the type, so it stays here. A running
+  // total is already in the shape it will be answered in: the fold reads
+  // the group's column back, folds, and writes it where it was. The flag
+  // saying the measure has seen a row is the column's validity bit, which
+  // is the same thing said in the place the answer wants it.
+  for (auto [measure, accumulator] : llvm::enumerate(accumulators_)) {
+    unsigned column = groupKeys_ + measure;
+    Type fieldType = outputFieldTypes_[column];
+    FieldValue running = loadField(outputTable_, column, fieldType, slot);
+
+    SmallVector<Value> state{running.payload};
+    if (accumulator.tracksSeen())
+      state.push_back(negate(running.isNull));
+
+    SmallVector<Value> folded = foldAccumulator(accumulator, state, (*arguments)[measure]);
+    storeField(outputTable_, column, fieldType, slot, finishAccumulator(accumulator, folded));
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // Whole units
 //===----------------------------------------------------------------------===//
 
@@ -1348,6 +1562,16 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   outputTable_ = arguments[4];
   outputRowsPointer_ = arguments[5];
 
+  // A grouped aggregation reads its output buffers as a hash table, and
+  // what it takes to read them that way follows the columns: one pointer,
+  // which the unit hands to the runtime unread.
+  if (grouped()) {
+    groupTable_ = loadBufferPointer(
+        outputTable_, constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
+                                    ExecutionUnitABI::groupTablePointerOffset));
+    keyWords_ = keyBuffer(groupKeys_);
+  }
+
   auto [firstRow, rowStride] = threadRows(start, stride);
   Type index = builder_.getIndexType();
   Value lower = builder_.create<arith::IndexCastOp>(loc_, index, firstRow);
@@ -1355,12 +1579,15 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   Value step = builder_.create<arith::IndexCastOp>(loc_, index, rowStride);
 
   // What the loop carries is the running totals, or where the next row
-  // goes, or on a GPU nothing at all, because a lane claims each row as it
-  // writes it. Either way a filter that drops a row passes the state on
-  // untouched.
-  SmallVector<Value> initial = aggregateOp_ ? initialAccumulators()
-                               : onGpu()    ? SmallVector<Value>{}
-                                            : SmallVector<Value>{constantIndex(0)};
+  // goes, or nothing at all: nothing on a GPU, because a lane claims each
+  // row as it writes it, and nothing when the aggregation groups, because
+  // the table is where the totals are. Either way a filter that drops a
+  // row passes the state on untouched.
+  SmallVector<Value> initial;
+  if (aggregateOp_ && !grouped())
+    initial = initialAccumulators();
+  else if (!aggregateOp_ && !onGpu())
+    initial = SmallVector<Value>{constantIndex(0)};
 
   auto forOp = builder_.create<scf::ForOp>(loc_, lower, upper, step, initial);
   {
@@ -1380,6 +1607,18 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   }
 
   if (aggregateOp_) {
+    if (grouped()) {
+      // The table is sparse and the rows it answers with have to be next
+      // to each other, so the runtime squeezes the slots it used down to
+      // the front and says how many there were.
+      Type i64 = builder_.getI64Type();
+      LLVM::LLVMFuncOp compact = runtimeFunction(
+          "meld_group_compact", i64, {LLVM::LLVMPointerType::get(builder_.getContext())});
+      auto callOp = builder_.create<LLVM::CallOp>(loc_, compact, ValueRange{groupTable_});
+      builder_.create<LLVM::StoreOp>(loc_, callOp.getResult(), outputRowsPointer_);
+      return success();
+    }
+
     if (!onGpu()) {
       storeAggregate(forOp.getResults());
       return success();
