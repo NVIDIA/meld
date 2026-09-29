@@ -1,5 +1,9 @@
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --chunk-rows 3 --jobs 4 | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s
 
 // TPC-H Q1's shape over ten rows: group the lines by their flag and their
 // status, and total what falls in each group.
@@ -14,8 +18,9 @@
 // tested here, so the columns are read across: the first row of the
 // answer is flag 0, status 0 and the totals of that group.
 //
-// The order the groups come out in is the order the table happened to put
-// them in. Nothing promises it, and nothing but this test depends on it.
+// The three runs expect the same rows in the same order, down to a chunk
+// of one row, which each group is then spread over several of. Splitting
+// the input decides nothing about the answer.
 
 // CHECK: flag: int8 not null
 // CHECK: status: int8 not null
@@ -25,29 +30,29 @@
 
 // CHECK:      flag:
 // CHECK:      0,
-// CHECK-NEXT: 1,
 // CHECK-NEXT: 0,
+// CHECK-NEXT: 1,
 // CHECK-NEXT: 1
 
 // CHECK:      status:
 // CHECK:      0,
-// CHECK-NEXT: 0,
 // CHECK-NEXT: 1,
+// CHECK-NEXT: 0,
 // CHECK-NEXT: 1
 
 // A NULL quantity is in no total, though the row it is in is in its group
-// like any other: the second group adds 5 and 2 and counts two lines,
-// over three rows.
+// like any other: the group of flag 1 and status 0 adds 5 and 2 and
+// counts two lines, over three rows.
 // CHECK:      quantity:
 // CHECK:      31,
-// CHECK-NEXT: 7,
 // CHECK-NEXT: 11,
+// CHECK-NEXT: 7,
 // CHECK-NEXT: 9
 
 // CHECK:      revenue:
 // CHECK:      305,
-// CHECK-NEXT: 100,
 // CHECK-NEXT: 110,
+// CHECK-NEXT: 100,
 // CHECK-NEXT: 70
 
 // Four groups and no more: a row joins a group rather than making one.

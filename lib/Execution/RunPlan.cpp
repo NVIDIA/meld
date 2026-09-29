@@ -27,8 +27,10 @@
 #include <arrow/api.h>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <future>
+#include <map>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -315,17 +317,175 @@ FailureOr<Aggregation> aggregationOf(RootOp rootOp, SymbolTable &planSymbols) {
   return aggregation;
 }
 
+/// A group's keys as the merge holds them: the bits of one key column to
+/// a word. Every key is of a fixed width and none is wider than a word,
+/// so nothing is lost, and what the merge does with a key — tell it from
+/// another and keep it until it is written back out — needs nothing more
+/// than the bits.
+using GroupKey = std::vector<uint64_t>;
+
+/// How one key column is read and written that way. Which it is depends
+/// on the column's type and not on the row, so it is settled once for a
+/// column rather than asked again at every row.
+struct KeyCodec {
+  uint64_t (*read)(const arrow::Array &array, int64_t row);
+  void (*write)(arrow::ArrayData &data, int64_t row, uint64_t word);
+};
+
+template <typename CType> KeyCodec codecFor() {
+  return KeyCodec{[](const arrow::Array &array, int64_t row) -> uint64_t {
+                    CType value = array.data()->template GetValues<CType>(1)[row];
+                    uint64_t word = 0;
+                    std::memcpy(&word, &value, sizeof(CType));
+                    return word;
+                  },
+                  [](arrow::ArrayData &data, int64_t row, uint64_t word) {
+                    CType value;
+                    std::memcpy(&value, &word, sizeof(CType));
+                    data.template GetMutableValues<CType>(1)[row] = value;
+                  }};
+}
+
+std::optional<KeyCodec> keyCodecOf(const arrow::DataType &type) {
+  switch (type.id()) {
+  case arrow::Type::BOOL:
+    // A boolean column is a bitmap rather than an array of elements, so
+    // it is the one that cannot be read as the bytes it is made of.
+    return KeyCodec{[](const arrow::Array &array, int64_t row) -> uint64_t {
+                      return static_cast<const arrow::BooleanArray &>(array).Value(row) ? 1 : 0;
+                    },
+                    [](arrow::ArrayData &data, int64_t row, uint64_t word) {
+                      arrow::bit_util::SetBitTo(data.GetMutableValues<uint8_t>(1, 0), row,
+                                                word != 0);
+                    }};
+  case arrow::Type::INT8:
+    return codecFor<int8_t>();
+  case arrow::Type::INT16:
+    return codecFor<int16_t>();
+  case arrow::Type::INT32:
+  case arrow::Type::DATE32:
+    return codecFor<int32_t>();
+  case arrow::Type::INT64:
+  case arrow::Type::TIMESTAMP:
+    return codecFor<int64_t>();
+  case arrow::Type::FLOAT:
+    return codecFor<float>();
+  case arrow::Type::DOUBLE:
+    return codecFor<double>();
+  default:
+    return std::nullopt;
+  }
+}
+
+/// The groups the chunks between them found: which one every row of every
+/// partial belongs to, and what the groups are.
+struct Groups {
+  /// One entry per partial, holding a group number per row of it.
+  std::vector<std::vector<int64_t>> chunkGroupRows;
+
+  /// The keys of each group, in the order the groups are to be answered
+  /// in. Empty when the aggregation groups by nothing, which is one group
+  /// with no keys to tell it by.
+  std::vector<GroupKey> keys;
+
+  int64_t count = 1;
+};
+
+/// Gathers the rows the chunks left behind into the groups they belong
+/// to. A chunk answered for every group it met, so two chunks that met
+/// the same group each left a row for it, and the rows of a group are
+/// what is folded together below.
+arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
+                                        unsigned keyColumns, const arrow::Schema &schema) {
+  Groups groups;
+
+  // Grouping by nothing is one group, and it is a group even when no row
+  // fell into it: a count of no rows is zero and a total of none is NULL,
+  // which is still an answer and still a row.
+  if (keyColumns == 0) {
+    for (const std::shared_ptr<arrow::RecordBatch> &partial : partials)
+      groups.chunkGroupRows.emplace_back(partial->num_rows(), 0);
+    return groups;
+  }
+
+  SmallVector<KeyCodec> codecs;
+  for (unsigned column = 0; column < keyColumns; ++column) {
+    const arrow::Field &field = *schema.field(column);
+    std::optional<KeyCodec> codec = keyCodecOf(*field.type());
+    if (!codec)
+      return arrow::Status::NotImplemented("no combining for a group key of type ",
+                                           field.type()->ToString());
+    codecs.push_back(*codec);
+  }
+
+  // Ordered by the keys themselves, which is not an order anything asked
+  // for but is the same one however the input was chunked. Held the other
+  // way, by the order the chunks happened to meet the groups in, the
+  // answer would come out in a different order for a different number of
+  // chunks, and be the same answer only if nobody read the rows in order.
+  //
+  // TODO(asuhan): replace this implementation with in-place reduction on
+  //               the group buffers, it's too slow for high-cardinality.
+  std::map<GroupKey, int64_t> byKey;
+  for (const std::shared_ptr<arrow::RecordBatch> &partial : partials) {
+    std::vector<int64_t> rows(partial->num_rows());
+    for (int64_t row = 0; row < partial->num_rows(); ++row) {
+      GroupKey key(keyColumns);
+      for (unsigned column = 0; column < keyColumns; ++column)
+        key[column] = codecs[column].read(*partial->column(column), row);
+      rows[row] = byKey.try_emplace(key, static_cast<int64_t>(byKey.size())).first->second;
+    }
+    groups.chunkGroupRows.push_back(std::move(rows));
+  }
+
+  // The numbers handed out above are in the order the groups turned up,
+  // which is not the order they are answered in, so they are renumbered
+  // once the last of them is known.
+  std::vector<int64_t> answerOf(byKey.size());
+  groups.keys.resize(byKey.size());
+  int64_t next = 0;
+  for (const auto &[key, met] : byKey) {
+    answerOf[met] = next;
+    groups.keys[next++] = key;
+  }
+  for (std::vector<int64_t> &rows : groups.chunkGroupRows)
+    for (int64_t &group : rows)
+      group = answerOf[group];
+
+  groups.count = static_cast<int64_t>(byKey.size());
+  return groups;
+}
+
+/// One of the columns the groups are told apart by, as the answer holds
+/// it: the key of every group, in order.
+arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, unsigned column,
+                                                       const arrow::Field &field) {
+  // Whatever read the keys can write them, and it has already been asked
+  // for once, so this is a type the codec knows.
+  KeyCodec codec = *keyCodecOf(*field.type());
+
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
+                        allocateOutput(field, groups.count));
+  for (int64_t row = 0; row < groups.count; ++row)
+    codec.write(*data, row, groups.keys[row][column]);
+
+  // A key that admits NULL is not grouped by yet, so there is no group
+  // whose key is one.
+  data->null_count = 0;
+  return arrow::MakeArray(data);
+}
+
 /// Folds one column of the running totals the chunks left behind into the
-/// single value it answers with, as a one-row array.
+/// value each group answers with.
 template <typename ArrowType>
 arrow::Result<std::shared_ptr<arrow::Array>>
 combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
-              AggregateKind kind, const arrow::Field &field) {
+              AggregateKind kind, const arrow::Field &field, const Groups &groups) {
   using CType = typename ArrowType::c_type;
 
-  CType running{};
-  bool seen = false;
-  for (const std::shared_ptr<arrow::RecordBatch> &partial : partials) {
+  std::vector<CType> running(groups.count, CType{});
+  std::vector<bool> seen(groups.count, false);
+  for (auto [partial, rows] : llvm::zip_equal(partials, groups.chunkGroupRows)) {
     const auto &values =
         static_cast<const arrow::NumericArray<ArrowType> &>(*partial->column(column));
     for (int64_t row = 0; row < values.length(); ++row) {
@@ -334,86 +494,90 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
       if (values.IsNull(row))
         continue;
 
+      int64_t group = rows[row];
       CType value = values.Value(row);
-      if (!seen) {
-        running = value;
-        seen = true;
+      if (!seen[group]) {
+        running[group] = value;
+        seen[group] = true;
         continue;
       }
       switch (kind) {
       // Combining is not repeating: a count of counts is their sum.
       case AggregateKind::Count:
       case AggregateKind::Sum:
-        running += value;
+        running[group] += value;
         break;
       case AggregateKind::Min:
-        running = std::min(running, value);
+        running[group] = std::min(running[group], value);
         break;
       case AggregateKind::Max:
-        running = std::max(running, value);
+        running[group] = std::max(running[group], value);
         break;
       }
     }
   }
 
-  std::shared_ptr<arrow::Buffer> values;
-  ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateBuffer(sizeof(CType)));
-  // Nothing seen leaves the zero a count of no rows answers with; a SUM, MIN
-  // or MAX of no rows says so with its validity bit instead.
-  *reinterpret_cast<CType *>(values->mutable_data()) = running;
-
-  std::shared_ptr<arrow::Buffer> validity;
-  if (field.nullable()) {
-    ARROW_ASSIGN_OR_RAISE(validity, arrow::AllocateEmptyBitmap(1));
-    if (seen)
-      arrow::bit_util::SetBit(validity->mutable_data(), 0);
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
+                        allocateOutput(field, groups.count));
+  for (int64_t row = 0; row < groups.count; ++row) {
+    // Nothing seen leaves the zero a count of no rows answers with; a
+    // SUM, MIN or MAX of no rows says so with its validity bit instead.
+    data->GetMutableValues<CType>(1)[row] = running[row];
+    if (field.nullable() && seen[row])
+      arrow::bit_util::SetBit(data->buffers[0]->mutable_data(), row);
   }
-
-  return arrow::MakeArray(
-      arrow::ArrayData::Make(field.type(), 1, {std::move(validity), std::move(values)}));
+  return arrow::MakeArray(data);
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>>
 combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
-                AggregateKind kind, const arrow::Field &field) {
+                AggregateKind kind, const arrow::Field &field, const Groups &groups) {
   switch (field.type()->id()) {
   case arrow::Type::INT8:
-    return combineColumn<arrow::Int8Type>(partials, column, kind, field);
+    return combineColumn<arrow::Int8Type>(partials, column, kind, field, groups);
   case arrow::Type::INT16:
-    return combineColumn<arrow::Int16Type>(partials, column, kind, field);
+    return combineColumn<arrow::Int16Type>(partials, column, kind, field, groups);
   case arrow::Type::INT32:
-    return combineColumn<arrow::Int32Type>(partials, column, kind, field);
+    return combineColumn<arrow::Int32Type>(partials, column, kind, field, groups);
   case arrow::Type::INT64:
-    return combineColumn<arrow::Int64Type>(partials, column, kind, field);
+    return combineColumn<arrow::Int64Type>(partials, column, kind, field, groups);
   case arrow::Type::FLOAT:
-    return combineColumn<arrow::FloatType>(partials, column, kind, field);
+    return combineColumn<arrow::FloatType>(partials, column, kind, field, groups);
   case arrow::Type::DOUBLE:
-    return combineColumn<arrow::DoubleType>(partials, column, kind, field);
+    return combineColumn<arrow::DoubleType>(partials, column, kind, field, groups);
   case arrow::Type::DATE32:
-    return combineColumn<arrow::Date32Type>(partials, column, kind, field);
+    return combineColumn<arrow::Date32Type>(partials, column, kind, field, groups);
   case arrow::Type::TIMESTAMP:
-    return combineColumn<arrow::TimestampType>(partials, column, kind, field);
+    return combineColumn<arrow::TimestampType>(partials, column, kind, field, groups);
   default:
     return arrow::Status::NotImplemented("no combining for ", field.type()->ToString());
   }
 }
 
-/// Folds the rows the chunks left behind into the one row the plan asked
-/// for, which is what makes the answer the same however the input was
-/// chunked. No rows at all is still an answer, and this is where it comes
-/// from: a total of nothing is NULL, a count of nothing is zero.
+/// Folds the rows the chunks left behind into the one row each group is
+/// owed, which is what makes the answer the same however the input was
+/// chunked. No rows at all is still an answer when there is nothing to
+/// group by, and this is where it comes from: a total of nothing is NULL,
+/// a count of nothing is zero.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
-                ArrayRef<AggregateKind> measures, const std::shared_ptr<arrow::Schema> &schema) {
+                const Aggregation &aggregation, const std::shared_ptr<arrow::Schema> &schema) {
+  ARROW_ASSIGN_OR_RAISE(Groups groups, reduceChunkGroups(partials, aggregation.keys, *schema));
+
   arrow::ArrayVector columns;
-  columns.reserve(measures.size());
-  for (auto [column, kind] : llvm::enumerate(measures)) {
-    ARROW_ASSIGN_OR_RAISE(
-        std::shared_ptr<arrow::Array> combined,
-        combineColumnOf(partials, static_cast<int>(column), kind, *schema->field(column)));
+  columns.reserve(aggregation.keys + aggregation.measures.size());
+  for (unsigned key = 0; key < aggregation.keys; ++key) {
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> built,
+                          keyColumn(groups, key, *schema->field(key)));
+    columns.push_back(std::move(built));
+  }
+  for (auto [measure, kind] : llvm::enumerate(aggregation.measures)) {
+    int column = static_cast<int>(aggregation.keys + measure);
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> combined,
+                          combineColumnOf(partials, column, kind, *schema->field(column), groups));
     columns.push_back(std::move(combined));
   }
-  return arrow::RecordBatch::Make(schema, /*num_rows=*/1, std::move(columns));
+  return arrow::RecordBatch::Make(schema, groups.count, std::move(columns));
 }
 
 } // namespace
@@ -580,21 +744,14 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
-    if (shape.aggregation.groups()) {
-      // Two chunks can each meet the same group and each answer for it,
-      // and folding those two rows into the one row the group is owed is
-      // not written yet.
-      if (results->size() > 1)
-        return emitError(loc) << "no combining of a grouped aggregation across chunks yet; this "
-                                 "one ran over "
-                              << results->size() << " chunks";
-    } else if (shape.aggregation.aggregates) {
+    if (shape.aggregation.aggregates) {
       // Each chunk left rows of running totals behind, which is what kept
-      // them independent: one row per CPU chunk, one per GPU lane that had
-      // rows. Folding them is the rest of the aggregate, and small enough
-      // to do here.
+      // them independent: one row per group it met, and a chunk that
+      // groups by nothing meets the one group. Folding the rows a group
+      // was left by different chunks is the rest of the aggregate, and
+      // small enough to do here.
       arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
-          combinePartials(*results, shape.aggregation.measures, shape.outputSchema);
+          combinePartials(*results, shape.aggregation, shape.outputSchema);
       if (!combined.ok())
         return emitError(loc) << "could not combine the running totals: "
                               << combined.status().message();
