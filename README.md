@@ -13,19 +13,26 @@ Could use some editing / trimming.
 
 Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
 it and aggregates it with no grouping runs over Arrow inputs by three routes that agree — TPC-H Q6
-in [test/Execution](./test/Execution) answers the same on all of them. Joins, sorting, grouped
-aggregation and the Substrait importer are still to come.
+in [test/Execution](./test/Execution) answers the same on all of them. Grouping is on the CPU only
+so far. Joins, sorting and the Substrait importer are still to come.
 
 What is there:
 
 - the `meld` dialect: types, a plan with its declarations and roots, a logical scan, a filter, a
   projection and an aggregation, and the expressions that go inside them — literals, function
   calls, casts, conditionals and measures;
-- a lowering that fuses a scan, its filters, its projections and a global aggregation into one
-  function over rows, taking a start and a stride so that the same body serves a CPU thread and a
-  GPU lane;
+- a lowering that fuses a scan, its filters, its projections and an aggregation into one function
+  over rows, taking a start and a stride so that the same body serves a CPU thread and a GPU lane;
+- a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
+  answer, its key columns hold the group's keys and its measure columns the running totals, and
+  what a chunk answers with is the table with the free slots squeezed out. The loop says what a
+  row's keys came to and asks [lib/Runtime](./lib/Runtime) which slot they belong in, the code a
+  compiled plan calls rather than carries: finding a slot does not depend on the plan, so it is not
+  generated, while folding the row into it is arithmetic on a typed value and stays in the loop;
 - a JIT over MLIR's ORC-backed engine, and a runtime that hands the compiled code Arrow buffers
-  directly, runs a table's chunks in parallel and folds the running totals they leave behind.
+  directly, runs a table's chunks in parallel and folds the running totals they leave behind — by
+  group, and ordered by the keys, so that how the input was chunked decides nothing about the
+  answer.
 
 ## Where a plan runs
 
@@ -40,7 +47,10 @@ What is there:
   aggregate a reduction. It is there to be compared against.
 
 A filter on the GPU answers with the same rows as one on the CPU but not in the same order: lanes
-claim their output rows as they reach them, and nothing decides which lane gets there first.
+claim their output rows as they reach them, and nothing decides which lane gets there first. A
+grouped aggregation runs on the CPU only: there is one table and every lane of a GPU would want to
+claim a slot in it at once, which asks that claiming a slot be one indivisible step rather than the
+plain store a CPU chunk makes of it.
 
 Three kinds of machine build Meld and pass its tests: one with no GPU, one with a GPU but no cuDF,
 and one with both. `MELD_ENABLE_NVPTX`, `MELD_ENABLE_CUDA` and `MELD_ENABLE_CUDF` are each detected

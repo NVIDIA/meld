@@ -838,6 +838,31 @@ A hard testing rule follows: every `meld-rt` function has a host test and a devi
 *identical* results, including null behaviour. Divergence between CPU and GPU results is the single
 most expensive class of bug in a system like this, and it is only cheap to prevent early.
 
+### 10.1 Where it has actually got to
+
+`meld-rt` exists, as `lib/Runtime`, and holds the group table: a row's keys arrive as one word each,
+and the probe, the slot claim and the compacting scan-out are all there, in plain C++ that can be
+read and stepped through. It is compiled **one** way so far — ordinary object code, linked into the
+binary, with the JIT told the addresses outright rather than left to find them by name in the
+process.
+
+The line drawn between the two halves is what a value *means*. The runtime moves bytes between slots
+of buffers whose widths it is told, and nothing it does depends on the plan. Everything that turns
+on the type — canonicalising a float key so that its bits say what it means, and folding a row into
+the group's running total — is arithmetic on a typed value, and the unit has that value in a
+register already, so it stays in the generated code.
+
+The bitcode route above is the one thing deliberately not built yet, and the reason is that it buys
+nothing here. Its whole value is inlining, and an open-addressing probe spends its time on a random
+access to a table that does not fit in cache; a call costs a few cycles against a miss costing a
+hundred. What the bitcode route *does* buy is the device half — §11.1's block-cooperative probe and
+CAS slot claim want one tested implementation behind `if constexpr (is_device)`, not a second
+emitter — so it comes with grouping on the GPU, which is also what it is needed for. Until then a
+grouped aggregation is CPU-only and the lowering says so.
+
+Keeping the library free of MLIR, LLVM and Arrow is what keeps that door open, and is a rule rather
+than an accident: nothing in `meld-rt` may include them.
+
 ---
 
 ## 11. Backends and data structures
