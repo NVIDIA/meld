@@ -32,6 +32,7 @@ add_mlir_library(MLIRMeldExecution
 
   LINK_LIBS PUBLIC
   ${MELD_EXECUTION_LIBS}
+  MeldRuntime
   MLIRMeldConversion
   MLIRMeldDialect
   MLIRArithToLLVM

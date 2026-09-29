@@ -1,0 +1,101 @@
+//===- GroupTable.h - Grouping a row, as the runtime does it ----*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// What generated code calls to group a row, and what it has to say about
+// the table to be understood.
+//
+// The table is the output buffers themselves: a slot is a row of the
+// answer, the key columns hold the group's keys and the measure columns its
+// running totals. A unit hands over a row's keys and is told which slot
+// they belong in; finding that slot, claiming it for a group the table does
+// not have yet, and squeezing the slots back into rows at the end are here,
+// in ordinary C++, rather than emitted into the unit.
+//
+// The line between the two is what each end knows. None of this depends on
+// the plan: it moves bytes between buffers whose widths it is told, and the
+// bytes could mean anything. Everything that depends on what they mean —
+// which key is the same value as which, and what adding a row to a running
+// total comes to — is arithmetic on a typed value, and the unit has that
+// value in a register already, so it does it there.
+//
+// One chunk has one table and one thread, so nothing here is atomic. That
+// is also why a GPU cannot run a grouped aggregation yet: its lanes would
+// all be claiming slots in the same table at once.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_RUNTIME_GROUPTABLE_H
+#define MELD_RUNTIME_GROUPTABLE_H
+
+#include <cstdint>
+
+/// One column of the table, which is one column of the answer.
+struct MeldColumn {
+  /// The values buffer, laid out as Arrow lays it out: one element per
+  /// slot, except a boolean column, which is a bitmap.
+  void *values;
+
+  /// The validity bitmap, or null when the column's type admits no NULL.
+  uint8_t *validity;
+
+  /// How many bytes one value takes in `values`, or zero when the column
+  /// is the bitmap a boolean is held in. It is the width and not the type,
+  /// because moving a value is all that is done with one here.
+  int32_t bytes;
+};
+
+/// The table a grouped unit fills in, as the runtime that allocated it
+/// describes it. A unit is handed this and passes it back unread.
+struct MeldGroupTable {
+  /// Every column of the answer, the grouping keys first and the measures
+  /// after them.
+  const MeldColumn *columns;
+
+  /// How many there are of them.
+  int32_t columnCount;
+
+  /// How many of the columns are grouping keys, which is what a slot is
+  /// found by. The rest are the unit's to fill in.
+  int32_t keyCount;
+
+  /// One bit per slot, saying whether a group has claimed it. The keys
+  /// cannot say this themselves: every bit pattern in a column is a value
+  /// somebody might group by.
+  uint8_t *occupancy;
+
+  /// How many slots there are, always a power of two.
+  int64_t slots;
+};
+
+/// How many keys one grouped unit may group by. A row's NULL flags are
+/// handed over as a word of bits, and this is how many fit.
+inline constexpr int32_t meldMaxGroupKeys = 64;
+
+extern "C" {
+
+/// The slot holding the group `keyWords` names, claiming a free one for it
+/// if the table does not have it yet. A claimed slot has its keys written
+/// and nothing else: a measure starts at the zero the buffers arrived
+/// holding, with its validity bit clear.
+///
+/// A key arrives as the low bits of its value and nothing else, and
+/// `keyNulls` says which of them are NULL, one bit each, low bit first. The
+/// word beside a NULL is not read, and the words are compared as they
+/// arrive, so two keys that are to count as one value have to arrive
+/// spelled the same way — which is what the unit canonicalising a float
+/// key is for.
+int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls);
+
+/// Moves the slots that hold a group down to the front of the columns and
+/// answers with how many there were. A table is sparse by construction and
+/// the rows a unit answers with have to be next to each other.
+int64_t meld_group_compact(const MeldGroupTable *table);
+
+} // extern "C"
+
+#endif // MELD_RUNTIME_GROUPTABLE_H

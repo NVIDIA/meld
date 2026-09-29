@@ -10,6 +10,7 @@
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
+#include "meld/Runtime/RuntimeSymbols.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
@@ -32,6 +33,8 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/ExecutionEngine/Orc/Core.h"
+#include "llvm/ExecutionEngine/Orc/Mangling.h"
 #include "llvm/Support/TargetSelect.h"
 
 using namespace mlir;
@@ -94,6 +97,18 @@ FailureOr<std::unique_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsign
     module.emitError() << "could not build a JIT engine: " << llvm::toString(engine.takeError());
     return failure();
   }
+
+  // What a unit does not carry, it calls, and what it calls is in this
+  // process already: the symbols are handed over here rather than looked
+  // up, which is what keeps a plan from depending on how the program
+  // running it was linked.
+  (*engine)->registerSymbols([](llvm::orc::MangleAndInterner name) {
+    llvm::orc::SymbolMap symbols;
+    for (const RuntimeSymbol &symbol : runtimeSymbols())
+      symbols[name(symbol.name)] = {llvm::orc::ExecutorAddr::fromPtr(symbol.address),
+                                    llvm::JITSymbolFlags::Exported};
+    return symbols;
+  });
 
   return std::unique_ptr<JitEngine>(new JitEngine(std::move(*engine)));
 }
