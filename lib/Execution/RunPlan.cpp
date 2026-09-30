@@ -318,10 +318,12 @@ FailureOr<Aggregation> aggregationOf(RootOp rootOp, SymbolTable &planSymbols) {
 }
 
 /// A group's keys as the merge holds them: the bits of one key column to
-/// a word. Every key is of a fixed width and none is wider than a word,
-/// so nothing is lost, and what the merge does with a key — tell it from
+/// a word, and after those the words saying which of the keys are NULL.
+/// Every key is of a fixed width and none is wider than a word, so
+/// nothing is lost, and what the merge does with a key — tell it from
 /// another and keep it until it is written back out — needs nothing more
-/// than the bits.
+/// than the bits. What the bits cannot say is NULL, which is a group of
+/// its own and none of the values a column can hold.
 using GroupKey = std::vector<uint64_t>;
 
 /// How one key column is read and written that way. Which it is depends
@@ -388,7 +390,15 @@ struct Groups {
   /// with no keys to tell it by.
   std::vector<GroupKey> keys;
 
+  /// How many of them are keys rather than the NULL flags after them.
+  unsigned keyColumns = 0;
+
   int64_t count = 1;
+
+  /// Whether the group's key in `column` is NULL.
+  bool isNull(int64_t group, unsigned column) const {
+    return (keys[group][keyColumns + column / 64] >> (column % 64)) & 1;
+  }
 };
 
 /// Gathers the rows the chunks left behind into the groups they belong
@@ -426,13 +436,21 @@ arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBa
   //
   // TODO(asuhan): replace this implementation with in-place reduction on
   //               the group buffers, it's too slow for high-cardinality.
+  unsigned maskWords = (keyColumns + 63) / 64;
   std::map<GroupKey, int64_t> byKey;
   for (const std::shared_ptr<arrow::RecordBatch> &partial : partials) {
     std::vector<int64_t> rows(partial->num_rows());
     for (int64_t row = 0; row < partial->num_rows(); ++row) {
-      GroupKey key(keyColumns);
-      for (unsigned column = 0; column < keyColumns; ++column)
-        key[column] = codecs[column].read(*partial->column(column), row);
+      GroupKey key(keyColumns + maskWords);
+      for (unsigned column = 0; column < keyColumns; ++column) {
+        // Beside a NULL is whatever the chunk's key column happened to
+        // hold, which is not the same thing in every chunk, so the group
+        // is told by the flag alone and the payload is put aside.
+        if (partial->column(column)->IsNull(row))
+          key[keyColumns + column / 64] |= uint64_t{1} << (column % 64);
+        else
+          key[column] = codecs[column].read(*partial->column(column), row);
+      }
       rows[row] = byKey.try_emplace(key, static_cast<int64_t>(byKey.size())).first->second;
     }
     groups.chunkGroupRows.push_back(std::move(rows));
@@ -452,6 +470,7 @@ arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBa
     for (int64_t &group : rows)
       group = answerOf[group];
 
+  groups.keyColumns = keyColumns;
   groups.count = static_cast<int64_t>(byKey.size());
   return groups;
 }
@@ -466,12 +485,11 @@ arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, uns
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
                         allocateOutput(field, groups.count));
-  for (int64_t row = 0; row < groups.count; ++row)
+  for (int64_t row = 0; row < groups.count; ++row) {
     codec.write(*data, row, groups.keys[row][column]);
-
-  // A key that admits NULL is not grouped by yet, so there is no group
-  // whose key is one.
-  data->null_count = 0;
+    if (field.nullable() && !groups.isNull(row, column))
+      arrow::bit_util::SetBit(data->buffers[0]->mutable_data(), row);
+  }
   return arrow::MakeArray(data);
 }
 

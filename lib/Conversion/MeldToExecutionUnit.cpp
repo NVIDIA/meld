@@ -1221,22 +1221,12 @@ LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
   auto keysYield = cast<YieldOp>(aggregate.getKeys().front().getTerminator());
   groupKeys_ = keysYield.getValues().size();
 
-  if (grouped()) {
-    // One table, and every lane of a GPU wanting to claim a slot in it at
-    // once. Claiming has to become one indivisible step for that, which
-    // is not the plain store a CPU chunk makes of it. It is also the
-    // runtime that claims a slot now, and only its host half is built.
-    if (onGpu())
-      return aggregate.emitError() << "no lowering for a grouped aggregation on a GPU yet";
-
-    // NULL is a group like any other and the runtime tells one from
-    // another, but a NULL key also has to survive being read back out of
-    // the answer and folded with what the other chunks made of it, and
-    // that end is not written yet.
-    for (Value key : keysYield.getValues())
-      if (isa<NullableType>(key.getType()))
-        return aggregate.emitError() << "no lowering for a group key that admits NULL yet";
-  }
+  // One table, and every lane of a GPU wanting to claim a slot in it at
+  // once. Claiming has to become one indivisible step for that, which is
+  // not the plain store a CPU chunk makes of it. It is also the runtime
+  // that claims a slot now, and only its host half is built.
+  if (grouped() && onGpu())
+    return aggregate.emitError() << "no lowering for a grouped aggregation on a GPU yet";
 
   // A row's keys are handed to the runtime as a word each, with the NULLs
   // among them in a word of bits, which is what sets the ceiling.
