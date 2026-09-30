@@ -59,31 +59,6 @@ NamedTableOp scanOf(RootOp rootOp) {
 /// of elements. Matches the lowering's own reading of the same type.
 bool isBitPacked(const arrow::DataType &type) { return type.id() == arrow::Type::BOOL; }
 
-/// How many bytes one value of `type` takes, or nothing when the runtime
-/// has no reading of the type. A boolean is a bit and takes none of its
-/// own. A date is the day count it is stored as and a timestamp the tick
-/// count, which is how the generated code reads them too.
-std::optional<int32_t> valueBytes(const arrow::DataType &type) {
-  switch (type.id()) {
-  case arrow::Type::BOOL:
-    return 0;
-  case arrow::Type::INT8:
-    return 1;
-  case arrow::Type::INT16:
-    return 2;
-  case arrow::Type::INT32:
-  case arrow::Type::DATE32:
-  case arrow::Type::FLOAT:
-    return 4;
-  case arrow::Type::INT64:
-  case arrow::Type::TIMESTAMP:
-  case arrow::Type::DOUBLE:
-    return 8;
-  default:
-    return std::nullopt;
-  }
-}
-
 /// The buffers of one column, as an execution unit reads or writes them.
 struct ColumnBuffers {
   void *values = nullptr;
@@ -223,7 +198,7 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
       // to another, so all it is told is how wide one is. The Arrow types
       // are here and nowhere in the generated code, so this is where the
       // width is worked out.
-      std::optional<int32_t> bytes = valueBytes(*field->type());
+      std::optional<int32_t> bytes = valueBytesOf(*field->type());
       if (!bytes)
         return arrow::Status::NotImplemented("no grouping of a column of type ",
                                              field->type()->ToString());
@@ -252,6 +227,15 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
 
   int64_t written = 0;
   unit(/*start=*/0, /*stride=*/1, rows, inputPointers.data(), outputPointers.data(), &written);
+
+  // A table is sparse by construction and the rows a chunk answers with
+  // have to be next to each other, so the groups are squeezed down to the
+  // front of the columns. It is the same call for either target — a
+  // launch's table is compacted here too, once it is back — and nothing
+  // about it depends on the plan, so it is made here rather than emitted
+  // into the unit to be made once per run of it.
+  if (grouped)
+    written = meld_group_compact(&groupTable);
 
   arrow::ArrayVector arrays;
   for (std::shared_ptr<arrow::ArrayData> &data : outputData) {
@@ -722,16 +706,21 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
                                       const Aggregation &aggregation) -> FailureOr<ChunkRunner> {
       std::string name = executionUnitPrefix + std::to_string(index);
 
+      GroupShape groups{static_cast<int32_t>(aggregation.keys)};
       return ChunkRunner(
-          [&device, requested, name, aggregates = aggregation.aggregates](
+          [&device, requested, name, groups, aggregates = aggregation.aggregates](
               const arrow::RecordBatch &chunk, const std::shared_ptr<arrow::Schema> &schema) {
             int64_t rows = chunk.num_rows();
             LaunchShape shape = requested.resolve(rows);
             // A lane that aggregates leaves one row and a lane with no rows
             // leaves none, so there are as many rows as the smaller of the
-            // two. Anything else passes rows through at most.
-            int64_t capacity = aggregates ? std::min<int64_t>(shape.lanes(), rows) : rows;
-            return device->run(name, chunk, schema, std::max<int64_t>(capacity, 1), shape);
+            // two. Anything else passes rows through at most. A unit that
+            // groups shares one table between all the lanes instead, and its
+            // room is the table's slots rather than a row per lane.
+            int64_t capacity = groups.groups() ? groupTableCapacity(rows)
+                               : aggregates    ? std::min<int64_t>(shape.lanes(), rows)
+                                               : rows;
+            return device->run(name, chunk, schema, std::max<int64_t>(capacity, 1), shape, groups);
           });
     };
 #else

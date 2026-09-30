@@ -26,6 +26,7 @@
 #include <arrow/type_fwd.h>
 
 #include <memory>
+#include <optional>
 
 namespace mlir::meld {
 
@@ -47,6 +48,15 @@ readTable(StringRef path, const std::shared_ptr<arrow::Schema> &schema);
 
 /// Writes `table` to `path` as Arrow IPC.
 arrow::Status writeTable(StringRef path, const arrow::Table &table);
+
+/// How many bytes one value of `type` takes, or nothing when Meld's
+/// runtime has no reading of the type. A boolean is a bit and takes none
+/// of its own. A date is the day count it is stored as and a timestamp the
+/// tick count, which is how the generated code reads them too.
+///
+/// This is a width and not a type because it is what a group table is
+/// told: all it does with a value is move it from one slot to another.
+std::optional<int32_t> valueBytesOf(const arrow::DataType &type);
 
 } // namespace mlir::meld
 

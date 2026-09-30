@@ -7,7 +7,6 @@
 // the row into that slot is arithmetic on a typed value, so the unit does
 // it, in the column the answer comes out of.
 
-// CHECK: llvm.func @meld_group_compact(!llvm.ptr) -> i64
 // CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // CHECK-LABEL: func.func @meld_unit_0(
@@ -59,9 +58,12 @@
 // CHECK: arith.select %{{.*}}, %[[SUM]], %[[TOTAL]]
 
 // The table is sparse and the rows come out of the front of the buffers,
-// so the runtime squeezes the slots it used down and says how many.
-// CHECK: %[[ROWS:.*]] = llvm.call @meld_group_compact(%[[TABLE]])
-// CHECK: llvm.store %[[ROWS]], %[[WRITTEN]] : i64, !llvm.ptr
+// so the slots that hold a group are squeezed down to them — but not here.
+// That is one pass over the whole table, once per run of the unit rather
+// than once per row, so whatever ran the unit asks the runtime for it and
+// the unit says nothing about how many rows it answered with.
+// CHECK-NOT: meld_group_compact
+// CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]
 
 // Nothing of the table itself is left in the unit.
 // CHECK-NOT: scf.while

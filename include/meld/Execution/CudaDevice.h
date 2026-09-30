@@ -49,6 +49,16 @@ struct LaunchShape {
   int64_t lanes() const { return static_cast<int64_t>(blockSize) * gridSize; }
 };
 
+/// How a unit that groups reads its output buffers: the first
+/// `keyColumns` of them hold a group's keys and the rest its measures,
+/// and a row is a slot of a hash table rather than the next row. No keys
+/// is a unit that does not group, and reads its buffers as rows.
+struct GroupShape {
+  int32_t keyColumns = 0;
+
+  bool groups() const { return keyColumns != 0; }
+};
+
 /// One GPU, with Meld's compiled kernels loaded onto it.
 class CudaDevice {
 public:
@@ -74,10 +84,15 @@ public:
   /// a copy in and a copy out, because Arrow's buffers are the host's. A
   /// backend that keeps columns on the GPU between operations is what cuDF
   /// is for.
+  ///
+  /// A unit that groups is given a group table over its output buffers,
+  /// and what comes back of it is squeezed down to the groups there are:
+  /// `outputCapacity` is the table's slots then, and the rows returned are
+  /// fewer.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>>
   run(StringRef kernel, const arrow::RecordBatch &chunk,
       const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-      LaunchShape shape);
+      LaunchShape shape, GroupShape groups = {});
 
 private:
   struct State;

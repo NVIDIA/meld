@@ -37,6 +37,10 @@ MELD_RT bool nullAt(uint64_t nulls, int32_t position) { return ((nulls >> positi
 
 /// What one slot's claim word says, where the table is shared. It arrives
 /// cleared, so the state a slot starts in has to be the one spelled zero.
+///
+/// The host never writes these — a table of its own says which slots are
+/// taken with a bitmap — but it does read them, to make that bitmap of
+/// what a launch left behind.
 enum : MeldSlotClaim {
   slotEmpty = 0,
   /// Taken, with the keys still being written. A slot passes through this
@@ -280,4 +284,13 @@ int64_t meld_group_compact(const MeldGroupTable *table) {
     ++written;
   }
   return written;
+}
+
+void meld_group_claims_from_launch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots) {
+  // A launch leaves a slot at `slotReady` or leaves it alone. Anything
+  // other than empty is a group: a slot still being filled in would mean
+  // a lane that never finished, and a launch that did not finish answers
+  // with nothing at all.
+  for (int64_t slot = 0; slot < slots; ++slot)
+    setBitTo(bits, slot, claims[slot] != slotEmpty);
 }

@@ -10,8 +10,10 @@
 
 #if MELD_ENABLE_CUDA
 
+#include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/DeviceRuntime.h"
+#include "meld/Runtime/GroupTable.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -201,6 +203,60 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
   return outputs;
 }
 
+/// A group table over a launch's output buffers: the claims a slot is
+/// taken with, and the descriptor the runtime reads to find the columns.
+/// The columns are the output buffers themselves, which is why there is
+/// no room here for values.
+struct DeviceGroupTable {
+  DeviceBuffer claims;
+  DeviceBuffer columns;
+  DeviceBuffer descriptor;
+
+  /// How wide one value of each column is, which is all the runtime is
+  /// told about a column: all it does with a value is move it from one
+  /// slot to another.
+  llvm::SmallVector<int32_t> widths;
+
+  int64_t slots = 0;
+};
+
+/// Puts a group table over `outputs`, which must have room for `slots`
+/// slots, and adds it to what the launch is handed. The claims arrive
+/// cleared, which reads as an empty table.
+arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
+                                                   LaunchOutputs &outputs, GroupShape groups,
+                                                   int64_t slots) {
+  DeviceGroupTable table;
+  table.slots = slots;
+
+  llvm::SmallVector<MeldColumn> columns;
+  for (auto [field, column] : llvm::zip_equal(schema.fields(), outputs.device.columns)) {
+    std::optional<int32_t> bytes = valueBytesOf(*field->type());
+    if (!bytes)
+      return arrow::Status::NotImplemented("no grouping of a column of type ",
+                                           field->type()->ToString());
+    table.widths.push_back(*bytes);
+    columns.push_back(MeldColumn{
+        reinterpret_cast<void *>(column.values.get()),
+        reinterpret_cast<uint8_t *>(column.hasValidity ? column.validity.get() : 0), *bytes});
+  }
+
+  ARROW_ASSIGN_OR_RAISE(table.claims,
+                        DeviceBuffer::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim))));
+  int64_t columnBytes = static_cast<int64_t>(columns.size() * sizeof(MeldColumn));
+  ARROW_ASSIGN_OR_RAISE(table.columns, DeviceBuffer::copyOf(columns.data(), columnBytes));
+
+  MeldGroupTable described{reinterpret_cast<const MeldColumn *>(table.columns.get()),
+                           static_cast<int32_t>(columns.size()), groups.keyColumns,
+                           reinterpret_cast<void *>(table.claims.get()), slots};
+  ARROW_ASSIGN_OR_RAISE(table.descriptor, DeviceBuffer::copyOf(&described, sizeof(described)));
+
+  // What the columns cannot say about the table follows them, exactly as
+  // on the CPU: one more pointer after the last column's pair.
+  outputs.device.pointers.push_back(table.descriptor.get());
+  return table;
+}
+
 /// Runs `function` over `rows` rows of `inputs` and answers how many rows
 /// it wrote into `outputs`.
 arrow::Result<int64_t> launch(CUfunction function, int64_t rows, const DeviceTable &inputs,
@@ -236,12 +292,10 @@ arrow::Result<int64_t> launch(CUfunction function, int64_t rows, const DeviceTab
   return written;
 }
 
-/// Copies the results back and makes Arrow arrays of the `written` rows a
-/// launch left in them.
-arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-outputsToHost(LaunchOutputs &outputs, int64_t written,
-              const std::shared_ptr<arrow::Schema> &schema) {
-  arrow::ArrayVector arrays;
+/// Copies the results back. All of every buffer comes back rather than
+/// the rows a launch reports, because a table's groups are scattered over
+/// its slots and which ones hold a group is not known until they are here.
+arrow::Status outputsToHost(LaunchOutputs &outputs) {
   for (auto [data, device] : llvm::zip_equal(outputs.host, outputs.device.columns)) {
     MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(data->buffers[1]->mutable_data(), device.values.get(),
                                          data->buffers[1]->size()),
@@ -251,12 +305,55 @@ outputsToHost(LaunchOutputs &outputs, int64_t written,
                                            data->buffers[0]->size()),
                               "read back a column's validity");
     }
-    data->length = written;
+  }
+  return arrow::Status::OK();
+}
+
+/// Squeezes the groups the launch left over the slots of `outputs` down to
+/// the front of its columns, and answers how many groups there were.
+///
+/// This is the runtime's own compaction, run on the host over the buffers
+/// that came back. It cannot run on the device: a group's new home can be
+/// a slot that another group has not been read out of yet, so nothing may
+/// be walking the table while it happens, and a launch's lanes all run the
+/// same code — there is nowhere in a kernel for work that happens once.
+arrow::Result<int64_t> compactGroups(LaunchOutputs &outputs, const DeviceGroupTable &table,
+                                     GroupShape groups) {
+  std::vector<MeldSlotClaim> claims(table.slots);
+  MELD_CUDA_RETURN_NOT_OK(
+      cuMemcpyDtoH(claims.data(), table.claims.get(),
+                   static_cast<int64_t>(claims.size() * sizeof(MeldSlotClaim))),
+      "read back which slots hold a group");
+
+  // A slot a launch took says so in a word of its own, which is what it
+  // takes to claim one with a single atomic. Nothing here shares anything
+  // with anybody, so the same table is read the way the host reads its
+  // own: one bit per slot.
+  std::vector<uint8_t> claimed(static_cast<size_t>((table.slots + 7) / 8), 0);
+  meld_group_claims_from_launch(claimed.data(), claims.data(), table.slots);
+
+  llvm::SmallVector<MeldColumn> columns;
+  for (auto [data, width] : llvm::zip_equal(outputs.host, table.widths)) {
+    columns.push_back(MeldColumn{data->buffers[1]->mutable_data(),
+                                 data->buffers[0] ? data->buffers[0]->mutable_data() : nullptr,
+                                 width});
+  }
+
+  MeldGroupTable onHost{columns.data(), static_cast<int32_t>(columns.size()), groups.keyColumns,
+                        claimed.data(), table.slots};
+  return meld_group_compact(&onHost);
+}
+
+/// Makes Arrow arrays of the first `rows` rows of what came back.
+std::shared_ptr<arrow::RecordBatch> toRecordBatch(LaunchOutputs &outputs, int64_t rows,
+                                                  const std::shared_ptr<arrow::Schema> &schema) {
+  arrow::ArrayVector arrays;
+  for (std::shared_ptr<arrow::ArrayData> &data : outputs.host) {
+    data->length = rows;
     data->null_count = arrow::kUnknownNullCount;
     arrays.push_back(arrow::MakeArray(data));
   }
-
-  return arrow::RecordBatch::Make(schema, written, std::move(arrays));
+  return arrow::RecordBatch::Make(schema, rows, std::move(arrays));
 }
 
 } // namespace
@@ -380,7 +477,7 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 CudaDevice::run(StringRef kernel, const arrow::RecordBatch &chunk,
                 const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-                LaunchShape shape) {
+                LaunchShape shape, GroupShape groups) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
   CUfunction function = nullptr;
@@ -393,13 +490,28 @@ CudaDevice::run(StringRef kernel, const arrow::RecordBatch &chunk,
   ARROW_ASSIGN_OR_RAISE(DeviceTable inputs, inputsToDevice(chunk));
   ARROW_ASSIGN_OR_RAISE(LaunchOutputs outputs, allocateOutputs(*outputSchema, outputCapacity));
 
+  DeviceGroupTable table;
+  if (groups.groups()) {
+    ARROW_ASSIGN_OR_RAISE(table,
+                          groupTableToDevice(*outputSchema, outputs, groups, outputCapacity));
+  }
+
   ARROW_ASSIGN_OR_RAISE(int64_t written,
                         launch(function, chunk.num_rows(), inputs, outputs.device, shape));
-  if (written > outputCapacity)
+  if (!groups.groups() && written > outputCapacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          outputCapacity);
 
-  return outputsToHost(outputs, written, outputSchema);
+  ARROW_RETURN_NOT_OK(outputsToHost(outputs));
+
+  // A unit that groups leaves each group where its keys hashed to and says
+  // nothing about how many it met: the table is what answers that, and
+  // only once it is back here.
+  if (groups.groups()) {
+    ARROW_ASSIGN_OR_RAISE(written, compactGroups(outputs, table, groups));
+  }
+
+  return toRecordBatch(outputs, written, outputSchema);
 }
 
 #endif // MELD_ENABLE_CUDA

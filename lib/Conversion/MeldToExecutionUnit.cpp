@@ -1688,17 +1688,15 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   }
 
   if (aggregateOp_) {
-    if (grouped()) {
-      // The table is sparse and the rows it answers with have to be next
-      // to each other, so the runtime squeezes the slots it used down to
-      // the front and says how many there were.
-      Type i64 = builder_.getI64Type();
-      LLVM::LLVMFuncOp compact = runtimeFunction(
-          "meld_group_compact", i64, {LLVM::LLVMPointerType::get(builder_.getContext())});
-      auto callOp = builder_.create<LLVM::CallOp>(loc_, compact, ValueRange{groupTable_});
-      builder_.create<LLVM::StoreOp>(loc_, callOp.getResult(), outputRowsPointer_);
+    // A unit that groups leaves its table as it stands, and says nothing
+    // about how many rows it answers with. Squeezing the groups down to
+    // the front of the columns is one pass over the whole table that has
+    // to happen exactly once per run of the unit, which is not what the
+    // body of a unit is: a kernel's every lane runs it, and a CPU thread
+    // runs it once per chunk. So the runtime is called around the unit
+    // rather than from inside it.
+    if (grouped())
       return success();
-    }
 
     if (!onGpu()) {
       storeAggregate(forOp.getResults());

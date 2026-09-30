@@ -16,7 +16,6 @@ namespace {
 
 const RuntimeSymbol symbols[] = {
     {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
-    {"meld_group_compact", reinterpret_cast<void *>(&meld_group_compact)},
 };
 
 } // namespace

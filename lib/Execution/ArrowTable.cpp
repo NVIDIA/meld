@@ -183,3 +183,24 @@ arrow::Status mlir::meld::writeTable(StringRef path, const arrow::Table &table) 
   ARROW_RETURN_NOT_OK(writer->Close());
   return file->Close();
 }
+
+std::optional<int32_t> mlir::meld::valueBytesOf(const arrow::DataType &type) {
+  switch (type.id()) {
+  case arrow::Type::BOOL:
+    return 0;
+  case arrow::Type::INT8:
+    return 1;
+  case arrow::Type::INT16:
+    return 2;
+  case arrow::Type::INT32:
+  case arrow::Type::DATE32:
+  case arrow::Type::FLOAT:
+    return 4;
+  case arrow::Type::INT64:
+  case arrow::Type::TIMESTAMP:
+  case arrow::Type::DOUBLE:
+    return 8;
+  default:
+    return std::nullopt;
+  }
+}
