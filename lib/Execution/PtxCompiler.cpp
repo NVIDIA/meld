@@ -12,14 +12,9 @@
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
+#include "meld/Execution/CompilationPipeline.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 
-#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
-#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
-#include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
-#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
-#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -35,7 +30,6 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
-#include "mlir/Transforms/Passes.h"
 
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -81,19 +75,10 @@ void mlir::meld::registerPtxDialects(DialectRegistry &registry) {
 FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef architecture,
                                                 unsigned optimise) {
   // The same conversions as the CPU runs, over a body that differs only in
-  // where a lane's rows come from. What is added is the step that turns
-  // the NVVM operations the lowering left into the intrinsics LLVM knows.
+  // where a lane's rows come from. The NVVM operations the lowering leaves
+  // pass through them untouched, to be translated further down.
   PassManager passManager(module.getContext());
-  passManager.addPass(createConvertMeldToExecutionUnitPass(UnitTarget::Gpu));
-  passManager.addPass(createInlinerPass());
-  passManager.addPass(createCanonicalizerPass());
-  passManager.addPass(createCSEPass());
-  passManager.addPass(createSCFToControlFlowPass());
-  passManager.addPass(createConvertIndexToLLVMPass());
-  passManager.addPass(createArithToLLVMConversionPass());
-  passManager.addPass(createConvertControlFlowToLLVMPass());
-  passManager.addPass(createConvertFuncToLLVMPass());
-  passManager.addPass(createReconcileUnrealizedCastsPass());
+  buildCompilationPipeline(passManager, UnitTarget::Gpu);
   if (failed(passManager.run(module)))
     return failure();
 

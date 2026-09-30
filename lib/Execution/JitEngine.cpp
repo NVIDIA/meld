@@ -8,16 +8,10 @@
 
 #include "meld/Execution/JitEngine.h"
 
-#include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
+#include "meld/Execution/CompilationPipeline.h"
 #include "meld/Runtime/RuntimeSymbols.h"
 
-#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
-#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
-#include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
-#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
-#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -31,7 +25,6 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
-#include "mlir/Transforms/Passes.h"
 
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/Mangling.h"
@@ -60,21 +53,8 @@ JitEngine::JitEngine(std::unique_ptr<ExecutionEngine> engine) : engine(std::move
 JitEngine::~JitEngine() = default;
 
 FailureOr<std::unique_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsigned optimise) {
-  // Meld's own lowering leaves a mixture of arith, scf and llvm, which the
-  // standard conversions finish. Nothing here is specific to Meld, which is
-  // the point: the units are ordinary code by the time LLVM sees them.
   PassManager passManager(module.getContext());
-  passManager.addPass(createConvertMeldToExecutionUnitPass());
-  passManager.addPass(createInlinerPass());
-  passManager.addPass(createCanonicalizerPass());
-  passManager.addPass(createCSEPass());
-  passManager.addPass(createSCFToControlFlowPass());
-  passManager.addPass(createConvertIndexToLLVMPass());
-  passManager.addPass(createArithToLLVMConversionPass());
-  passManager.addPass(createConvertControlFlowToLLVMPass());
-  passManager.addPass(createConvertFuncToLLVMPass());
-  passManager.addPass(createReconcileUnrealizedCastsPass());
-
+  buildCompilationPipeline(passManager, UnitTarget::Cpu);
   if (failed(passManager.run(module)))
     return failure();
 

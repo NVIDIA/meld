@@ -1,0 +1,32 @@
+//===- CompilationPipeline.h - Lowering a plan to LLVM ---------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// What both compilers run before they part ways. A plan becomes the same
+// LLVM dialect module whether ORC or the NVPTX backend is to take it, so
+// the passes that get it there are described once.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_EXECUTION_COMPILATIONPIPELINE_H
+#define MELD_EXECUTION_COMPILATIONPIPELINE_H
+
+#include "meld/Conversion/MeldToExecutionUnit.h"
+
+namespace mlir {
+class OpPassManager;
+
+namespace meld {
+
+/// Adds to `passManager` the passes that turn the plans in a module into
+/// execution units in the LLVM dialect, ready to be translated to LLVM IR.
+void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target);
+
+} // namespace meld
+} // namespace mlir
+
+#endif // MELD_EXECUTION_COMPILATIONPIPELINE_H
