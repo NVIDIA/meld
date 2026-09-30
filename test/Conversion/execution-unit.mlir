@@ -5,15 +5,16 @@
 // the loop bounds.
 
 // A column that admits no NULL is a load and nothing more: no validity
-// pointer is read, and there is no second result to carry a flag in. One
-// function reads every i64 column of every unit, the column it reads being
-// an argument like the row; writing one is the mirror of it.
+// pointer is read, and there is no second result to carry a flag in, so
+// reading the field is reading the payload and the two are one function.
+// One function reads every i64 column of every unit, the column it reads
+// being an argument like the row; writing one is the mirror of it.
 // CHECK-LABEL: func.func private @meld_store_field_i64
 // CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index, %[[STORED:[^:]*]]: i64)
 // CHECK: %[[SLOT:.*]] = llvm.getelementptr %{{.*}} -> !llvm.ptr, i64
 // CHECK: llvm.store %[[STORED]], %[[SLOT]]
 
-// CHECK-LABEL: func.func private @meld_load_field_i64
+// CHECK-LABEL: func.func private @meld_load_payload_i64
 // CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index) -> i64
 // CHECK: %[[VALUES:.*]] = llvm.load
 // CHECK: %[[ELEMENT:.*]] = llvm.getelementptr %[[VALUES]]
@@ -35,7 +36,7 @@
 // CHECK: %[[COUNT:.*]] = scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]]
 // CHECK-SAME: step %[[STEP]] iter_args(%[[POS:.*]] = %{{.*}}) -> (index)
 
-// CHECK: %[[VALUE:.*]] = func.call @meld_load_field_i64(%[[IN]], %{{.*}}, %[[ROW]])
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[IN]], %{{.*}}, %[[ROW]])
 
 // Nothing filters, so the row is stored where the loop says, with no
 // condition around it.

@@ -8,7 +8,7 @@
 // the key is a word, what it means is gone.
 
 // CHECK-LABEL: func.func @meld_unit_0(
-// CHECK: %[[KEY:.*]] = func.call @meld_load_field_f64(
+// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_f64(
 // CHECK: %[[IS_NAN:.*]] = arith.cmpf uno, %[[KEY]], %[[KEY]] : f64
 // CHECK: %[[QUIET:.*]] = arith.constant 0x7FF8000000000000 : f64
 // CHECK: %[[SIGNLESS:.*]] = arith.addf %[[KEY]], %{{.*}} : f64

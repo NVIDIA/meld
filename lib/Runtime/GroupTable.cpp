@@ -108,26 +108,32 @@ bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, 
 
 /// Makes `slot` the group's. Its keys are written once, and they are what
 /// the next row of the group finds and what the scan-out answers with. Its
-/// running totals need no writing: the buffers arrived zeroed, and zero
-/// with the validity bit clear is where every measure starts.
-void claimSlot(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, uint64_t nulls) {
+/// measures start at the identity of their aggregate, with the validity
+/// bits the buffers arrived with, which are clear and say no value has
+/// been seen yet.
+void claimSlot(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, uint64_t nulls,
+               const uint64_t *measures) {
   for (int32_t key = 0; key < table.keyCount; ++key) {
     const MeldColumn &column = table.columns[key];
     writeWord(column, slot, keys[key]);
     if (column.validity != nullptr)
       setBitTo(column.validity, slot, !nullAt(nulls, key));
   }
+  for (int32_t column = table.keyCount; column < table.columnCount; ++column)
+    writeWord(table.columns[column], slot, measures[column - table.keyCount]);
+
   setBitTo(table.occupancy, slot, true);
 }
 
-int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t nulls) {
+int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t nulls,
+                const uint64_t *measures) {
   // Linear probing: from where the hash lands, walk on while the slots are
   // taken by other groups. The walk ends because the table has room for
   // more slots than the chunk has rows, so some slot is always free.
   int64_t mask = table.slots - 1;
   for (int64_t slot = hashSlot(table, keys);; slot = (slot + 1) & mask) {
     if (!bitAt(table.occupancy, slot)) {
-      claimSlot(table, slot, keys, nulls);
+      claimSlot(table, slot, keys, nulls, measures);
       return slot;
     }
     if (keysMatch(table, slot, keys, nulls))
@@ -141,7 +147,8 @@ int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t null
 // What the generated code calls
 //===----------------------------------------------------------------------===//
 
-int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls) {
+int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls,
+                        const uint64_t *measureWords) {
   // Beside a NULL is whatever the row happened to hold, which is not the
   // same thing beside every NULL, so the word is dropped and the flag
   // alone tells the group. It shares a word with a zero key, which costs a
@@ -150,7 +157,7 @@ int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, u
   for (int32_t key = 0; key < table->keyCount; ++key)
     keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
 
-  return slotFor(*table, keys, keyNulls);
+  return slotFor(*table, keys, keyNulls, measureWords);
 }
 
 int64_t meld_group_compact(const MeldGroupTable *table) {

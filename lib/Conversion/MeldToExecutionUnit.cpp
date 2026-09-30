@@ -49,6 +49,7 @@ constexpr StringLiteral bitLoaderName = "meld_load_bit";
 constexpr StringLiteral bitStorerName = "meld_store_bit";
 constexpr StringLiteral rowClaimerName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
+constexpr StringLiteral payloadLoaderPrefix = "meld_load_payload_";
 constexpr StringLiteral fieldLoaderPrefix = "meld_load_field_";
 constexpr StringLiteral fieldStorerPrefix = "meld_store_field_";
 
@@ -175,8 +176,16 @@ private:
   /// Where column `column`'s `which` pointer sits in that array.
   Value bufferSlot(Value column, int64_t which);
 
+  /// The value of a field, without asking whether it is NULL. A running
+  /// total read back out of the table wants this: whether the group has
+  /// seen a value decides what the answer is, not what to fold into.
+  Value loadPayload(Value table, Value column, Type payload, Value row);
+  func::FuncOp loadPayloadFunc(Type payload);
+
   /// Reads column `column` of `table` at `row`. One function serves every
   /// column of a type, so the name carries the type rather than the column.
+  /// A column admitting no NULL is read by the payload loader itself, that
+  /// being all there is to reading one.
   FieldValue loadField(Value table, int64_t column, Type fieldType, Value row);
   func::FuncOp loadFieldFunc(Type fieldType);
 
@@ -270,6 +279,15 @@ private:
 
   SmallVector<Value> initialAccumulators();
 
+  /// What an aggregate answers over no rows at all, as a value rather than
+  /// as the absence of one: zero for a sum or a count, and for a least or
+  /// a greatest the far end of the type, which any value it meets beats.
+  Value identityOf(const Accumulator &accumulator);
+
+  /// Whether a row is one this measure counts, which every row is except a
+  /// NULL where a value was wanted.
+  Value measureCounts(const Accumulator &accumulator, FieldValue value);
+
   /// Evaluates the measures region over `row` and returns what each
   /// measure is to accumulate, in the order of `accumulators_`. A measure
   /// over nothing at all, which is `count()`, has no value here.
@@ -336,10 +354,13 @@ private:
   unsigned groupKeys_ = 0;
 
   /// What the runtime is handed to find a row's slot in the table a
-  /// grouped aggregation builds in the output buffers, and the keys it is
-  /// handed one row at a time in.
+  /// grouped aggregation builds in the output buffers: the table itself,
+  /// the keys it is handed one row at a time in, and what a measure of a
+  /// group nothing has been folded into yet holds, which is written once
+  /// and read at every claim.
   Value groupTable_;
   Value keyWords_;
+  Value measureIdentities_;
 };
 
 //===----------------------------------------------------------------------===//
@@ -630,43 +651,29 @@ Value UnitEmitter::bufferSlot(Value column, int64_t which) {
   return builder_.create<arith::AddIOp>(loc_, slot, constantIndex(which));
 }
 
-FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, Value row) {
-  auto callOp = builder_.create<func::CallOp>(loc_, loadFieldFunc(fieldType),
-                                              ValueRange{table, constantIndex(column), row});
-  Value isNull = isa<NullableType>(fieldType) ? callOp.getResult(1) : Value();
-  return FieldValue{callOp.getResult(0), isNull};
+Value UnitEmitter::loadPayload(Value table, Value column, Type payload, Value row) {
+  auto callOp =
+      builder_.create<func::CallOp>(loc_, loadPayloadFunc(payload), ValueRange{table, column, row});
+  return callOp.getResult(0);
 }
 
-// Resulting function signature, the second result there only for a field
-// that admits NULL:
-//   @meld_load_field_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> (i64, i1)
-func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
-  Type payload = payloadType(fieldType);
-  bool nullable = isa<NullableType>(fieldType);
-
-  // A date and an i32 are the same load, so they are the same function: the
-  // name says what is read, not what the plan called it.
-  std::string name = fieldLoaderPrefix.str();
-  if (nullable)
-    name += "nullable_";
+// Resulting function signature:
+//   @meld_load_payload_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> i64
+func::FuncOp UnitEmitter::loadPayloadFunc(Type payload) {
+  std::string name = payloadLoaderPrefix.str();
   llvm::raw_string_ostream(name) << payload;
 
   if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
     return existing;
 
   MLIRContext *context = builder_.getContext();
-  Type i1 = builder_.getI1Type();
   Type indexType = builder_.getIndexType();
   Type pointer = LLVM::LLVMPointerType::get(context);
-
-  SmallVector<Type> results{payload};
-  if (nullable)
-    results.push_back(i1);
 
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
   Location loc = UnknownLoc::get(context);
   auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType}, results));
+      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType}, {payload}));
   funcOp.setPrivate();
   Block *entry = funcOp.addEntryBlock();
 
@@ -687,11 +694,55 @@ func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
         builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
     loaded = builder_.create<LLVM::LoadOp>(loc_, payload, element);
   }
+  builder_.create<func::ReturnOp>(loc_, loaded);
+  return funcOp;
+}
 
-  if (!nullable) {
-    builder_.create<func::ReturnOp>(loc_, loaded);
-    return funcOp;
-  }
+FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, Value row) {
+  auto callOp = builder_.create<func::CallOp>(loc_, loadFieldFunc(fieldType),
+                                              ValueRange{table, constantIndex(column), row});
+  Value isNull = isa<NullableType>(fieldType) ? callOp.getResult(1) : Value();
+  return FieldValue{callOp.getResult(0), isNull};
+}
+
+// Resulting function signature:
+//   @meld_load_field_nullable_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> (i64, i1)
+func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
+  Type payload = payloadType(fieldType);
+
+  // Consulting the validity bitmap is the whole of what this adds, so a
+  // column with no bitmap to consult is the payload loader itself.
+  if (!isa<NullableType>(fieldType))
+    return loadPayloadFunc(payload);
+
+  // A date and an i32 are the same load, so they are the same function: the
+  // name says what is read, not what the plan called it.
+  std::string name = fieldLoaderPrefix.str() + "nullable_";
+  llvm::raw_string_ostream(name) << payload;
+
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType}, {payload, i1}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value table = entry->getArgument(0);
+  Value column = entry->getArgument(1);
+  Value row = entry->getArgument(2);
+  Value loaded = loadPayload(table, column, payload, row);
 
   // Arrow leaves out a validity bitmap whose every bit is set, and the
   // runtime passes a null pointer in its place. Nothing is NULL then.
@@ -1297,13 +1348,36 @@ SmallVector<Value> UnitEmitter::initialAccumulators() {
   return initial;
 }
 
-SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, ValueRange state,
-                                                FieldValue value) {
+Value UnitEmitter::identityOf(const Accumulator &accumulator) {
+  Type payload = accumulator.payload;
+  bool wantLeast = accumulator.kind == AggregateKind::Min;
+
+  if (auto floatType = dyn_cast<FloatType>(payload)) {
+    if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
+      return zeroOf(payload);
+    return builder_.create<arith::ConstantFloatOp>(
+        loc_, floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast));
+  }
+
+  auto intType = cast<IntegerType>(payload);
+  if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
+    return zeroOf(payload);
+  APInt far = wantLeast ? APInt::getSignedMaxValue(intType.getWidth())
+                        : APInt::getSignedMinValue(intType.getWidth());
+  return builder_.create<arith::ConstantOp>(loc_, intType, builder_.getIntegerAttr(intType, far));
+}
+
+Value UnitEmitter::measureCounts(const Accumulator &accumulator, FieldValue value) {
   // A NULL is not a value, so it changes nothing: not the running value, and
   // not whether one has been seen.
-  Value counts = accumulator.hasArgument
-                     ? (value.nullable() ? negate(value.isNull) : constantTrue())
-                     : constantTrue();
+  if (!accumulator.hasArgument || !value.nullable())
+    return constantTrue();
+  return negate(value.isNull);
+}
+
+SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, ValueRange state,
+                                                FieldValue value) {
+  Value counts = measureCounts(accumulator, value);
 
   Value running = state[0];
   Value seen = accumulator.tracksSeen() ? state[1] : Value();
@@ -1430,7 +1504,9 @@ LLVM::LLVMFuncOp UnitEmitter::runtimeFunction(StringRef name, Type result,
 }
 
 Value UnitEmitter::keyBuffer(size_t words) {
-  Value count = constantI64(static_cast<int64_t>(words));
+  // Never nothing: an aggregation with no measures still hands the call a
+  // pointer, and a buffer of no words is one nothing is read through.
+  Value count = constantI64(std::max<int64_t>(static_cast<int64_t>(words), 1));
   return builder_.create<LLVM::AllocaOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
                                          builder_.getI64Type(), count);
 }
@@ -1502,31 +1578,38 @@ LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
   // them are NULL.
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
   Type i64 = builder_.getI64Type();
-  LLVM::LLVMFuncOp find = runtimeFunction("meld_group_slot", i64, {pointer, pointer, i64});
+  LLVM::LLVMFuncOp find = runtimeFunction("meld_group_slot", i64, {pointer, pointer, i64, pointer});
 
   Value keyNulls = packWords(keyWords_, *keys);
-  auto callOp =
-      builder_.create<LLVM::CallOp>(loc_, find, ValueRange{groupTable_, keyWords_, keyNulls});
+  auto callOp = builder_.create<LLVM::CallOp>(
+      loc_, find, ValueRange{groupTable_, keyWords_, keyNulls, measureIdentities_});
   Value slot =
       builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), callOp.getResult());
 
   // Folding a row into the group is arithmetic on a typed value, and the
   // unit has both the value and the type, so it stays here. A running
   // total is already in the shape it will be answered in: the fold reads
-  // the group's column back, folds, and writes it where it was. The flag
-  // saying the measure has seen a row is the column's validity bit, which
-  // is the same thing said in the place the answer wants it.
+  // the group's column back, folds, and writes it where it was.
+  //
+  // It needs no flag saying whether the measure has seen a value, because
+  // the slot started at the aggregate's identity and folding into an
+  // identity gives the value back. The answer still needs the flag, and
+  // it is the column's validity bit: a bit of the bitmap is only ever set
+  // into, so writing "this row counted" at every row leaves behind
+  // whether any row did.
   for (auto [measure, accumulator] : llvm::enumerate(accumulators_)) {
     unsigned column = groupKeys_ + measure;
     Type fieldType = outputFieldTypes_[column];
-    FieldValue running = loadField(outputTable_, column, fieldType, slot);
+    FieldValue argument = (*arguments)[measure];
 
-    SmallVector<Value> state{running.payload};
+    SmallVector<Value> state{
+        loadPayload(outputTable_, constantIndex(column), payloadType(fieldType), slot)};
     if (accumulator.tracksSeen())
-      state.push_back(negate(running.isNull));
+      state.push_back(constantTrue());
 
-    SmallVector<Value> folded = foldAccumulator(accumulator, state, (*arguments)[measure]);
-    storeField(outputTable_, column, fieldType, slot, finishAccumulator(accumulator, folded));
+    SmallVector<Value> folded = foldAccumulator(accumulator, state, argument);
+    storeField(outputTable_, column, fieldType, slot,
+               FieldValue{folded[0], negate(measureCounts(accumulator, argument))});
   }
   return success();
 }
@@ -1560,6 +1643,14 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
         outputTable_, constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
                                     ExecutionUnitABI::groupTablePointerOffset));
     keyWords_ = keyBuffer(groupKeys_);
+
+    // Where every measure of a new group starts. It is the same at every
+    // row, so it is written once here and read by the claim below.
+    measureIdentities_ = keyBuffer(accumulators_.size());
+    packWords(measureIdentities_,
+              llvm::map_to_vector(accumulators_, [&](const Accumulator &accumulator) {
+                return FieldValue{identityOf(accumulator), Value()};
+              }));
   }
 
   auto [firstRow, rowStride] = threadRows(start, stride);

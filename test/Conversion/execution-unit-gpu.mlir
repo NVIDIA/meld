@@ -14,7 +14,7 @@
 // CHECK: %[[CLAIMED:.*]] = llvm.atomicrmw add %{{.*}}, %{{.*}} monotonic
 // CHECK: arith.index_cast %[[CLAIMED]] : i64 to index
 
-// CHECK-LABEL: func.func private @meld_load_field_i64
+// CHECK-LABEL: func.func private @meld_load_payload_i64
 
 // A lane is told where in the grid it is rather than which rows to run, and
 // works the rest out: it starts at its own index past `start` and steps by
@@ -45,7 +45,7 @@
 // running position for one of them to hold.
 // CHECK: scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]] step %[[STEP]] {
 
-// CHECK: %[[VALUE:.*]] = func.call @meld_load_field_i64(%[[IN]], %{{.*}}, %[[ROW]])
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[IN]], %{{.*}}, %[[ROW]])
 
 // The lane claims the row it is about to write.
 // CHECK: %[[POS:.*]] = func.call @meld_claim_row(%[[WRITTEN]])

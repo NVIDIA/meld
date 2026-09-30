@@ -8,7 +8,7 @@
 // it, in the column the answer comes out of.
 
 // CHECK: llvm.func @meld_group_compact(!llvm.ptr) -> i64
-// CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64) -> i64
+// CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
@@ -23,28 +23,40 @@
 // The keys are handed over in words, in an array per call and not per row.
 // CHECK: %[[KEYS:.*]] = llvm.alloca %c1_i64 x i64
 
+// A new group's measures start at the identity of their aggregate, which
+// is a value of a type and so is the unit's to say. It is the same at
+// every row, so it is written once, above the loop: zero for this sum and
+// zero for this count.
+// CHECK: %[[IDENTITIES:.*]] = llvm.alloca %c2_i64 x i64
+// CHECK: %[[ZERO_SUM:.*]] = arith.constant 0.000000e+00 : f64
+// CHECK: %[[ZERO_COUNT:.*]] = arith.constant 0 : i64
+// CHECK: %[[AT_SUM:.*]] = llvm.getelementptr %[[IDENTITIES]][%c0_i64{{[_0-9]*}}]
+// CHECK: %[[SUM_BITS:.*]] = arith.bitcast %[[ZERO_SUM]] : f64 to i64
+// CHECK: llvm.store %[[SUM_BITS]], %[[AT_SUM]] : i64, !llvm.ptr
+// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[IDENTITIES]][%c1_i64{{[_0-9]*}}]
+// CHECK: llvm.store %[[ZERO_COUNT]], %[[AT_COUNT]] : i64, !llvm.ptr
+
 // The loop carries nothing, unlike the one a global aggregation compiles
 // to: what has been worked out so far is in the table.
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
 
 // The key is an i64 already and goes in as it is, and no key here admits a
 // NULL, so the mask of them is the constant zero.
-// CHECK: %[[KEY:.*]] = func.call @meld_load_field_i64(
+// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(
 // CHECK: %[[NULLS:.*]] = arith.constant 0 : i64
 // CHECK: %[[AT_KEY:.*]] = llvm.getelementptr %[[KEYS]][%c0_i64{{[_0-9]*}}]
 // CHECK: llvm.store %[[KEY]], %[[AT_KEY]] : i64, !llvm.ptr
-// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]])
+// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
 // The running total is read out of the group's slot, folded and written
 // back where it was, so it is in the shape it will be answered in the
-// whole time. A NULL is not a value and changes neither it nor the
-// validity bit, which is where the flag saying a value has been seen is
-// kept.
-// CHECK: %[[TOTAL:.*]]:2 = func.call @meld_load_field_nullable_f64(%[[OUT]],
-// CHECK: %[[SUM:.*]] = arith.addf %[[TOTAL]]#0
-// CHECK: arith.select %[[NOT_NULL:[^,]*]], %[[SUM]], %[[TOTAL]]#0
-// CHECK: arith.ori %{{.*}}, %[[NOT_NULL]]
+// whole time. A NULL is not a value and changes it not at all. Nothing
+// reads the validity bit: the slot started at the identity, so there is
+// no first value to tell from the rest.
+// CHECK: %[[TOTAL:.*]] = func.call @meld_load_payload_f64(%[[OUT]], %{{.*}}, %[[SLOT]])
+// CHECK: %[[SUM:.*]] = arith.addf %[[TOTAL]]
+// CHECK: arith.select %{{.*}}, %[[SUM]], %[[TOTAL]]
 
 // The table is sparse and the rows come out of the front of the buffers,
 // so the runtime squeezes the slots it used down and says how many.

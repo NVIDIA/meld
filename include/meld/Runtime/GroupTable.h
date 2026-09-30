@@ -80,8 +80,15 @@ extern "C" {
 
 /// The slot holding the group `keyWords` names, claiming a free one for it
 /// if the table does not have it yet. A claimed slot has its keys written
-/// and nothing else: a measure starts at the zero the buffers arrived
-/// holding, with its validity bit clear.
+/// and its measures started at `measureWords`, one word per measure column
+/// in the order the columns come in, with their validity bits left clear:
+/// a measure that goes on to see no value at all is NULL, whatever it was
+/// started at.
+///
+/// Starting them is the runtime's rather than the unit's because it has to
+/// happen while the slot is still the claimer's alone. What to start them
+/// at is the unit's to say: it is the identity of the aggregate, which is
+/// a value of a type, and only the unit knows the type.
 ///
 /// A key arrives as the low bits of its value and nothing else, and
 /// `keyNulls` says which of them are NULL, one bit each, low bit first. The
@@ -89,7 +96,8 @@ extern "C" {
 /// arrive, so two keys that are to count as one value have to arrive
 /// spelled the same way — which is what the unit canonicalising a float
 /// key is for.
-int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls);
+int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls,
+                        const uint64_t *measureWords);
 
 /// Moves the slots that hold a group down to the front of the columns and
 /// answers with how many there were. A table is sparse by construction and

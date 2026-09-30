@@ -1,0 +1,89 @@
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   --chunk-rows 2 --jobs 4 | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s
+
+// The least and the greatest of each group, which is where a group's
+// starting value can be seen: a group starts at the far end of the type
+// so that the first value it meets beats it, and a group that meets no
+// value at all has to answer NULL rather than that far end.
+//
+//   flag status  quantity        partkey
+//      0      0  10 -4 20        7 3 11
+//      0      1  7 7             2 2
+//      1      0  NULL NULL       5 9
+//      1      1  -9 -3           -6 -2
+//
+// Two of these would pass with a group starting at zero and are here
+// because they would not pass with anything else: the group of flag 1 and
+// status 1, every value of which is below zero, and the group of flag 1
+// and status 0, which has no quantity at all.
+
+// CHECK: cheapest: double
+// CHECK: dearest: double
+// CHECK: smallest_part: int32
+// CHECK: largest_part: int32
+
+// CHECK:      cheapest:
+// CHECK:      -4,
+// CHECK-NEXT: 7,
+// CHECK-NEXT: null,
+// CHECK-NEXT: -9
+
+// CHECK:      dearest:
+// CHECK:      20,
+// CHECK-NEXT: 7,
+// CHECK-NEXT: null,
+// CHECK-NEXT: -3
+
+// A part number is there on every row, so these answer for every group,
+// including the one whose quantities are all missing.
+// CHECK:      smallest_part:
+// CHECK:      3,
+// CHECK-NEXT: 2,
+// CHECK-NEXT: 5,
+// CHECK-NEXT: -6
+
+// CHECK:      largest_part:
+// CHECK:      11,
+// CHECK-NEXT: 2,
+// CHECK-NEXT: 9,
+// CHECK-NEXT: -2
+
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @min_price in @arithmetic "min:fp64"
+  meld.function @max_price in @arithmetic "max:fp64"
+  meld.function @min_part in @arithmetic "min:i32"
+  meld.function @max_part in @arithmetic "max:i32"
+
+  meld.root names ["flag", "status", "cheapest", "dearest",
+                   "smallest_part", "largest_part"] {
+    %lineitem = meld.named_table ["tpch", "lineitem"]
+        columns ["l_returnflag", "l_linestatus", "l_quantity", "l_partkey"]
+        : !meld.relation<i8, i8, !meld.nullable<f64>, i32>
+
+    %grouped = meld.aggregate %lineitem keys {
+    ^bb0(%flag: i8, %status: i8, %quantity: !meld.nullable<f64>, %part: i32):
+      meld.yield %flag, %status : i8, i8
+    } measures {
+    ^bb0(%flag: i8, %status: i8, %quantity: !meld.nullable<f64>, %part: i32):
+      %cheapest = meld.measure all @min_price(%quantity)
+          : (!meld.nullable<f64>) -> !meld.nullable<f64>
+      %dearest = meld.measure all @max_price(%quantity)
+          : (!meld.nullable<f64>) -> !meld.nullable<f64>
+      %smallest = meld.measure all @min_part(%part) : (i32) -> !meld.nullable<i32>
+      %largest = meld.measure all @max_part(%part) : (i32) -> !meld.nullable<i32>
+      meld.yield %cheapest, %dearest, %smallest, %largest
+          : !meld.nullable<f64>, !meld.nullable<f64>, !meld.nullable<i32>,
+            !meld.nullable<i32>
+    } : !meld.relation<i8, i8, !meld.nullable<f64>, !meld.nullable<f64>,
+                       !meld.nullable<i32>, !meld.nullable<i32>>
+
+    meld.yield %grouped
+        : !meld.relation<i8, i8, !meld.nullable<f64>, !meld.nullable<f64>,
+                         !meld.nullable<i32>, !meld.nullable<i32>>
+  }
+}

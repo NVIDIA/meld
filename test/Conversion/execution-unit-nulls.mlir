@@ -40,10 +40,12 @@
 // CHECK: return %[[BIT]]
 
 // Reading the column is one function too, and a nullable one answers with
-// both halves of the field at once.
+// both halves of the field at once: the payload from the function that
+// reads a column of this type whether or not it admits NULL, and the flag
+// from the validity bitmap beside it.
 // CHECK-LABEL: func.func private @meld_load_field_nullable_i1
 // CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index) -> (i1, i1)
-// CHECK: %[[PAYLOAD:.*]] = call @meld_load_bit
+// CHECK: %[[PAYLOAD:.*]] = call @meld_load_payload_i1
 // CHECK: %[[NONE:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK: %[[ABSENT:.*]] = llvm.icmp "eq" %{{.*}}, %[[NONE]]
 // CHECK: %[[IS_NULL:.*]] = scf.if %[[ABSENT]] -> (i1) {
@@ -77,6 +79,7 @@
 // what says they still do.
 // INLINED-NOT: meld_load_bit
 // INLINED-NOT: meld_store_bit
+// INLINED-NOT: meld_load_payload
 // INLINED-NOT: meld_load_field
 // INLINED-NOT: meld_store_field
 // INLINED-LABEL: func.func @meld_unit_0
