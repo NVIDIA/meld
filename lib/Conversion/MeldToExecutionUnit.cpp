@@ -172,6 +172,11 @@ private:
   Value constantTrue();
   Value constantFalse();
   Value zeroOf(Type type);
+
+  /// The value one of an integer `type`: the row a count adds, and the
+  /// lone bit a mask is shifted from.
+  Value oneOf(Type type);
+
   Value negate(Value condition);
 
   /// A row or byte number as an address computation takes it. Rows are
@@ -461,6 +466,8 @@ Value UnitEmitter::zeroOf(Type type) {
   return constantOf(builder_.getIntegerAttr(type, 0));
 }
 
+Value UnitEmitter::oneOf(Type type) { return constantOf(builder_.getIntegerAttr(type, 1)); }
+
 Value UnitEmitter::negate(Value condition) {
   return builder_.create<arith::XOrIOp>(loc_, condition, constantTrue());
 }
@@ -651,10 +658,8 @@ func::FuncOp UnitEmitter::storeBitFunc() {
 
     Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(31));
     Value shift = builder_.create<arith::IndexCastOp>(loc_, i32, bitIndex);
-    Value mask = builder_.create<arith::ShLIOp>(
-        loc_, builder_.create<arith::ConstantIntOp>(loc_, i32, 1), shift);
-    Value bits = builder_.create<arith::SelectOp>(
-        loc_, value, mask, builder_.create<arith::ConstantIntOp>(loc_, i32, 0));
+    Value mask = builder_.create<arith::ShLIOp>(loc_, oneOf(i32), shift);
+    Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, zeroOf(i32));
 
     builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
                                        LLVM::AtomicOrdering::monotonic);
@@ -668,10 +673,8 @@ func::FuncOp UnitEmitter::storeBitFunc() {
 
   Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
   Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
-  Value mask = builder_.create<arith::ShLIOp>(
-      loc_, builder_.create<arith::ConstantIntOp>(loc_, i8, 1), shift);
-  Value bits = builder_.create<arith::SelectOp>(loc_, value, mask,
-                                                builder_.create<arith::ConstantIntOp>(loc_, i8, 0));
+  Value mask = builder_.create<arith::ShLIOp>(loc_, oneOf(i8), shift);
+  Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, zeroOf(i8));
   builder_.create<LLVM::StoreOp>(loc_, builder_.create<arith::OrIOp>(loc_, byte, bits),
                                  bytePointer);
   builder_.create<func::ReturnOp>(loc_);
@@ -1168,10 +1171,8 @@ FailureOr<FieldValue> UnitEmitter::emitIfThen(IfThenOp ifThenOp) {
 }
 
 FailureOr<FieldValue> UnitEmitter::emitOp(Operation *op) {
-  if (auto literalOp = dyn_cast<LiteralOp>(op)) {
-    auto value = cast<TypedAttr>(literalOp.getValue());
-    return FieldValue{builder_.create<arith::ConstantOp>(loc_, value.getType(), value), Value()};
-  }
+  if (auto literalOp = dyn_cast<LiteralOp>(op))
+    return FieldValue{constantOf(cast<TypedAttr>(literalOp.getValue())), Value()};
 
   if (auto nullOp = dyn_cast<NullOp>(op))
     return FieldValue{zeroOf(payloadType(nullOp.getResult().getType())), constantTrue()};
@@ -1408,8 +1409,8 @@ Value UnitEmitter::identityOf(const Accumulator &accumulator) {
   if (auto floatType = dyn_cast<FloatType>(payload)) {
     if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
       return zeroOf(payload);
-    return builder_.create<arith::ConstantFloatOp>(
-        loc_, floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast));
+    return constantOf(builder_.getFloatAttr(
+        floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast)));
   }
 
   auto intType = cast<IntegerType>(payload);
@@ -1417,7 +1418,7 @@ Value UnitEmitter::identityOf(const Accumulator &accumulator) {
     return zeroOf(payload);
   APInt far = wantLeast ? APInt::getSignedMaxValue(intType.getWidth())
                         : APInt::getSignedMinValue(intType.getWidth());
-  return builder_.create<arith::ConstantOp>(loc_, intType, builder_.getIntegerAttr(intType, far));
+  return constantOf(builder_.getIntegerAttr(intType, far));
 }
 
 Value UnitEmitter::measureCounts(const Accumulator &accumulator, FieldValue value) {
@@ -1501,11 +1502,9 @@ func::FuncOp UnitEmitter::foldAccumulatorFunc(const Accumulator &accumulator) {
                     ? builder_.create<arith::AddFOp>(loc_, running, value).getResult()
                     : builder_.create<arith::AddIOp>(loc_, running, value).getResult();
     break;
-  case AggregateKind::Count: {
-    Value one = builder_.create<arith::ConstantIntOp>(loc_, payload, 1);
-    candidate = builder_.create<arith::AddIOp>(loc_, running, one);
+  case AggregateKind::Count:
+    candidate = builder_.create<arith::AddIOp>(loc_, running, oneOf(payload));
     break;
-  }
   case AggregateKind::Min:
   case AggregateKind::Max: {
     bool wantMin = accumulator.kind == AggregateKind::Min;
@@ -1638,8 +1637,8 @@ FieldValue UnitEmitter::canonicalKey(FieldValue key) {
   // as its bits, which is all the table compares.
   Value isNan =
       builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::UNO, key.payload, key.payload);
-  Value quietNan = builder_.create<arith::ConstantFloatOp>(
-      loc_, floatType, APFloat::getQNaN(floatType.getFloatSemantics()));
+  Value quietNan =
+      constantOf(builder_.getFloatAttr(floatType, APFloat::getQNaN(floatType.getFloatSemantics())));
   Value signless = builder_.create<arith::AddFOp>(loc_, key.payload, zeroOf(floatType));
   return FieldValue{builder_.create<arith::SelectOp>(loc_, isNan, quietNan, signless), key.isNull};
 }
@@ -1755,9 +1754,8 @@ void UnitEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned c
   // A count is the one measure with no value of its own to fold. What it
   // folds is one, at every row it counts, which the fold then treats as
   // any other contribution.
-  Value contribution = accumulator.kind == AggregateKind::Count
-                           ? builder_.create<arith::ConstantIntOp>(loc_, accumulator.payload, 1)
-                           : value.payload;
+  Value contribution =
+      accumulator.kind == AggregateKind::Count ? oneOf(accumulator.payload) : value.payload;
   bool nullable = isa<NullableType>(outputFieldTypes_[column]);
   builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
                                 ValueRange{outputTable_, constantIndex(column), slot, contribution,

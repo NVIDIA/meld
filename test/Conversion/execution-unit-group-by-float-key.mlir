@@ -8,10 +8,16 @@
 // the key is a word, what it means is gone.
 
 // CHECK-LABEL: func.func @meld_unit_0(
+
+// The zero a key is made signless by and the NaN every NaN is made to
+// stand for are constants, and a constant is made once at the top of the
+// unit and used from wherever it is wanted.
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f64
+// CHECK-DAG: %[[QUIET:.*]] = arith.constant 0x7FF8000000000000 : f64
+
 // CHECK: %[[KEY:.*]] = func.call @meld_load_payload_f64(
 // CHECK: %[[IS_NAN:.*]] = arith.cmpf uno, %[[KEY]], %[[KEY]] : f64
-// CHECK: %[[QUIET:.*]] = arith.constant 0x7FF8000000000000 : f64
-// CHECK: %[[SIGNLESS:.*]] = arith.addf %[[KEY]], %{{.*}} : f64
+// CHECK: %[[SIGNLESS:.*]] = arith.addf %[[KEY]], %[[ZERO]] : f64
 // CHECK: %[[CANONICAL:.*]] = arith.select %[[IS_NAN]], %[[QUIET]], %[[SIGNLESS]]
 // CHECK: %[[WORD:.*]] = arith.bitcast %[[CANONICAL]] : f64 to i64
 // CHECK: llvm.store %[[WORD]], %{{.*}} : i64, !llvm.ptr
