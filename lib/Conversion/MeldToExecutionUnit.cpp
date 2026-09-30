@@ -45,16 +45,16 @@ using namespace mlir::meld;
 
 namespace {
 
-constexpr StringLiteral bitLoaderName = "meld_load_bit";
-constexpr StringLiteral bitStorerName = "meld_store_bit";
-constexpr StringLiteral rowClaimerName = "meld_claim_row";
+constexpr StringLiteral loadBitName = "meld_load_bit";
+constexpr StringLiteral storeBitName = "meld_store_bit";
+constexpr StringLiteral claimRowName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
-constexpr StringLiteral payloadLoaderPrefix = "meld_load_payload_";
-constexpr StringLiteral fieldLoaderPrefix = "meld_load_field_";
-constexpr StringLiteral fieldStorerPrefix = "meld_store_field_";
-constexpr StringLiteral groupFolderPrefix = "meld_fold_group_";
-constexpr StringLiteral accumulatorFolderPrefix = "meld_fold_";
-constexpr StringLiteral wordPackerPrefix = "meld_pack_words";
+constexpr StringLiteral loadPayloadPrefix = "meld_load_payload_";
+constexpr StringLiteral loadFieldPrefix = "meld_load_field_";
+constexpr StringLiteral storeFieldPrefix = "meld_store_field_";
+constexpr StringLiteral foldGroupPrefix = "meld_fold_group_";
+constexpr StringLiteral foldPrefix = "meld_fold_";
+constexpr StringLiteral packWordsPrefix = "meld_pack_words";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -540,7 +540,7 @@ Value UnitEmitter::claimOutputRow() {
 
 // Resulting function signature: @meld_claim_row(%arg0: !llvm.ptr) -> index
 func::FuncOp UnitEmitter::claimOutputRowFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(rowClaimerName))
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(claimRowName))
     return existing;
 
   MLIRContext *context = builder_.getContext();
@@ -550,7 +550,7 @@ func::FuncOp UnitEmitter::claimOutputRowFunc() {
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
   Location loc = UnknownLoc::get(context);
   auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, rowClaimerName, moduleBuilder.getFunctionType({pointer}, {indexType}));
+      loc, claimRowName, moduleBuilder.getFunctionType({pointer}, {indexType}));
   funcOp.setPrivate();
   Block *entry = funcOp.addEntryBlock();
 
@@ -577,7 +577,7 @@ Value UnitEmitter::loadBit(Value bitmap, Value index) {
 
 // Resulting function signature: @meld_load_bit(%arg0: !llvm.ptr, %arg1: index) -> i1
 func::FuncOp UnitEmitter::loadBitFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(bitLoaderName))
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(loadBitName))
     return existing;
 
   MLIRContext *context = builder_.getContext();
@@ -588,7 +588,7 @@ func::FuncOp UnitEmitter::loadBitFunc() {
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
   Location loc = UnknownLoc::get(context);
   auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, bitLoaderName, moduleBuilder.getFunctionType({pointer, builder_.getIndexType()}, {i1}));
+      loc, loadBitName, moduleBuilder.getFunctionType({pointer, builder_.getIndexType()}, {i1}));
   funcOp.setPrivate();
   Block *entry = funcOp.addEntryBlock();
 
@@ -619,7 +619,7 @@ void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
 
 // Resulting function signature: @meld_store_bit(%arg0: !llvm.ptr, %arg1: index, %arg2: i1)
 func::FuncOp UnitEmitter::storeBitFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(bitStorerName))
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(storeBitName))
     return existing;
 
   MLIRContext *context = builder_.getContext();
@@ -630,8 +630,7 @@ func::FuncOp UnitEmitter::storeBitFunc() {
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
   Location loc = UnknownLoc::get(context);
   auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, bitStorerName,
-      moduleBuilder.getFunctionType({pointer, builder_.getIndexType(), i1}, {}));
+      loc, storeBitName, moduleBuilder.getFunctionType({pointer, builder_.getIndexType(), i1}, {}));
   funcOp.setPrivate();
   Block *entry = funcOp.addEntryBlock();
 
@@ -723,7 +722,7 @@ Value UnitEmitter::loadPayload(Value table, Value column, Type payload, Value ro
 // Resulting function signature:
 //   @meld_load_payload_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> i64
 func::FuncOp UnitEmitter::loadPayloadFunc(Type payload) {
-  std::string name = payloadLoaderPrefix.str();
+  std::string name = loadPayloadPrefix.str();
   llvm::raw_string_ostream(name) << payload;
 
   if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
@@ -777,7 +776,7 @@ func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
 
   // A date and an i32 are the same load, so they are the same function: the
   // name says what is read, not what the plan called it.
-  std::string name = fieldLoaderPrefix.str() + "nullable_";
+  std::string name = loadFieldPrefix.str() + "nullable_";
   llvm::raw_string_ostream(name) << payload;
 
   if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
@@ -842,7 +841,7 @@ func::FuncOp UnitEmitter::storeFieldFunc(Type fieldType) {
   Type payload = payloadType(fieldType);
   bool nullable = isa<NullableType>(fieldType);
 
-  std::string name = fieldStorerPrefix.str();
+  std::string name = storeFieldPrefix.str();
   if (nullable)
     name += "nullable_";
   llvm::raw_string_ostream(name) << payload;
@@ -1460,7 +1459,7 @@ func::FuncOp UnitEmitter::foldAccumulatorFunc(const Accumulator &accumulator) {
   Type payload = accumulator.payload;
   bool tracksSeen = accumulator.tracksSeen();
 
-  std::string name = accumulatorFolderPrefix.str();
+  std::string name = foldPrefix.str();
   name += aggregateKindName(accumulator.kind);
   name += "_";
   llvm::raw_string_ostream(name) << payload;
@@ -1684,7 +1683,7 @@ func::FuncOp UnitEmitter::packWordsFunc(ArrayRef<FieldValue> values) {
 
   // Which word a value goes in is where it stands among them, so the
   // types in order are the whole of what tells two packings apart.
-  std::string name = wordPackerPrefix.str();
+  std::string name = packWordsPrefix.str();
   llvm::raw_string_ostream nameStream(name);
   SmallVector<Type> argumentTypes{pointer};
   for (const FieldValue &value : values) {
@@ -1835,7 +1834,7 @@ func::FuncOp UnitEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator
   Type payload = accumulator.payload;
   LLVM::AtomicBinOp operation = atomicFold(accumulator);
 
-  std::string name = groupFolderPrefix.str() + LLVM::stringifyAtomicBinOp(operation).str() + "_";
+  std::string name = foldGroupPrefix.str() + LLVM::stringifyAtomicBinOp(operation).str() + "_";
   if (nullable)
     name += "nullable_";
   llvm::raw_string_ostream(name) << payload;
