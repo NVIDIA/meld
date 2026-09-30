@@ -502,7 +502,10 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
   using CType = typename ArrowType::c_type;
 
   std::vector<CType> running(groups.count, CType{});
-  std::vector<bool> seen(groups.count, false);
+  // A byte a group rather than a bit, because the flag is read and written
+  // a group at a time in no order, which a bitmap pays for in masking and
+  // in a read before every write.
+  std::vector<char> seen(groups.count, 0);
   for (auto [partial, rows] : llvm::zip_equal(partials, groups.chunkGroupRows)) {
     const auto &values =
         static_cast<const arrow::NumericArray<ArrowType> &>(*partial->column(column));
@@ -516,7 +519,7 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
       CType value = values.Value(row);
       if (!seen[group]) {
         running[group] = value;
-        seen[group] = true;
+        seen[group] = 1;
         continue;
       }
       switch (kind) {
