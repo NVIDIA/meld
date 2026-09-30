@@ -19,8 +19,10 @@
 // CHECK: %[[IS_NAN:.*]] = arith.cmpf uno, %[[KEY]], %[[KEY]] : f64
 // CHECK: %[[SIGNLESS:.*]] = arith.addf %[[KEY]], %[[ZERO]] : f64
 // CHECK: %[[CANONICAL:.*]] = arith.select %[[IS_NAN]], %[[QUIET]], %[[SIGNLESS]]
-// CHECK: %[[WORD:.*]] = arith.bitcast %[[CANONICAL]] : f64 to i64
-// CHECK: llvm.store %[[WORD]], %{{.*}} : i64, !llvm.ptr
+
+// The key leaves as the bits it is written in, which the packing does and
+// the unit no longer says anything about beyond handing the key over.
+// CHECK: func.call @meld_pack_words_f64(%{{.*}}, %[[CANONICAL]])
 // CHECK: llvm.call @meld_group_slot(
 
 meld.plan version "0.99.0" {

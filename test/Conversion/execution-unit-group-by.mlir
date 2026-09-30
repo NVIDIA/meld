@@ -23,7 +23,34 @@
 // CHECK-LABEL: func.func private @meld_fold_sum_f64
 // CHECK-SAME: (%{{[^:]*}}: f64, %{{[^:]*}}: i1, %{{[^:]*}}: f64, %{{[^:]*}}: i1) -> (f64, i1)
 
+// Writing a row of values into the words the runtime reads them from is a
+// function of its own as well. What it does depends on the types packed
+// and on which of them admit NULL and nothing else, not even on which
+// buffer is written, so the name carries the types and the buffer is an
+// argument: one function packs the keys of every row, and another the
+// identities that go over once.
+// CHECK-LABEL: func.func private @meld_pack_words_i64
+// CHECK-SAME: (%[[BUFFER:[^:]*]]: !llvm.ptr, %[[KEY:[^:]*]]: i64) -> i64
+// CHECK: %[[NO_NULLS:.*]] = arith.constant 0 : i64
+// CHECK: %[[AT_KEY:.*]] = llvm.getelementptr %[[BUFFER]][%[[NO_NULLS]]]
+// CHECK: llvm.store %[[KEY]], %[[AT_KEY]] : i64, !llvm.ptr
+// No key here admits a NULL, so the mask of them is zero and the packing
+// answers with the constant.
+// CHECK: return %[[NO_NULLS]] : i64
+
 // CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
+
+// The measures pack the same way, in the order they come in: a float goes
+// over as the bits it is written in, and an i64 is the word already.
+// CHECK-LABEL: func.func private @meld_pack_words_f64_i64
+// CHECK-SAME: (%[[BUFFER:[^:]*]]: !llvm.ptr, %[[SUM:[^:]*]]: f64, %[[COUNT:[^:]*]]: i64) -> i64
+// CHECK-DAG: %[[FIRST:.*]] = arith.constant 0 : i64
+// CHECK-DAG: %[[SECOND:.*]] = arith.constant 1 : i64
+// CHECK: %[[AT_SUM:.*]] = llvm.getelementptr %[[BUFFER]][%[[FIRST]]]
+// CHECK: %[[SUM_BITS:.*]] = arith.bitcast %[[SUM]] : f64 to i64
+// CHECK: llvm.store %[[SUM_BITS]], %[[AT_SUM]] : i64, !llvm.ptr
+// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[BUFFER]][%[[SECOND]]]
+// CHECK: llvm.store %[[COUNT]], %[[AT_COUNT]] : i64, !llvm.ptr
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
@@ -50,24 +77,20 @@
 
 // A new group's measures start at the identity of their aggregate, which
 // is a value of a type and so is the unit's to say. It is the same at
-// every row, so it is written once, above the loop: zero for this sum and
+// every row, so it is packed once, above the loop: zero for this sum and
 // zero for this count.
 // CHECK: %[[IDENTITIES:.*]] = llvm.alloca %[[TWO_I64]] x i64
-// CHECK: %[[AT_SUM:.*]] = llvm.getelementptr %[[IDENTITIES]][%[[ZERO_I64]]]
-// CHECK: %[[SUM_BITS:.*]] = arith.bitcast %[[ZERO_SUM]] : f64 to i64
-// CHECK: llvm.store %[[SUM_BITS]], %[[AT_SUM]] : i64, !llvm.ptr
-// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[IDENTITIES]][%[[ONE_I64]]]
-// CHECK: llvm.store %[[ZERO_I64]], %[[AT_COUNT]] : i64, !llvm.ptr
+// CHECK: call @meld_pack_words_f64_i64(%[[IDENTITIES]], %[[ZERO_SUM]], %[[ZERO_I64]])
 
 // The loop carries nothing, unlike the one a global aggregation compiles
 // to: what has been worked out so far is in the table.
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
 
-// The key is an i64 already and goes in as it is.
+// All the row's keys leave in is the one call, and what comes back is the
+// mask the runtime is handed beside them.
 // CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(
-// CHECK: %[[AT_KEY:.*]] = llvm.getelementptr %[[KEYS]][%[[ZERO_I64]]]
-// CHECK: llvm.store %[[KEY]], %[[AT_KEY]] : i64, !llvm.ptr
-// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[ZERO_I64]], %[[IDENTITIES]])
+// CHECK: %[[NULLS:.*]] = func.call @meld_pack_words_i64(%[[KEYS]], %[[KEY]])
+// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
 // The running total is read out of the group's slot, folded through the

@@ -54,6 +54,7 @@ constexpr StringLiteral fieldLoaderPrefix = "meld_load_field_";
 constexpr StringLiteral fieldStorerPrefix = "meld_store_field_";
 constexpr StringLiteral groupFolderPrefix = "meld_fold_group_";
 constexpr StringLiteral accumulatorFolderPrefix = "meld_fold_";
+constexpr StringLiteral wordPackerPrefix = "meld_pack_words";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -357,8 +358,11 @@ private:
   Value valueBits(Value payload);
 
   /// Writes `values` into `buffer`, a word each, and answers with the mask
-  /// of which of them are NULL.
+  /// of which of them are NULL. One function serves every row of a shape,
+  /// so the name carries the types packed and which of them admit NULL,
+  /// that being all the packing depends on.
   Value packWords(Value buffer, ArrayRef<FieldValue> values);
+  func::FuncOp packWordsFunc(ArrayRef<FieldValue> values);
 
   /// Accumulates one row into the group it belongs to.
   LogicalResult emitGroupUpdate(ArrayRef<FieldValue> row);
@@ -1654,22 +1658,80 @@ Value UnitEmitter::valueBits(Value payload) {
 }
 
 Value UnitEmitter::packWords(Value buffer, ArrayRef<FieldValue> values) {
+  // A buffer of no words is one nothing is written to, and nothing is the
+  // NULL of nothing either.
+  if (values.empty())
+    return constantI64(0);
+
+  SmallVector<Value> arguments{buffer};
+  for (const FieldValue &value : values) {
+    arguments.push_back(value.payload);
+    if (value.nullable())
+      arguments.push_back(value.isNull);
+  }
+  return builder_.create<func::CallOp>(loc_, packWordsFunc(values), arguments).getResult(0);
+}
+
+// Resulting function signature, the buffer first and then a value and, where
+// it has one, its flag:
+//   @meld_pack_words_nullable_f64_i64(%arg0: !llvm.ptr, %arg1: f64, %arg2: i1,
+//                                     %arg3: i64) -> i64
+func::FuncOp UnitEmitter::packWordsFunc(ArrayRef<FieldValue> values) {
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
   Type i64 = builder_.getI64Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  // Which word a value goes in is where it stands among them, so the
+  // types in order are the whole of what tells two packings apart.
+  std::string name = wordPackerPrefix.str();
+  llvm::raw_string_ostream nameStream(name);
+  SmallVector<Type> argumentTypes{pointer};
+  for (const FieldValue &value : values) {
+    nameStream << "_";
+    if (value.nullable())
+      nameStream << "nullable_";
+    nameStream << value.payload.getType();
+
+    argumentTypes.push_back(value.payload.getType());
+    if (value.nullable())
+      argumentTypes.push_back(i1);
+  }
+
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, name, moduleBuilder.getFunctionType(argumentTypes, {i64}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value buffer = entry->getArgument(0);
+  unsigned argument = 1;
 
   Value nulls = constantI64(0);
   for (auto [position, value] : llvm::enumerate(values)) {
+    Value payload = entry->getArgument(argument++);
     Value at =
         builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer, ValueRange{constantI64(position)});
-    builder_.create<LLVM::StoreOp>(loc_, valueBits(value.payload), at);
+    builder_.create<LLVM::StoreOp>(loc_, valueBits(payload), at);
 
     if (!value.nullable())
       continue;
     Value bit = builder_.create<arith::ShLIOp>(
-        loc_, builder_.create<arith::ExtUIOp>(loc_, i64, value.isNull), constantI64(position));
+        loc_, builder_.create<arith::ExtUIOp>(loc_, i64, entry->getArgument(argument++)),
+        constantI64(position));
     nulls = builder_.create<arith::OrIOp>(loc_, nulls, bit);
   }
-  return nulls;
+
+  builder_.create<func::ReturnOp>(loc_, nulls);
+  return funcOp;
 }
 
 LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
