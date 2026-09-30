@@ -7,6 +7,22 @@
 // the row into that slot is arithmetic on a typed value, so the unit does
 // it, in the column the answer comes out of.
 
+// A fold is a function of its own, named for the aggregate and the type it
+// runs in. A count takes no value: it counts the rows it counts, and
+// whether this is one of them is the whole of what it needs. It carries no
+// flag saying whether it has seen a row either, because a count of no rows
+// is zero and not NULL.
+// CHECK-LABEL: func.func private @meld_fold_count_i64
+// CHECK-SAME: (%[[ROWS:[^:]*]]: i64, %[[COUNTS:[^:]*]]: i1) -> i64
+// CHECK: %[[ONE:.*]] = arith.constant 1 : i64
+// CHECK: %[[MORE:.*]] = arith.addi %[[ROWS]], %[[ONE]] : i64
+// CHECK: %[[KEPT:.*]] = arith.select %[[COUNTS]], %[[MORE]], %[[ROWS]] : i64
+// CHECK: return %[[KEPT]] : i64
+
+// A sum takes both, and answers with both.
+// CHECK-LABEL: func.func private @meld_fold_sum_f64
+// CHECK-SAME: (%{{[^:]*}}: f64, %{{[^:]*}}: i1, %{{[^:]*}}: f64, %{{[^:]*}}: i1) -> (f64, i1)
+
 // CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // CHECK-LABEL: func.func @meld_unit_0(
@@ -48,14 +64,24 @@
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
-// The running total is read out of the group's slot, folded and written
-// back where it was, so it is in the shape it will be answered in the
-// whole time. A NULL is not a value and changes it not at all. Nothing
-// reads the validity bit: the slot started at the identity, so there is
-// no first value to tell from the rest.
+// The running total is read out of the group's slot, folded through the
+// same function the loop of a global aggregation folds through, and
+// written back where it was, so it is in the shape it will be answered in
+// the whole time. Where that loop passes the flag it carries, this passes
+// a constant true: the slot started at the identity, so there is no first
+// value to tell from the rest, and nothing reads the flag back.
 // CHECK: %[[TOTAL:.*]] = func.call @meld_load_payload_f64(%[[OUT]], %{{.*}}, %[[SLOT]])
-// CHECK: %[[SUM:.*]] = arith.addf %[[TOTAL]]
-// CHECK: arith.select %{{.*}}, %[[SUM]], %[[TOTAL]]
+// CHECK: %[[ALWAYS:.*]] = arith.constant true
+// CHECK: %[[NOT_NULL:.*]] = arith.xori %{{.*}}, %true{{[_0-9]*}} : i1
+// CHECK: %[[FOLDED:.*]]:2 = func.call @meld_fold_sum_f64(%[[TOTAL]], %[[ALWAYS]], %{{.*}}, %[[NOT_NULL]])
+// CHECK: func.call @meld_store_field_nullable_f64(%[[OUT]], %{{.*}}, %[[SLOT]], %[[FOLDED]]#0,
+
+// The count reads its own column back and folds it the same way, with no
+// value to hand over.
+// CHECK: %[[ROWS:.*]] = func.call @meld_load_payload_i64(%[[OUT]], %{{.*}}, %[[SLOT]])
+// CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %true{{[_0-9]*}} : i1
+// CHECK: %[[MORE:.*]] = func.call @meld_fold_count_i64(%[[ROWS]], %[[COUNTED]])
+// CHECK: func.call @meld_store_field_i64(%[[OUT]], %{{.*}}, %[[SLOT]], %[[MORE]])
 
 // The table is sparse and the rows come out of the front of the buffers,
 // so the slots that hold a group are squeezed down to them — but not here.
@@ -65,9 +91,10 @@
 // CHECK-NOT: meld_group_compact
 // CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]
 
-// Nothing of the table itself is left in the unit.
+// Nothing of the table itself is left in the unit, and no second unit
+// follows to fold what this one left.
 // CHECK-NOT: scf.while
-// CHECK-NOT: func.func
+// CHECK-NOT: func.func @meld_unit
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"

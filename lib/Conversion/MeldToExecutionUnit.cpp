@@ -53,6 +53,7 @@ constexpr StringLiteral payloadLoaderPrefix = "meld_load_payload_";
 constexpr StringLiteral fieldLoaderPrefix = "meld_load_field_";
 constexpr StringLiteral fieldStorerPrefix = "meld_store_field_";
 constexpr StringLiteral groupFolderPrefix = "meld_fold_group_";
+constexpr StringLiteral accumulatorFolderPrefix = "meld_fold_";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -87,6 +88,21 @@ struct Accumulator {
 
   bool tracksSeen() const { return kind != AggregateKind::Count; }
 };
+
+/// What a fold is called, which is the bare name the measure arrived under.
+StringRef aggregateKindName(AggregateKind kind) {
+  switch (kind) {
+  case AggregateKind::Sum:
+    return "sum";
+  case AggregateKind::Count:
+    return "count";
+  case AggregateKind::Min:
+    return "min";
+  case AggregateKind::Max:
+    return "max";
+  }
+  llvm_unreachable("an unhandled aggregate kind");
+}
 
 //===----------------------------------------------------------------------===//
 // UnitEmitter
@@ -304,6 +320,7 @@ private:
   /// One accumulator's state after `value`, which is skipped when NULL.
   SmallVector<Value> foldAccumulator(const Accumulator &accumulator, ValueRange state,
                                      FieldValue value);
+  func::FuncOp foldAccumulatorFunc(const Accumulator &accumulator);
 
   /// What an accumulator answers once every row has been through it.
   FieldValue finishAccumulator(const Accumulator &accumulator, ValueRange state);
@@ -1395,20 +1412,79 @@ Value UnitEmitter::measureCounts(const Accumulator &accumulator, FieldValue valu
 
 SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, ValueRange state,
                                                 FieldValue value) {
-  Value counts = measureCounts(accumulator, value);
+  SmallVector<Value> arguments{state[0]};
+  if (accumulator.tracksSeen())
+    arguments.push_back(state[1]);
+  // A count has no value of its own to fold. It counts the rows it counts,
+  // and whether this is one of them is the whole of what it needs.
+  if (accumulator.kind != AggregateKind::Count)
+    arguments.push_back(value.payload);
+  arguments.push_back(measureCounts(accumulator, value));
 
-  Value running = state[0];
-  Value seen = accumulator.tracksSeen() ? state[1] : Value();
+  auto callOp = builder_.create<func::CallOp>(loc_, foldAccumulatorFunc(accumulator), arguments);
+  return SmallVector<Value>(callOp.getResults());
+}
+
+// Resulting function signatures, the state the loop carries first and then
+// what the row brings to it:
+//   @meld_fold_min_f64(%arg0: f64, %arg1: i1, %arg2: f64, %arg3: i1) -> (f64, i1)
+//   @meld_fold_count_i64(%arg0: i64, %arg1: i1) -> i64
+//
+// Whether the measure's argument admits NULL is not in the name because it
+// is not in the fold: the caller has already come to whether the row
+// counts, which is all the fold asks about it.
+func::FuncOp UnitEmitter::foldAccumulatorFunc(const Accumulator &accumulator) {
+  Type payload = accumulator.payload;
+  bool tracksSeen = accumulator.tracksSeen();
+
+  std::string name = accumulatorFolderPrefix.str();
+  name += aggregateKindName(accumulator.kind);
+  name += "_";
+  llvm::raw_string_ostream(name) << payload;
+
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
+
+  // A measure that can see no rows at all carries a flag saying whether it
+  // has, and answers with it; a count needs none, because a count of no
+  // rows is zero and not NULL.
+  SmallVector<Type> argumentTypes{payload};
+  SmallVector<Type> resultTypes{payload};
+  if (tracksSeen) {
+    argumentTypes.push_back(i1);
+    argumentTypes.push_back(payload);
+    resultTypes.push_back(i1);
+  }
+  argumentTypes.push_back(i1);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, name, moduleBuilder.getFunctionType(argumentTypes, resultTypes));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value running = entry->getArgument(0);
+  Value seen = tracksSeen ? entry->getArgument(1) : Value();
+  Value value = tracksSeen ? entry->getArgument(2) : Value();
+  Value counts = entry->getArguments().back();
 
   Value candidate;
   switch (accumulator.kind) {
   case AggregateKind::Sum:
-    candidate = isa<FloatType>(accumulator.payload)
-                    ? builder_.create<arith::AddFOp>(loc_, running, value.payload).getResult()
-                    : builder_.create<arith::AddIOp>(loc_, running, value.payload).getResult();
+    candidate = isa<FloatType>(payload)
+                    ? builder_.create<arith::AddFOp>(loc_, running, value).getResult()
+                    : builder_.create<arith::AddIOp>(loc_, running, value).getResult();
     break;
   case AggregateKind::Count: {
-    Value one = builder_.create<arith::ConstantIntOp>(loc_, accumulator.payload, 1);
+    Value one = builder_.create<arith::ConstantIntOp>(loc_, payload, 1);
     candidate = builder_.create<arith::AddIOp>(loc_, running, one);
     break;
   }
@@ -1416,23 +1492,24 @@ SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, 
   case AggregateKind::Max: {
     bool wantMin = accumulator.kind == AggregateKind::Min;
     Value against =
-        isa<FloatType>(accumulator.payload)
-            ? (wantMin
-                   ? builder_.create<arith::MinimumFOp>(loc_, running, value.payload).getResult()
-                   : builder_.create<arith::MaximumFOp>(loc_, running, value.payload).getResult())
-            : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value.payload).getResult()
-                       : builder_.create<arith::MaxSIOp>(loc_, running, value.payload).getResult());
+        isa<FloatType>(payload)
+            ? (wantMin ? builder_.create<arith::MinimumFOp>(loc_, running, value).getResult()
+                       : builder_.create<arith::MaximumFOp>(loc_, running, value).getResult())
+            : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value).getResult()
+                       : builder_.create<arith::MaxSIOp>(loc_, running, value).getResult());
     // The first value seen is the answer so far; there is nothing to compare
     // it against, and zero would be the wrong thing to compare it against.
-    candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value.payload);
+    candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value);
     break;
   }
   }
 
   SmallVector<Value> updated{builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
-  if (accumulator.tracksSeen())
+  if (tracksSeen)
     updated.push_back(builder_.create<arith::OrIOp>(loc_, seen, counts));
-  return updated;
+
+  builder_.create<func::ReturnOp>(loc_, updated);
+  return funcOp;
 }
 
 FailureOr<SmallVector<FieldValue>> UnitEmitter::measureArguments(ArrayRef<FieldValue> row) {
