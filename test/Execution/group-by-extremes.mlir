@@ -52,6 +52,43 @@
 // CHECK-NEXT: 9,
 // CHECK-NEXT: -2
 
+// A NaN is not a missing value, and it is not a value a least or a
+// greatest can pass over either: a NaN anywhere in a group is what the
+// group answers, at both ends. The same input again with one of the first
+// group's quantities a NaN, which is the only group it changes.
+//
+// How the rows fall into chunks must not change the answer, and this is
+// the case that would let it: the fold a chunk does and the fold that
+// combines what chunks left are written twice, in two languages, and only
+// a NaN tells them apart.
+//
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
+// RUN:   | FileCheck %s --check-prefix=NAN
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
+// RUN:   --chunk-rows 2 --jobs 4 | FileCheck %s --check-prefix=NAN
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
+// RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s --check-prefix=NAN
+
+// NAN:      cheapest:
+// NAN:      nan,
+// NAN-NEXT: 7,
+// NAN-NEXT: null,
+// NAN-NEXT: -9
+
+// NAN:      dearest:
+// NAN:      nan,
+// NAN-NEXT: 7,
+// NAN-NEXT: null,
+// NAN-NEXT: -3
+
+// The part numbers are untouched, so a NaN stayed in the measure it
+// arrived in rather than spreading across the group's row.
+// NAN:      smallest_part:
+// NAN:      3,
+// NAN-NEXT: 2,
+// NAN-NEXT: 5,
+// NAN-NEXT: -6
+
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
   meld.function @min_price in @arithmetic "min:fp64"

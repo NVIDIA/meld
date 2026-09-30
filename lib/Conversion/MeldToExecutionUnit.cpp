@@ -52,6 +52,7 @@ constexpr StringLiteral threadRowsName = "meld_thread_rows";
 constexpr StringLiteral payloadLoaderPrefix = "meld_load_payload_";
 constexpr StringLiteral fieldLoaderPrefix = "meld_load_field_";
 constexpr StringLiteral fieldStorerPrefix = "meld_store_field_";
+constexpr StringLiteral groupFolderPrefix = "meld_fold_group_";
 
 //===----------------------------------------------------------------------===//
 // Values as the generated code carries them
@@ -175,6 +176,10 @@ private:
 
   /// Where column `column`'s `which` pointer sits in that array.
   Value bufferSlot(Value column, int64_t which);
+
+  /// Where the value of row `row` of a column of `payload` sits. Not for
+  /// a boolean, which is a bit of a bitmap and has no address of its own.
+  Value payloadPointer(Value table, Value column, Type payload, Value row);
 
   /// The value of a field, without asking whether it is NULL. A running
   /// total read back out of the table wants this: whether the group has
@@ -331,6 +336,16 @@ private:
 
   /// Accumulates one row into the group it belongs to.
   LogicalResult emitGroupUpdate(ArrayRef<FieldValue> row);
+
+  /// The atomic this accumulator folds with.
+  LLVM::AtomicBinOp atomicFold(const Accumulator &accumulator);
+
+  /// Folds `value` into the measure the group at `slot` keeps in column
+  /// `column`, while every other lane of the launch may be folding into
+  /// the same slot at the same instant.
+  void foldGroupAtomically(const Accumulator &accumulator, unsigned column, Value slot,
+                           FieldValue value);
+  func::FuncOp foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable);
 
   OpBuilder &builder_;
   Location loc_;
@@ -651,6 +666,12 @@ Value UnitEmitter::bufferSlot(Value column, int64_t which) {
   return builder_.create<arith::AddIOp>(loc_, slot, constantIndex(which));
 }
 
+Value UnitEmitter::payloadPointer(Value table, Value column, Type payload, Value row) {
+  return builder_.create<LLVM::GEPOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
+                                      payload, valuesPointer(table, column),
+                                      ValueRange{asOffset(row)});
+}
+
 Value UnitEmitter::loadPayload(Value table, Value column, Type payload, Value row) {
   auto callOp =
       builder_.create<func::CallOp>(loc_, loadPayloadFunc(payload), ValueRange{table, column, row});
@@ -684,16 +705,13 @@ func::FuncOp UnitEmitter::loadPayloadFunc(Type payload) {
   Value table = entry->getArgument(0);
   Value column = entry->getArgument(1);
   Value row = entry->getArgument(2);
-  Value values = valuesPointer(table, column);
 
-  Value loaded;
-  if (isBitPacked(payload)) {
-    loaded = loadBit(values, row);
-  } else {
-    Value element =
-        builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
-    loaded = builder_.create<LLVM::LoadOp>(loc_, payload, element);
-  }
+  Value loaded =
+      isBitPacked(payload)
+          ? loadBit(valuesPointer(table, column), row)
+          : builder_
+                .create<LLVM::LoadOp>(loc_, payload, payloadPointer(table, column, payload, row))
+                .getResult();
   builder_.create<func::ReturnOp>(loc_, loaded);
   return funcOp;
 }
@@ -1272,13 +1290,6 @@ LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
   auto keysYield = cast<YieldOp>(aggregate.getKeys().front().getTerminator());
   groupKeys_ = keysYield.getValues().size();
 
-  // One table, and every lane of a GPU wanting to claim a slot in it at
-  // once. Claiming has to become one indivisible step for that, which is
-  // not the plain store a CPU chunk makes of it. It is also the runtime
-  // that claims a slot now, and only its host half is built.
-  if (grouped() && onGpu())
-    return aggregate.emitError() << "no lowering for a grouped aggregation on a GPU yet";
-
   // A row's keys are handed to the runtime as a word each, with the NULLs
   // among them in a word of bits, which is what sets the ceiling.
   if (groupKeys_ > static_cast<unsigned>(meldMaxGroupKeys))
@@ -1332,6 +1343,13 @@ LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
     if (grouped() && isBitPacked(accumulator.payload))
       return measureOp.emitError()
              << "no lowering for a grouped '" << name << "' answering in a boolean";
+
+    // Every lane of a launch folds into one table, so a fold is one
+    // atomic on the group's slot, and the narrowest a card has is a
+    // 32-bit word.
+    if (grouped() && onGpu() && accumulator.payload.getIntOrFloatBitWidth() < 32)
+      return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
+                                   << "' answering in fewer than 32 bits";
 
     accumulators_.push_back(accumulator);
   }
@@ -1602,6 +1620,13 @@ LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
     Type fieldType = outputFieldTypes_[column];
     FieldValue argument = (*arguments)[measure];
 
+    // One table, shared by every lane of a launch, so a fold that reads
+    // and writes back is a fold another lane can be halfway through.
+    if (onGpu()) {
+      foldGroupAtomically(accumulator, column, slot, argument);
+      continue;
+    }
+
     SmallVector<Value> state{
         loadPayload(outputTable_, constantIndex(column), payloadType(fieldType), slot)};
     if (accumulator.tracksSeen())
@@ -1612,6 +1637,95 @@ LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
                FieldValue{folded[0], negate(measureCounts(accumulator, argument))});
   }
   return success();
+}
+
+LLVM::AtomicBinOp UnitEmitter::atomicFold(const Accumulator &accumulator) {
+  bool isFloat = isa<FloatType>(accumulator.payload);
+  switch (accumulator.kind) {
+  case AggregateKind::Count:
+    return LLVM::AtomicBinOp::add;
+  case AggregateKind::Sum:
+    return isFloat ? LLVM::AtomicBinOp::fadd : LLVM::AtomicBinOp::add;
+  case AggregateKind::Min:
+    // NB: Use the NaN-propagating minimum for floating point numbers.
+    return isFloat ? LLVM::AtomicBinOp::fminimum : LLVM::AtomicBinOp::min;
+  case AggregateKind::Max:
+    return isFloat ? LLVM::AtomicBinOp::fmaximum : LLVM::AtomicBinOp::max;
+  }
+  llvm_unreachable("an unhandled aggregate kind");
+}
+
+void UnitEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned column, Value slot,
+                                      FieldValue value) {
+  // A count is the one measure with no value of its own to fold. What it
+  // folds is one, at every row it counts, which the fold then treats as
+  // any other contribution.
+  Value contribution = accumulator.kind == AggregateKind::Count
+                           ? builder_.create<arith::ConstantIntOp>(loc_, accumulator.payload, 1)
+                           : value.payload;
+  bool nullable = isa<NullableType>(outputFieldTypes_[column]);
+  builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
+                                ValueRange{outputTable_, constantIndex(column), slot, contribution,
+                                           measureCounts(accumulator, value)});
+}
+
+// Resulting function signature, where the name says which atomic folds and
+// whether the measure admits NULL:
+//   @meld_fold_group_fminimum_nullable_f64(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
+//                                          %arg3: f64, %arg4: i1)
+//
+// Two measures that fold the same way share it: a SUM of i64 and a COUNT
+// both add into an i64 from zero, so both are @meld_fold_group_add_i64.
+func::FuncOp UnitEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable) {
+  Type payload = accumulator.payload;
+  LLVM::AtomicBinOp operation = atomicFold(accumulator);
+
+  std::string name = groupFolderPrefix.str() + LLVM::stringifyAtomicBinOp(operation).str() + "_";
+  if (nullable)
+    name += "nullable_";
+  llvm::raw_string_ostream(name) << payload;
+
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  MLIRContext *context = builder_.getContext();
+  Type i1 = builder_.getI1Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(context);
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(context);
+  auto funcOp = moduleBuilder.create<func::FuncOp>(
+      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType, payload, i1}, {}));
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+
+  Value table = entry->getArgument(0);
+  Value column = entry->getArgument(1);
+  Value slot = entry->getArgument(2);
+  Value contribution = entry->getArgument(3);
+  Value counts = entry->getArgument(4);
+
+  // A row the measure does not count folds the aggregate's identity in
+  // rather than branching around the fold: folding an identity leaves a
+  // running total as it was, which is what a NULL is to do to it.
+  Value folded =
+      builder_.create<arith::SelectOp>(loc_, counts, contribution, identityOf(accumulator));
+  builder_.create<LLVM::AtomicRMWOp>(loc_, operation, payloadPointer(table, column, payload, slot),
+                                     folded, LLVM::AtomicOrdering::monotonic);
+
+  // Whether the group has seen a value is the measure's own validity bit,
+  // and a bit is only ever set into: a row that counts says so, a row
+  // that does not leaves the bit as it found it.
+  if (nullable)
+    storeBit(validityPointer(table, column), slot, counts);
+
+  builder_.create<func::ReturnOp>(loc_);
+  return funcOp;
 }
 
 //===----------------------------------------------------------------------===//

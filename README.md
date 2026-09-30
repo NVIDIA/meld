@@ -12,9 +12,9 @@ Could use some editing / trimming.
 ## Status
 
 Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
-it and aggregates it with no grouping runs over Arrow inputs by three routes that agree — TPC-H Q6
-in [test/Execution](./test/Execution) answers the same on all of them. Grouping is on the CPU only
-so far. Joins, sorting and the Substrait importer are still to come.
+it and aggregates it, with grouping or without, runs over Arrow inputs by three routes that agree —
+TPC-H Q6 in [test/Execution](./test/Execution) answers the same on all of them. Joins, sorting and
+the Substrait importer are still to come.
 
 What is there:
 
@@ -28,7 +28,10 @@ What is there:
   what a chunk answers with is the table with the free slots squeezed out. The loop says what a
   row's keys came to and asks [lib/Runtime](./lib/Runtime) which slot they belong in, the code a
   compiled plan calls rather than carries: finding a slot does not depend on the plan, so it is not
-  generated, while folding the row into it is arithmetic on a typed value and stays in the loop;
+  generated, while folding the row into it is arithmetic on a typed value and stays in the loop.
+  The same holds on a GPU, where the one table is shared by every lane of the launch: the runtime is
+  compiled to device PTX from that same source, and what differs there — taking a slot with an
+  atomic instead of a bit — is the only thing inside it that does;
 - a JIT over MLIR's ORC-backed engine, and a runtime that hands the compiled code Arrow buffers
   directly, runs a table's chunks in parallel and folds the running totals they leave behind — by
   group, and ordered by the keys, so that how the input was chunked decides nothing about the
@@ -48,9 +51,13 @@ What is there:
 
 A filter on the GPU answers with the same rows as one on the CPU but not in the same order: lanes
 claim their output rows as they reach them, and nothing decides which lane gets there first. A
-grouped aggregation runs on the CPU only: there is one table and every lane of a GPU would want to
-claim a slot in it at once, which asks that claiming a slot be one indivisible step rather than the
-plain store a CPU chunk makes of it.
+grouped aggregation does answer in the same order, because the same keys hash to the same slots,
+but the table underneath is shared where the CPU's is not. A CPU thread has its chunk's table to
+itself and pays nothing for company it does not have: it takes a slot by setting a bit, and folds a
+measure by reading it, folding and writing it back. Every lane of a launch reaches into the one
+table, so a slot there is taken with a single atomic and a measure folded with another. The runtime
+is compiled a second time for that, to device PTX, and linked into the plan by the driver when it is
+loaded.
 
 Three kinds of machine build Meld and pass its tests: one with no GPU, one with a GPU but no cuDF,
 and one with both. `MELD_ENABLE_NVPTX`, `MELD_ENABLE_CUDA` and `MELD_ENABLE_CUDF` are each detected

@@ -27,10 +27,13 @@
 #include <arrow/api.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
+#include <type_traits>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -479,7 +482,18 @@ arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, uns
 }
 
 /// Folds one column of the running totals the chunks left behind into the
-/// value each group answers with.
+/// value each group answers with. Propagates NaN and negative zero.
+template <typename CType> CType compareNanPropagating(CType running, CType value, bool isMin) {
+  if constexpr (std::is_floating_point_v<CType>) {
+    if (std::isnan(running) || std::isnan(value))
+      return std::numeric_limits<CType>::quiet_NaN();
+    if (running == 0 && value == 0)
+      return std::signbit(running) == isMin ? running : value;
+  }
+  bool below = value < running;
+  return below == isMin ? value : running;
+}
+
 template <typename ArrowType>
 arrow::Result<std::shared_ptr<arrow::Array>>
 combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
@@ -514,10 +528,10 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
         running[group] += value;
         break;
       case AggregateKind::Min:
-        running[group] = std::min(running[group], value);
+        running[group] = compareNanPropagating(running[group], value, /*isMin=*/true);
         break;
       case AggregateKind::Max:
-        running[group] = std::max(running[group], value);
+        running[group] = compareNanPropagating(running[group], value, /*isMin=*/false);
         break;
       }
     }

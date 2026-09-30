@@ -842,9 +842,18 @@ most expensive class of bug in a system like this, and it is only cheap to preve
 
 `meld-rt` exists, as `lib/Runtime`, and holds the group table: a row's keys arrive as one word each,
 and the probe, the slot claim and the compacting scan-out are all there, in plain C++ that can be
-read and stepped through. It is compiled **one** way so far — ordinary object code, linked into the
-binary, with the JIT told the addresses outright rather than left to find them by name in the
-process.
+read and stepped through. It is compiled **two** ways, from the one source:
+
+1. **Host native** object code, linked into the binary, with the JIT told the addresses outright
+   rather than left to find them by name in the process.
+2. **Relocatable device PTX** (`nvcc -rdc=true -ptx`), carried into the binary as a string and linked
+   against a compiled plan by the driver's own linker (`cuLinkAddData`) at load time, which is the
+   first moment the card it will run on is known.
+
+The second is the device half §11.1 wanted, reached by a route this toolchain can actually take:
+there is no clang here to build LLVM bitcode with, and the driver links PTX to PTX perfectly well.
+What divides on the target divides inside the source, behind `__CUDA_ARCH__`, and it is one thing:
+**taking a slot**. The probe, the key comparison, the hash and the scan-out are written once.
 
 The line drawn between the two halves is what a value *means*. The runtime moves bytes between slots
 of buffers whose widths it is told, and nothing it does depends on the plan. Everything that turns
@@ -852,13 +861,26 @@ on the type — canonicalising a float key so that its bits say what it means, a
 the group's running total — is arithmetic on a typed value, and the unit has that value in a
 register already, so it stays in the generated code.
 
-The bitcode route above is the one thing deliberately not built yet, and the reason is that it buys
-nothing here. Its whole value is inlining, and an open-addressing probe spends its time on a random
-access to a table that does not fit in cache; a call costs a few cycles against a miss costing a
-hundred. What the bitcode route *does* buy is the device half — §11.1's block-cooperative probe and
-CAS slot claim want one tested implementation behind `if constexpr (is_device)`, not a second
-emitter — so it comes with grouping on the GPU, which is also what it is needed for. Until then a
-grouped aggregation is CPU-only and the lowering says so.
+The **bitcode** route is still not built, and the reason is that it buys nothing here. Its whole
+value is inlining, and an open-addressing probe spends its time on a random access to a table that
+does not fit in cache; a call costs a few cycles against a miss costing a hundred. It was also, on
+the list above, the way to the device — and it turned out not to be the only way.
+
+A grouped aggregation now runs on both targets, and everything the two do differently follows from
+one fact: **a CPU thread has its table to itself and a launch shares one.** A thread runs a chunk and
+writes only that chunk's buffers, so it takes a slot by setting a bit of an occupancy bitmap and
+folds a measure by reading it, folding and writing it back, with no atomic anywhere and nothing to
+publish. A launch cannot: a slot is taken with the single atomic of §11.3.1 — on a 16-bit word, the
+narrowest a card will compare and exchange — and a measure is folded with **one atomic on the
+group's slot**. What makes that fold possible is that a new group's measures start at the aggregate's
+**identity**, so folding never has to ask whether the group has seen a value first.
+
+The compacting scan-out is the same code either way and runs on the host either way, after the unit
+rather than inside it: it is one pass over the whole table that must happen exactly once per run, and
+the body of a unit is not that — every lane of a kernel runs it, and a group's new slot can be one
+another group has not been read out of yet. The claims a launch leaves become the bitmap the host
+reads before it runs, which is the whole of what it costs to compact both kinds of table with one
+function.
 
 Keeping the library free of MLIR, LLVM and Arrow is what keeps that door open, and is a rule rather
 than an accident: nothing in `meld-rt` may include them.
@@ -1100,6 +1122,18 @@ CAS (`atom.cas.b128`, PTX ISA 8.3; confirm the architecture floor before relying
 else** — the protocol above. Indirecting through a key arena stays available for variable-length keys,
 where the key does not have a fixed width at all, but it is no longer the answer for wide fixed keys:
 it costs a dependent load on every probe comparison and the lock does not.
+
+**Where it has got to.** Both halves are built, and the split fell where the *concurrency* is rather
+than where the target is. A CPU chunk has its table to itself — one thread fills it, and nothing
+reads it until that thread is done — so there §8.2's occupancy bitmap is right about the mechanism as
+well as the principle: a bit tested and set, no atomic anywhere near it. A launch shares one table
+and uses the protocol above, but on a **word beside the keys** rather than on the first key word:
+that buys the single atomic which both takes the slot and says so, without having to find a bit
+pattern no key can reach for keys of any width or number. The word is 16 bits, the narrowest
+`atom.cas` a card offers. Reserved-value specializations stay worth having where the key shape allows
+one; the claim word is what makes the general case work meanwhile. Scan-out is compacted on the host
+for both kinds of table, by one function — §13.2.7's block-wide scan is what replaces that when a
+table stops being copied back at all.
 
 **No tombstones.** Aggregation and join-build tables are insert-only — nothing is ever deleted — so
 there is no `DELETED` state, no tombstone poisoning, and no compaction-on-delete. That removes the

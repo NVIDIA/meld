@@ -1,0 +1,141 @@
+// REQUIRES: cuda
+//
+// Grouping on the GPU, over the plans the CPU runs. The table is the same
+// table — the output buffers, one slot per row — but it is in the card's
+// memory and every lane of the launch is reaching into it at once: a slot
+// is claimed with one atomic and a measure folded with another. The
+// answers are the same either way, and in the same order, because the same
+// keys hash to the same slots.
+//
+// RUN: meld-run %S/group-by.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv | FileCheck %s
+// RUN: meld-run %S/group-by.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s
+// RUN: meld-run %S/group-by.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv | FileCheck %s
+
+// CHECK:      flag:
+// CHECK:      0,
+// CHECK-NEXT: 0,
+// CHECK-NEXT: 1,
+// CHECK-NEXT: 1
+
+// CHECK:      status:
+// CHECK:      0,
+// CHECK-NEXT: 1,
+// CHECK-NEXT: 0,
+// CHECK-NEXT: 1
+
+// CHECK:      quantity:
+// CHECK:      31,
+// CHECK-NEXT: 11,
+// CHECK-NEXT: 7,
+// CHECK-NEXT: 9
+
+// CHECK:      revenue:
+// CHECK:      305,
+// CHECK-NEXT: 110,
+// CHECK-NEXT: 100,
+// CHECK-NEXT: 70
+
+// CHECK:      lines:
+// CHECK:      3,
+// CHECK-NEXT: 2,
+// CHECK-NEXT: 2,
+// CHECK-NEXT: 2
+
+// The least and the greatest, folded with the same one atomic as a sum. A
+// group that met no value at all still answers NULL, because what says so
+// is the measure's validity bit and no lane ever set it.
+//
+// RUN: meld-run %S/group-by-extremes.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   | FileCheck %s --check-prefix=EXTREMES
+// RUN: meld-run %S/group-by-extremes.mlir --target gpu --gpu-block-size 32 \
+// RUN:   --gpu-grid-size 2 --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   | FileCheck %s --check-prefix=EXTREMES
+
+// EXTREMES:      cheapest:
+// EXTREMES:      -4,
+// EXTREMES-NEXT: 7,
+// EXTREMES-NEXT: null,
+// EXTREMES-NEXT: -9
+
+// EXTREMES:      dearest:
+// EXTREMES:      20,
+// EXTREMES-NEXT: 7,
+// EXTREMES-NEXT: null,
+// EXTREMES-NEXT: -3
+
+// EXTREMES:      smallest_part:
+// EXTREMES:      3,
+// EXTREMES-NEXT: 2,
+// EXTREMES-NEXT: 5,
+// EXTREMES-NEXT: -6
+
+// EXTREMES:      largest_part:
+// EXTREMES:      11,
+// EXTREMES-NEXT: 2,
+// EXTREMES-NEXT: 9,
+// EXTREMES-NEXT: -2
+
+// A NaN is the group's answer at both ends, which is the one thing that
+// tells the folds apart: the card's atomic least is the NaN-propagating
+// one and so is the CPU's, and the answer is the same as the CPU test
+// makes for the same input. Lanes reach a slot in whatever order they
+// reach it, so a NaN has to be the answer whether it arrived first or
+// last.
+//
+// RUN: meld-run %S/group-by-extremes.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
+// RUN:   | FileCheck %s --check-prefix=NAN
+// RUN: meld-run %S/group-by-extremes.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
+// RUN:   | FileCheck %s --check-prefix=NAN
+// RUN: meld-run %S/group-by-extremes.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
+// RUN:   | FileCheck %s --check-prefix=NAN
+
+// NAN:      cheapest:
+// NAN:      nan,
+// NAN-NEXT: 7,
+// NAN-NEXT: null,
+// NAN-NEXT: -9
+
+// NAN:      dearest:
+// NAN:      nan,
+// NAN-NEXT: 7,
+// NAN-NEXT: null,
+// NAN-NEXT: -3
+
+// A missing key is a group like any other here too: what a lane hands the
+// runtime is the key and a bit saying it is NULL, and the bit is part of
+// what the slots are compared on.
+//
+// RUN: meld-run %S/group-by-null-key.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-null-flag.csv \
+// RUN:   | FileCheck %s --check-prefix=NULLKEY
+
+// NULLKEY:      flag:
+// NULLKEY:      0,
+// NULLKEY-NEXT: null,
+// NULLKEY-NEXT: 1
+// NULLKEY-NEXT: ]
+
+// NULLKEY:      quantity:
+// NULLKEY:      12,
+// NULLKEY-NEXT: 8,
+// NULLKEY-NEXT: 11
+
+// No row reaches the aggregate, so no slot is ever claimed and the table
+// squeezes down to nothing. A grouped aggregation answers with no rows at
+// all rather than with one group that saw nothing.
+//
+// RUN: meld-run %S/group-by-no-rows.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s --check-prefix=EMPTY
+
+// EMPTY: flag: int8 not null
+// EMPTY: total: double
+// EMPTY-NOT: {{[0-9]}}
