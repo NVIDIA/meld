@@ -163,6 +163,10 @@ private:
   /// the same as a CPU chunk.
   void yieldState(ValueRange state);
 
+  /// A constant standing for `value`, made once per function and cached.
+  /// It's defined at the top of the function.
+  Value constantOf(TypedAttr value);
+
   Value constantIndex(int64_t value);
   Value constantI64(int64_t value);
   Value constantTrue();
@@ -371,6 +375,10 @@ private:
   UnitTarget unitTarget_;
 
   DenseMap<Value, FieldValue> bindings_;
+
+  /// Constants cache, by function.
+  DenseMap<std::pair<Block *, Attribute>, Value> constants_;
+
   Value outputTable_;
   Value outputRowsPointer_;
   SmallVector<Type> outputFieldTypes_;
@@ -420,27 +428,37 @@ void UnitEmitter::yieldState(ValueRange state) {
   builder_.create<scf::YieldOp>(loc_, state);
 }
 
-Value UnitEmitter::constantIndex(int64_t value) {
-  return builder_.create<arith::ConstantIndexOp>(loc_, value);
+Value UnitEmitter::constantOf(TypedAttr value) {
+  // Find the body of the function, which owns the constant.
+  Region *body = builder_.getInsertionBlock()->getParent();
+  while (!body->getParentOp()->hasTrait<OpTrait::IsIsolatedFromAbove>())
+    body = body->getParentOp()->getParentRegion();
+  Block *entry = &body->front();
+
+  Value &cached = constants_[{entry, value}];
+  if (!cached) {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(entry);
+    cached = builder_.create<arith::ConstantOp>(loc_, value);
+  }
+  return cached;
 }
+
+Value UnitEmitter::constantIndex(int64_t value) { return constantOf(builder_.getIndexAttr(value)); }
 
 Value UnitEmitter::constantI64(int64_t value) {
-  return builder_.create<arith::ConstantIntOp>(loc_, builder_.getI64Type(), value);
+  return constantOf(builder_.getI64IntegerAttr(value));
 }
 
-Value UnitEmitter::constantTrue() {
-  return builder_.create<arith::ConstantIntOp>(loc_, builder_.getI1Type(), 1);
-}
+Value UnitEmitter::constantTrue() { return constantOf(builder_.getBoolAttr(true)); }
 
-Value UnitEmitter::constantFalse() {
-  return builder_.create<arith::ConstantIntOp>(loc_, builder_.getI1Type(), 0);
-}
+Value UnitEmitter::constantFalse() { return constantOf(builder_.getBoolAttr(false)); }
 
 Value UnitEmitter::zeroOf(Type type) {
   if (auto floatType = dyn_cast<FloatType>(type))
-    return builder_.create<arith::ConstantFloatOp>(loc_, floatType,
-                                                   APFloat::getZero(floatType.getFloatSemantics()));
-  return builder_.create<arith::ConstantIntOp>(loc_, type, 0);
+    return constantOf(
+        builder_.getFloatAttr(floatType, APFloat::getZero(floatType.getFloatSemantics())));
+  return constantOf(builder_.getIntegerAttr(type, 0));
 }
 
 Value UnitEmitter::negate(Value condition) {

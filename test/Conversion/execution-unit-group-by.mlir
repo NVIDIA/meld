@@ -29,39 +29,45 @@
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
+// A constant is made once at the top of the unit and used from wherever it
+// is wanted, so one zero i64 serves both as what a new group's count starts
+// at and as the mask saying no key of a row is NULL.
+// CHECK-DAG: %[[TRUE:.*]] = arith.constant true
+// CHECK-DAG: %[[ZERO_SUM:.*]] = arith.constant 0.000000e+00 : f64
+// CHECK-DAG: %[[ZERO_I64:.*]] = arith.constant 0 : i64
+// CHECK-DAG: %[[ONE_I64:.*]] = arith.constant 1 : i64
+// CHECK-DAG: %[[TWO_I64:.*]] = arith.constant 2 : i64
+// CHECK-DAG: %[[SIXTH:.*]] = arith.constant 6 : index
+
 // What the columns cannot say about the table follows them: the seventh
 // pointer describes it, and the unit passes it back unread.
-// CHECK: %[[SEVENTH:.*]] = arith.index_cast %c6 : index to i64
+// CHECK: %[[SEVENTH:.*]] = arith.index_cast %[[SIXTH]] : index to i64
 // CHECK: %[[AT_TABLE:.*]] = llvm.getelementptr %[[OUT]][%[[SEVENTH]]]
 // CHECK: %[[TABLE:.*]] = llvm.load %[[AT_TABLE]]
 
 // The keys are handed over in words, in an array per call and not per row.
-// CHECK: %[[KEYS:.*]] = llvm.alloca %c1_i64 x i64
+// CHECK: %[[KEYS:.*]] = llvm.alloca %[[ONE_I64]] x i64
 
 // A new group's measures start at the identity of their aggregate, which
 // is a value of a type and so is the unit's to say. It is the same at
 // every row, so it is written once, above the loop: zero for this sum and
 // zero for this count.
-// CHECK: %[[IDENTITIES:.*]] = llvm.alloca %c2_i64 x i64
-// CHECK: %[[ZERO_SUM:.*]] = arith.constant 0.000000e+00 : f64
-// CHECK: %[[ZERO_COUNT:.*]] = arith.constant 0 : i64
-// CHECK: %[[AT_SUM:.*]] = llvm.getelementptr %[[IDENTITIES]][%c0_i64{{[_0-9]*}}]
+// CHECK: %[[IDENTITIES:.*]] = llvm.alloca %[[TWO_I64]] x i64
+// CHECK: %[[AT_SUM:.*]] = llvm.getelementptr %[[IDENTITIES]][%[[ZERO_I64]]]
 // CHECK: %[[SUM_BITS:.*]] = arith.bitcast %[[ZERO_SUM]] : f64 to i64
 // CHECK: llvm.store %[[SUM_BITS]], %[[AT_SUM]] : i64, !llvm.ptr
-// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[IDENTITIES]][%c1_i64{{[_0-9]*}}]
-// CHECK: llvm.store %[[ZERO_COUNT]], %[[AT_COUNT]] : i64, !llvm.ptr
+// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[IDENTITIES]][%[[ONE_I64]]]
+// CHECK: llvm.store %[[ZERO_I64]], %[[AT_COUNT]] : i64, !llvm.ptr
 
 // The loop carries nothing, unlike the one a global aggregation compiles
 // to: what has been worked out so far is in the table.
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
 
-// The key is an i64 already and goes in as it is, and no key here admits a
-// NULL, so the mask of them is the constant zero.
+// The key is an i64 already and goes in as it is.
 // CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(
-// CHECK: %[[NULLS:.*]] = arith.constant 0 : i64
-// CHECK: %[[AT_KEY:.*]] = llvm.getelementptr %[[KEYS]][%c0_i64{{[_0-9]*}}]
+// CHECK: %[[AT_KEY:.*]] = llvm.getelementptr %[[KEYS]][%[[ZERO_I64]]]
 // CHECK: llvm.store %[[KEY]], %[[AT_KEY]] : i64, !llvm.ptr
-// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
+// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[ZERO_I64]], %[[IDENTITIES]])
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
 // The running total is read out of the group's slot, folded through the
@@ -71,15 +77,14 @@
 // a constant true: the slot started at the identity, so there is no first
 // value to tell from the rest, and nothing reads the flag back.
 // CHECK: %[[TOTAL:.*]] = func.call @meld_load_payload_f64(%[[OUT]], %{{.*}}, %[[SLOT]])
-// CHECK: %[[ALWAYS:.*]] = arith.constant true
-// CHECK: %[[NOT_NULL:.*]] = arith.xori %{{.*}}, %true{{[_0-9]*}} : i1
-// CHECK: %[[FOLDED:.*]]:2 = func.call @meld_fold_sum_f64(%[[TOTAL]], %[[ALWAYS]], %{{.*}}, %[[NOT_NULL]])
+// CHECK: %[[NOT_NULL:.*]] = arith.xori %{{.*}}, %[[TRUE]] : i1
+// CHECK: %[[FOLDED:.*]]:2 = func.call @meld_fold_sum_f64(%[[TOTAL]], %[[TRUE]], %{{.*}}, %[[NOT_NULL]])
 // CHECK: func.call @meld_store_field_nullable_f64(%[[OUT]], %{{.*}}, %[[SLOT]], %[[FOLDED]]#0,
 
 // The count reads its own column back and folds it the same way, with no
 // value to hand over.
 // CHECK: %[[ROWS:.*]] = func.call @meld_load_payload_i64(%[[OUT]], %{{.*}}, %[[SLOT]])
-// CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %true{{[_0-9]*}} : i1
+// CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %[[TRUE]] : i1
 // CHECK: %[[MORE:.*]] = func.call @meld_fold_count_i64(%[[ROWS]], %[[COUNTED]])
 // CHECK: func.call @meld_store_field_i64(%[[OUT]], %{{.*}}, %[[SLOT]], %[[MORE]])
 

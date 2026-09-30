@@ -45,16 +45,19 @@
 // from the validity bitmap beside it.
 // CHECK-LABEL: func.func private @meld_load_field_nullable_i1
 // CHECK-SAME: (%{{.*}}: !llvm.ptr, %{{.*}}: index, %{{.*}}: index) -> (i1, i1)
+// A constant is made once at the top of the function that wants it and
+// used from wherever it is wanted, however deep in the body that is.
+// CHECK-DAG: %[[TRUE:.*]] = arith.constant true
+// CHECK-DAG: %[[FALSE:.*]] = arith.constant false
 // CHECK: %[[PAYLOAD:.*]] = call @meld_load_payload_i1
 // CHECK: %[[NONE:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK: %[[ABSENT:.*]] = llvm.icmp "eq" %{{.*}}, %[[NONE]]
 // CHECK: %[[IS_NULL:.*]] = scf.if %[[ABSENT]] -> (i1) {
-// CHECK:   %[[FALSE:.*]] = arith.constant false
 // CHECK:   scf.yield %[[FALSE]]
 // CHECK: } else {
 // The bit says valid, so the flag is its negation.
 // CHECK:   %[[VALID:.*]] = func.call @meld_load_bit
-// CHECK:   %[[NEGATED:.*]] = arith.xori %[[VALID]]
+// CHECK:   %[[NEGATED:.*]] = arith.xori %[[VALID]], %[[TRUE]]
 // CHECK:   scf.yield %[[NEGATED]]
 // CHECK: }
 // CHECK: return %[[PAYLOAD]], %[[IS_NULL]]

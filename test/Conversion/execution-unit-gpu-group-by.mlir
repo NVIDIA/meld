@@ -57,24 +57,28 @@
 // CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // CHECK-LABEL: func.func @meld_unit_0(
+
+// The column a fold writes to is a constant, and a constant is made once
+// at the top of the unit and used from wherever it is wanted.
+// CHECK-DAG: %[[ALWAYS:.*]] = arith.constant true
+// CHECK-DAG: %[[SUM:.*]] = arith.constant 1 : index
+// CHECK-DAG: %[[LEAST:.*]] = arith.constant 2 : index
+// CHECK-DAG: %[[PART:.*]] = arith.constant 3 : index
+// CHECK-DAG: %[[FREIGHT:.*]] = arith.constant 4 : index
+
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(
 // CHECK: %[[GROUP:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
 // One call a measure, all three into the slot the row's keys came to. A
 // measure over a column that admits NULL counts the row when the value is
 // not one; a measure over a column that does not counts it always.
-// CHECK: %[[SUM:.*]] = arith.constant 1 : index
 // CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %{{.*}} : i1
 // CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[SUM]], %[[GROUP]], %{{.*}}, %[[COUNTED]])
-// CHECK: %[[LEAST:.*]] = arith.constant 2 : index
 // CHECK: call @meld_fold_group_fminimum_nullable_f64(%{{.*}}, %[[LEAST]], %[[GROUP]], %{{.*}}, %{{.*}})
-// CHECK: %[[PART:.*]] = arith.constant 3 : index
-// CHECK: %[[ALWAYS:.*]] = arith.constant true
 // CHECK: call @meld_fold_group_min_nullable_i32(%{{.*}}, %[[PART]], %[[GROUP]], %{{.*}}, %[[ALWAYS]])
 
 // The second sum is the first sum's function again, at another column:
 // what the two measures differ in is all in the call.
-// CHECK: %[[FREIGHT:.*]] = arith.constant 4 : index
 // CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[FREIGHT]], %[[GROUP]], %{{.*}}, %{{.*}})
 
 // The table goes back to the host as the launch left it. Squeezing it is
