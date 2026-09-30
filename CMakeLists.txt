@@ -99,6 +99,33 @@ find_path(MELD_CUDA_INCLUDE_DIR
 cmake_dependent_option(MELD_ENABLE_CUDA "Run compiled plans on NVIDIA GPUs"
   ON "MELD_ENABLE_NVPTX;MELD_CUDA_DRIVER_LIBRARY;MELD_CUDA_INCLUDE_DIR" OFF)
 
+# ...with one exception, which is the runtime. Code a plan calls rather than
+# carries has to be on the card too, and the card cannot be sent C++. So the
+# runtime is compiled a second time, to relocatable PTX, and the driver's own
+# linker resolves the call when the plan is loaded.
+#
+# Compiling it is what nvcc is for, and it is a build-time dependency only:
+# what ships is PTX inside the binary, and the machine that runs it still
+# needs nothing but the driver. A build without nvcc simply has no grouping
+# on the GPU, which the lowering then says rather than discovering at load.
+find_program(MELD_NVCC_EXECUTABLE
+  NAMES nvcc
+  HINTS ${CUDAToolkit_ROOT} /usr/local/cuda
+  PATH_SUFFIXES bin
+  DOC "Path to nvcc, which compiles Meld's runtime for the device")
+
+# The floor the toolkit sets, which is above the one the table needs. A slot
+# is claimed by one thread and filled in before another may read it, and a
+# thread that finds one mid-claim waits for it; a warp before Volta ran in
+# lockstep and would deadlock on that wait. CUDA 13 dropped every
+# architecture below Turing, so the question does not arise.
+set(MELD_DEVICE_RUNTIME_ARCH "compute_75" CACHE STRING
+  "The virtual architecture Meld's device runtime is compiled for")
+
+cmake_dependent_option(MELD_ENABLE_DEVICE_RUNTIME
+  "Compile Meld's runtime for the GPU as well as the host"
+  ON "MELD_ENABLE_CUDA;MELD_NVCC_EXECUTABLE" OFF)
+
 # cuDF's config file expects the targets it was built against to be there
 # already and does not go looking for them, so they are found first. None
 # of this is required: a build that cannot find them simply has no cuDF
@@ -144,6 +171,7 @@ endif()
 
 message(STATUS "Compiling plans to PTX: ${MELD_ENABLE_NVPTX}")
 message(STATUS "Running plans on a GPU: ${MELD_ENABLE_CUDA}")
+message(STATUS "Meld's runtime on a GPU: ${MELD_ENABLE_DEVICE_RUNTIME}")
 message(STATUS "Running relations through cuDF: ${MELD_ENABLE_CUDF}")
 
 configure_file(

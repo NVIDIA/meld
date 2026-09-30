@@ -18,23 +18,112 @@ namespace {
 
 /// A bit of an Arrow bitmap: bit `index` of the buffer is bit `index % 8`
 /// of byte `index / 8`.
-bool bitAt(const uint8_t *bitmap, int64_t index) {
+MELD_RT bool bitAt(const uint8_t *bitmap, int64_t index) {
   return ((bitmap[index >> 3] >> (index & 7)) & 1) != 0;
 }
 
-void setBitTo(uint8_t *bitmap, int64_t index, bool value) {
+MELD_RT void setBitTo(uint8_t *bitmap, int64_t index, bool value) {
   auto mask = static_cast<uint8_t>(uint8_t{1} << (index & 7));
   uint8_t &byte = bitmap[index >> 3];
   byte = static_cast<uint8_t>(value ? byte | mask : byte & ~mask);
 }
 
 /// Whether the `position`th value of a row is NULL.
-bool nullAt(uint64_t nulls, int32_t position) { return ((nulls >> position) & 1) != 0; }
+MELD_RT bool nullAt(uint64_t nulls, int32_t position) { return ((nulls >> position) & 1) != 0; }
+
+//===----------------------------------------------------------------------===//
+// Taking a slot
+//===----------------------------------------------------------------------===//
+
+/// What one slot's claim word says, where the table is shared. It arrives
+/// cleared, so the state a slot starts in has to be the one spelled zero.
+enum : MeldSlotClaim {
+  slotEmpty = 0,
+  /// Taken, with the keys still being written. A slot passes through this
+  /// and does not stay: what it costs a lane that meets it is a wait, not
+  /// an answer.
+  slotFilling = 1,
+  /// Taken, with the keys there to be compared against.
+  slotReady = 2,
+};
+
+#if defined(__CUDA_ARCH__)
+
+// A lane that meets a slot another is filling in waits for it, and a wait
+// is only safe where the lanes of a warp can make progress apart from each
+// other. Before Volta they cannot: a warp runs in lockstep, and a lane
+// spinning on a lock held by a lane of its own warp never sees it
+// released. Independent thread scheduling is what makes the protocol below
+// sound, so the floor is asserted rather than assumed.
+static_assert(__CUDA_ARCH__ >= 700, "Meld's group table needs Volta or newer (sm_70)");
+
+/// Takes the slot at `slot` if nothing holds it, and answers whether this
+/// lane now does.
+///
+/// A lane that finds a slot another took a moment ago and is still filling
+/// in waits here rather than answering: there is nothing to compare
+/// against yet, and no way to tell whether this is the group without
+/// comparing. What it waits for is a handful of stores that cannot fail
+/// partway.
+MELD_RT bool takeSlot(const MeldGroupTable &table, int64_t slot) {
+  auto *claim = static_cast<MeldSlotClaim *>(table.claims) + slot;
+
+  // One indivisible step that both takes the slot and says it is taken,
+  // so that two lanes cannot both believe they took it.
+  MeldSlotClaim held = atomicCAS(claim, slotEmpty, slotFilling);
+  __threadfence();
+  if (held == slotEmpty)
+    return true;
+
+  while (held == slotFilling) {
+    // Room for the lane that holds the slot to finish.
+    __nanosleep(32);
+
+    // Read through memory rather than out of a register: this is what a
+    // spin waits on, and a value the compiler is free to keep never
+    // changes.
+    held = *static_cast<const volatile MeldSlotClaim *>(claim);
+    __threadfence();
+  }
+  return false;
+}
+
+/// Says the slot is readable, and not before everything written into it is
+/// there to be read. The ordering is the point: a lane that sees the claim
+/// sees the keys.
+MELD_RT void publishSlot(const MeldGroupTable &table, int64_t slot) {
+  auto *claim = static_cast<MeldSlotClaim *>(table.claims) + slot;
+  __threadfence();
+  // A card exchanges words of 32 bits and wider, so the release is the
+  // other half of the same compare and exchange. This lane holds the
+  // slot, so what the claim holds is known and the exchange cannot fail.
+  atomicCAS(claim, slotFilling, slotReady);
+}
+
+#else
+
+/// Takes the slot at `slot` if nothing holds it, and answers whether this
+/// thread now does. A chunk has its table to itself, so which slots are
+/// taken is a plain bitmap, read and written with no atomic anywhere near
+/// it: there is nobody to race with and nothing to publish to.
+MELD_RT bool takeSlot(const MeldGroupTable &table, int64_t slot) {
+  auto *claims = static_cast<uint8_t *>(table.claims);
+  if (bitAt(claims, slot))
+    return false;
+  setBitTo(claims, slot, true);
+  return true;
+}
+
+/// Nothing to do: the bit set in taking the slot said all there was to
+/// say, and said it to nobody.
+MELD_RT void publishSlot(const MeldGroupTable &, int64_t) {}
+
+#endif
 
 /// A slot's value, in the low bits of a word and zero above them. Meld
 /// targets little-endian machines only, so a value's bytes are the low
 /// bytes of the word, which is also how the generated code reads it.
-uint64_t wordAt(const MeldColumn &column, int64_t slot) {
+MELD_RT uint64_t wordAt(const MeldColumn &column, int64_t slot) {
   if (column.bytes == 0)
     return bitAt(static_cast<const uint8_t *>(column.values), slot) ? 1 : 0;
 
@@ -44,7 +133,7 @@ uint64_t wordAt(const MeldColumn &column, int64_t slot) {
   return word;
 }
 
-void writeWord(const MeldColumn &column, int64_t slot, uint64_t word) {
+MELD_RT void writeWord(const MeldColumn &column, int64_t slot, uint64_t word) {
   if (column.bytes == 0) {
     setBitTo(static_cast<uint8_t *>(column.values), slot, word != 0);
     return;
@@ -63,7 +152,7 @@ void writeWord(const MeldColumn &column, int64_t slot, uint64_t word) {
 /// each followed by folding the high bits down over the low ones. Keys
 /// arrive in ranges and runs, and a table indexed by the low bits of
 /// something that is not stirred puts all of them in a handful of slots.
-uint64_t mixWord(uint64_t word) {
+MELD_RT uint64_t mixWord(uint64_t word) {
   word ^= word >> 33;
   word *= 0xff51afd7ed558ccdULL;
   word ^= word >> 33;
@@ -73,7 +162,7 @@ uint64_t mixWord(uint64_t word) {
 }
 
 /// Where in the table `keys` wants to be, before any probing.
-int64_t hashSlot(const MeldGroupTable &table, const uint64_t *keys) {
+MELD_RT int64_t hashSlot(const MeldGroupTable &table, const uint64_t *keys) {
   uint64_t hash = 0;
   for (int32_t key = 0; key < table.keyCount; ++key) {
     hash ^= keys[key];
@@ -86,7 +175,8 @@ int64_t hashSlot(const MeldGroupTable &table, const uint64_t *keys) {
 }
 
 /// Whether the group in `slot` is the one `keys` names.
-bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, uint64_t nulls) {
+MELD_RT bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t *keys,
+                       uint64_t nulls) {
   for (int32_t key = 0; key < table.keyCount; ++key) {
     const MeldColumn &column = table.columns[key];
 
@@ -106,13 +196,17 @@ bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, 
   return true;
 }
 
-/// Makes `slot` the group's. Its keys are written once, and they are what
-/// the next row of the group finds and what the scan-out answers with. Its
-/// measures start at the identity of their aggregate, with the validity
-/// bits the buffers arrived with, which are clear and say no value has
-/// been seen yet.
-void claimSlot(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, uint64_t nulls,
-               const uint64_t *measures) {
+/// Fills in a slot this thread has just taken. Its keys are written once,
+/// and they are what the next row of the group finds and what the scan-out
+/// answers with. Its measures start at the identity of their aggregate,
+/// with the validity bits the buffers arrived with, which are clear and
+/// say no value has been seen yet.
+///
+/// All of it happens while the slot is still this thread's alone. What is
+/// written here is read without any atomic at all afterwards, which is
+/// only sound because it is written once and never again.
+MELD_RT void fillSlot(const MeldGroupTable &table, int64_t slot, const uint64_t *keys,
+                      uint64_t nulls, const uint64_t *measures) {
   for (int32_t key = 0; key < table.keyCount; ++key) {
     const MeldColumn &column = table.columns[key];
     writeWord(column, slot, keys[key]);
@@ -121,21 +215,24 @@ void claimSlot(const MeldGroupTable &table, int64_t slot, const uint64_t *keys, 
   }
   for (int32_t column = table.keyCount; column < table.columnCount; ++column)
     writeWord(table.columns[column], slot, measures[column - table.keyCount]);
-
-  setBitTo(table.occupancy, slot, true);
 }
 
-int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t nulls,
-                const uint64_t *measures) {
+MELD_RT int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t nulls,
+                        const uint64_t *measures) {
   // Linear probing: from where the hash lands, walk on while the slots are
   // taken by other groups. The walk ends because the table has room for
   // more slots than the chunk has rows, so some slot is always free.
   int64_t mask = table.slots - 1;
   for (int64_t slot = hashSlot(table, keys);; slot = (slot + 1) & mask) {
-    if (!bitAt(table.occupancy, slot)) {
-      claimSlot(table, slot, keys, nulls, measures);
+    // The slot was free and is now this thread's. Nothing else can be
+    // looking at its keys, because nothing else will believe there are
+    // any until the slot is published.
+    if (takeSlot(table, slot)) {
+      fillSlot(table, slot, keys, nulls, measures);
+      publishSlot(table, slot);
       return slot;
     }
+
     if (keysMatch(table, slot, keys, nulls))
       return slot;
   }
@@ -147,8 +244,8 @@ int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t null
 // What the generated code calls
 //===----------------------------------------------------------------------===//
 
-int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls,
-                        const uint64_t *measureWords) {
+MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
+                                uint64_t keyNulls, const uint64_t *measureWords) {
   // Beside a NULL is whatever the row happened to hold, which is not the
   // same thing beside every NULL, so the word is dropped and the flag
   // alone tells the group. It shares a word with a zero key, which costs a
@@ -161,6 +258,8 @@ int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, u
 }
 
 int64_t meld_group_compact(const MeldGroupTable *table) {
+  const auto *claims = static_cast<const uint8_t *>(table->claims);
+
   // The slots holding a group are scattered over the table, and the rows a
   // unit answers with start at the front of the buffers and touch. So each
   // group is moved down over the free slots ahead of it, which is safe
@@ -168,7 +267,7 @@ int64_t meld_group_compact(const MeldGroupTable *table) {
   // past: nothing is written over before it has been read.
   int64_t written = 0;
   for (int64_t slot = 0; slot < table->slots; ++slot) {
-    if (!bitAt(table->occupancy, slot))
+    if (!bitAt(claims, slot))
       continue;
 
     if (slot != written)

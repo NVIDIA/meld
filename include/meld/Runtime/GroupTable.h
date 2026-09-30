@@ -23,9 +23,14 @@
 // total comes to — is arithmetic on a typed value, and the unit has that
 // value in a register already, so it does it there.
 //
-// One chunk has one table and one thread, so nothing here is atomic. That
-// is also why a GPU cannot run a grouped aggregation yet: its lanes would
-// all be claiming slots in the same table at once.
+// Whether a table is shared is the one thing the two kinds of machine
+// disagree about. A CPU thread has its table to itself — it runs one chunk
+// and writes only that chunk's buffers — so it takes a slot by setting a
+// bit of a bitmap, and pays nothing for company it does not have. Every
+// lane of a GPU launch reaches into the one table, so a slot there is taken
+// with a single atomic on a word of its own and its keys are published
+// behind a fence: until they are, a lane that finds the slot waits rather
+// than comparing against keys that have not landed.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,6 +38,20 @@
 #define MELD_RUNTIME_GROUPTABLE_H
 
 #include <cstdint>
+
+/// Marks a function the runtime is compiled twice over, once for each kind
+/// of machine that calls it. A device compiler has to be told, and a host
+/// compiler has never heard of the question.
+#if defined(__CUDACC__)
+#define MELD_RT __host__ __device__
+#else
+#define MELD_RT
+#endif
+
+/// What one slot's claim takes where the table is shared and a slot has to
+/// be taken with a single atomic: 16 bits, the narrowest a card will
+/// compare and exchange.
+using MeldSlotClaim = uint16_t;
 
 /// One column of the table, which is one column of the answer.
 struct MeldColumn {
@@ -63,10 +82,16 @@ struct MeldGroupTable {
   /// found by. The rest are the unit's to fill in.
   int32_t keyCount;
 
-  /// One bit per slot, saying whether a group has claimed it. The keys
-  /// cannot say this themselves: every bit pattern in a column is a value
-  /// somebody might group by.
-  uint8_t *occupancy;
+  /// Which slots hold a group. The keys cannot say this themselves: every
+  /// bit pattern in a column is a value somebody might group by.
+  ///
+  /// How it says so is the one thing about a table that differs by side,
+  /// and it is why this is untyped. A table of its own is a bitmap, one
+  /// bit per slot. A table shared by a launch is an array of
+  /// `MeldSlotClaim`, one word per slot, because a slot there is taken
+  /// with a single atomic and a word is the narrowest a card will compare
+  /// and exchange. Either arrives cleared, which is an empty table.
+  void *claims;
 
   /// How many slots there are, always a power of two.
   int64_t slots;
@@ -96,12 +121,17 @@ extern "C" {
 /// arrive, so two keys that are to count as one value have to arrive
 /// spelled the same way — which is what the unit canonicalising a float
 /// key is for.
-int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords, uint64_t keyNulls,
-                        const uint64_t *measureWords);
+MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
+                                uint64_t keyNulls, const uint64_t *measureWords);
 
 /// Moves the slots that hold a group down to the front of the columns and
 /// answers with how many there were. A table is sparse by construction and
 /// the rows a unit answers with have to be next to each other.
+///
+/// This one is not compiled for the device, and cannot be: it moves a slot
+/// down over the free slots ahead of it, which is only safe because one
+/// thread walks the table in order. Many threads at once would write over
+/// slots the others have not read.
 int64_t meld_group_compact(const MeldGroupTable *table);
 
 } // extern "C"

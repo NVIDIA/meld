@@ -25,6 +25,10 @@
 /// Whether compiled plans can be run on a GPU. This needs the CUDA driver.
 #cmakedefine01 MELD_ENABLE_CUDA
 
+/// Whether Meld's own runtime was compiled for the device too, which is
+/// what lets a kernel call it. This needs nvcc, at build time only.
+#cmakedefine01 MELD_ENABLE_DEVICE_RUNTIME
+
 /// Whether relations can be run through cuDF's own kernels.
 #cmakedefine01 MELD_ENABLE_CUDF
 

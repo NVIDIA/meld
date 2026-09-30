@@ -237,15 +237,16 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
   SmallVector<void *> inputPointers = flatten(inputs);
   SmallVector<void *> outputPointers = flatten(outputs);
 
-  // What the columns cannot say about the table follows them. The occupancy
-  // bitmap arrives zeroed, which is an empty table.
-  std::shared_ptr<arrow::Buffer> occupancy;
+  // What the columns cannot say about the table follows them. Which slots
+  // are taken is a bitmap, because a chunk has its table to itself: it
+  // arrives cleared, which is an empty table.
+  std::shared_ptr<arrow::Buffer> claims;
   MeldGroupTable groupTable{};
   if (grouped) {
-    ARROW_ASSIGN_OR_RAISE(occupancy, arrow::AllocateEmptyBitmap(slots));
+    ARROW_ASSIGN_OR_RAISE(claims, arrow::AllocateEmptyBitmap(slots));
     groupTable =
         MeldGroupTable{outputColumns.data(), static_cast<int32_t>(outputColumns.size()),
-                       static_cast<int32_t>(aggregation.keys), occupancy->mutable_data(), slots};
+                       static_cast<int32_t>(aggregation.keys), claims->mutable_data(), slots};
     outputPointers.push_back(&groupTable);
   }
 

@@ -11,8 +11,10 @@
 #if MELD_ENABLE_CUDA
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Runtime/DeviceRuntime.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <arrow/api.h>
@@ -20,6 +22,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <cstring>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -334,7 +337,43 @@ std::string CudaDevice::architecture() const {
 
 arrow::Status CudaDevice::load(const std::string &ptx) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
-  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&state->module, ptx.c_str()), "load the compiled plan");
+
+  // A plan does not arrive alone: what it calls rather than carries is
+  // Meld's runtime, compiled for the device at build time and linked
+  // against it here. The driver's own linker does it, so both sides stay
+  // PTX until the card they will run on is known, which is now.
+  const char *runtime = deviceRuntimePtx();
+
+  // Room for the driver to say why, which it will not otherwise: a link
+  // that cannot resolve a call reports a plain error code and keeps the
+  // name of the symbol to itself.
+  std::string errors(4096, '\0');
+  CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
+  void *values[] = {errors.data(), reinterpret_cast<void *>(errors.size())};
+
+  CUlinkState link = nullptr;
+  MELD_CUDA_RETURN_NOT_OK(cuLinkCreate(std::size(options), options, values, &link),
+                          "start linking a plan");
+  auto closeLink = llvm::make_scope_exit([&] { cuLinkDestroy(link); });
+
+  auto add = [&](const char *image, const char *name) {
+    // The driver reads the image but does not take it, and everything
+    // handed over here outlives the link below.
+    return check(cuLinkAddData(link, CU_JIT_INPUT_PTX, const_cast<char *>(image),
+                               std::strlen(image) + 1, name, 0, nullptr, nullptr),
+                 name);
+  };
+
+  ARROW_RETURN_NOT_OK(add(ptx.c_str(), "add the compiled plan"));
+  if (runtime)
+    ARROW_RETURN_NOT_OK(add(runtime, "add Meld's runtime"));
+
+  void *cubin = nullptr;
+  size_t cubinBytes = 0;
+  if (CUresult completed = cuLinkComplete(link, &cubin, &cubinBytes); completed != CUDA_SUCCESS)
+    return arrow::Status::ExecutionError("could not link a plan for the GPU: ", errors.c_str());
+
+  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&state->module, cubin), "load the compiled plan");
   return arrow::Status::OK();
 }
 
