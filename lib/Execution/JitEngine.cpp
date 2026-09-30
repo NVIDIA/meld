@@ -66,6 +66,8 @@ FailureOr<std::unique_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsign
   PassManager passManager(module.getContext());
   passManager.addPass(createConvertMeldToExecutionUnitPass());
   passManager.addPass(createInlinerPass());
+  passManager.addPass(createCanonicalizerPass());
+  passManager.addPass(createCSEPass());
   passManager.addPass(createSCFToControlFlowPass());
   passManager.addPass(createConvertIndexToLLVMPass());
   passManager.addPass(createArithToLLVMConversionPass());

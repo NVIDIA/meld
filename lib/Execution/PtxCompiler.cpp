@@ -86,6 +86,8 @@ FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef archi
   PassManager passManager(module.getContext());
   passManager.addPass(createConvertMeldToExecutionUnitPass(UnitTarget::Gpu));
   passManager.addPass(createInlinerPass());
+  passManager.addPass(createCanonicalizerPass());
+  passManager.addPass(createCSEPass());
   passManager.addPass(createSCFToControlFlowPass());
   passManager.addPass(createConvertIndexToLLVMPass());
   passManager.addPass(createArithToLLVMConversionPass());
