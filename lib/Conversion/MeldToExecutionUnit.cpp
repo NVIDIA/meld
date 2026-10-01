@@ -377,6 +377,9 @@ private:
                            FieldValue value);
   func::FuncOp foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable);
 
+  func::FuncOp emitOrLookupFunc(StringRef name, FunctionType signature,
+                                function_ref<void(Block *)> emitBody);
+
   OpBuilder &builder_;
   Location loc_;
   ModuleOp module_;
@@ -494,43 +497,30 @@ std::pair<Value, Value> UnitEmitter::threadRows(Value start, Value stride) {
 
 // Resulting function signature: @meld_thread_rows(%arg0: i64, %arg1: i64) -> (i64, i64)
 func::FuncOp UnitEmitter::threadRowsFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(threadRowsName))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type i32 = builder_.getI32Type();
   Type i64 = builder_.getI64Type();
+  return emitOrLookupFunc(
+      threadRowsName, builder_.getFunctionType({i64, i64}, {i64, i64}), [&](Block *entry) {
+        Value start = entry->getArgument(0);
+        Value stride = entry->getArgument(1);
+        auto widen = [&](Value value) -> Value {
+          return builder_.create<arith::ExtUIOp>(loc_, i64, value);
+        };
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, threadRowsName, moduleBuilder.getFunctionType({i64, i64}, {i64, i64}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+        Value lane = builder_.create<arith::AddIOp>(
+            loc_, widen(builder_.create<NVVM::ThreadIdXOp>(loc_, i32)),
+            builder_.create<arith::MulIOp>(loc_,
+                                           widen(builder_.create<NVVM::BlockIdXOp>(loc_, i32)),
+                                           widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32))));
+        Value lanes = builder_.create<arith::MulIOp>(
+            loc_, widen(builder_.create<NVVM::GridDimXOp>(loc_, i32)),
+            widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32)));
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+        Value firstRow = builder_.create<arith::AddIOp>(loc_, start, lane);
+        Value rowStride = builder_.create<arith::MulIOp>(loc_, stride, lanes);
 
-  Value start = entry->getArgument(0);
-  Value stride = entry->getArgument(1);
-  auto widen = [&](Value value) -> Value {
-    return builder_.create<arith::ExtUIOp>(loc_, i64, value);
-  };
-
-  Value lane = builder_.create<arith::AddIOp>(
-      loc_, widen(builder_.create<NVVM::ThreadIdXOp>(loc_, i32)),
-      builder_.create<arith::MulIOp>(loc_, widen(builder_.create<NVVM::BlockIdXOp>(loc_, i32)),
-                                     widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32))));
-  Value lanes =
-      builder_.create<arith::MulIOp>(loc_, widen(builder_.create<NVVM::GridDimXOp>(loc_, i32)),
-                                     widen(builder_.create<NVVM::BlockDimXOp>(loc_, i32)));
-
-  Value firstRow = builder_.create<arith::AddIOp>(loc_, start, lane);
-  Value rowStride = builder_.create<arith::MulIOp>(loc_, stride, lanes);
-
-  builder_.create<func::ReturnOp>(loc_, ValueRange{firstRow, rowStride});
-  return funcOp;
+        builder_.create<func::ReturnOp>(loc_, ValueRange{firstRow, rowStride});
+      });
 }
 
 Value UnitEmitter::claimOutputRow() {
@@ -540,31 +530,17 @@ Value UnitEmitter::claimOutputRow() {
 
 // Resulting function signature: @meld_claim_row(%arg0: !llvm.ptr) -> index
 func::FuncOp UnitEmitter::claimOutputRowFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(claimRowName))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return emitOrLookupFunc(
+      claimRowName, builder_.getFunctionType({pointer}, {indexType}), [&](Block *entry) {
+        Value claimed =
+            builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, entry->getArgument(0),
+                                               constantI64(1), LLVM::AtomicOrdering::monotonic);
+        Value row = builder_.create<arith::IndexCastOp>(loc_, indexType, claimed);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, claimRowName, moduleBuilder.getFunctionType({pointer}, {indexType}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
-
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
-
-  Value claimed =
-      builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, entry->getArgument(0),
-                                         constantI64(1), LLVM::AtomicOrdering::monotonic);
-  Value row = builder_.create<arith::IndexCastOp>(loc_, indexType, claimed);
-
-  builder_.create<func::ReturnOp>(loc_, row);
-  return funcOp;
+        builder_.create<func::ReturnOp>(loc_, row);
+      });
 }
 
 //===----------------------------------------------------------------------===//
@@ -577,40 +553,27 @@ Value UnitEmitter::loadBit(Value bitmap, Value index) {
 
 // Resulting function signature: @meld_load_bit(%arg0: !llvm.ptr, %arg1: index) -> i1
 func::FuncOp UnitEmitter::loadBitFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(loadBitName))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type i1 = builder_.getI1Type();
   Type i8 = builder_.getI8Type();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return emitOrLookupFunc(
+      loadBitName, builder_.getFunctionType({pointer, builder_.getIndexType()}, {i1}),
+      [&](Block *entry) {
+        Value bitmap = entry->getArgument(0);
+        Value index = entry->getArgument(1);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, loadBitName, moduleBuilder.getFunctionType({pointer, builder_.getIndexType()}, {i1}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+        Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
+        Value bytePointer = builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap,
+                                                         ValueRange{asOffset(byteIndex)});
+        Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+        Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
+        Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
+        Value shifted = builder_.create<arith::ShRUIOp>(loc_, byte, shift);
+        Value bit = builder_.create<arith::TruncIOp>(loc_, i1, shifted);
 
-  Value bitmap = entry->getArgument(0);
-  Value index = entry->getArgument(1);
-
-  Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
-  Value bytePointer =
-      builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap, ValueRange{asOffset(byteIndex)});
-  Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
-
-  Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
-  Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
-  Value shifted = builder_.create<arith::ShRUIOp>(loc_, byte, shift);
-  Value bit = builder_.create<arith::TruncIOp>(loc_, i1, shifted);
-
-  builder_.create<func::ReturnOp>(loc_, bit);
-  return funcOp;
+        builder_.create<func::ReturnOp>(loc_, bit);
+      });
 }
 
 void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
@@ -619,69 +582,56 @@ void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
 
 // Resulting function signature: @meld_store_bit(%arg0: !llvm.ptr, %arg1: index, %arg2: i1)
 func::FuncOp UnitEmitter::storeBitFunc() {
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(storeBitName))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type i1 = builder_.getI1Type();
   Type i8 = builder_.getI8Type();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return emitOrLookupFunc(
+      storeBitName, builder_.getFunctionType({pointer, builder_.getIndexType(), i1}, {}),
+      [&](Block *entry) {
+        Value bitmap = entry->getArgument(0);
+        Value index = entry->getArgument(1);
+        Value value = entry->getArgument(2);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, storeBitName, moduleBuilder.getFunctionType({pointer, builder_.getIndexType(), i1}, {}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+        // Setting a bit is a read and a write of the byte around it, and on a
+        // GPU the other bits of that byte belong to other lanes: eight rows to
+        // a byte, written by eight lanes at once, of which seven would lose
+        // their bit. So the device sets it in one indivisible step instead, on
+        // the 32-bit word containing it, which is the smallest an NVIDIA card
+        // will do atomically.
+        //
+        // Word and bit are worked out the way Arrow lays a bitmap out, which
+        // reads a word the same way on any machine Meld targets: both are
+        // little-endian, so bit `i` of the buffer is bit `i % 32` of word
+        // `i / 32`.
+        if (onGpu()) {
+          Type i32 = builder_.getI32Type();
+          Value wordIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(5));
+          Value wordPointer = builder_.create<LLVM::GEPOp>(loc_, pointer, i32, bitmap,
+                                                           ValueRange{asOffset(wordIndex)});
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+          Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(31));
+          Value shift = builder_.create<arith::IndexCastOp>(loc_, i32, bitIndex);
+          Value mask = builder_.create<arith::ShLIOp>(loc_, oneOf(i32), shift);
+          Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, zeroOf(i32));
 
-  Value bitmap = entry->getArgument(0);
-  Value index = entry->getArgument(1);
-  Value value = entry->getArgument(2);
+          builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
+                                             LLVM::AtomicOrdering::monotonic);
+          builder_.create<func::ReturnOp>(loc_);
+          return;
+        }
+        Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
+        Value bytePointer = builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap,
+                                                         ValueRange{asOffset(byteIndex)});
+        Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
 
-  // Setting a bit is a read and a write of the byte around it, and on a
-  // GPU the other bits of that byte belong to other lanes: eight rows to
-  // a byte, written by eight lanes at once, of which seven would lose
-  // their bit. So the device sets it in one indivisible step instead, on
-  // the 32-bit word containing it, which is the smallest an NVIDIA card
-  // will do atomically.
-  //
-  // Word and bit are worked out the way Arrow lays a bitmap out, which
-  // reads a word the same way on any machine Meld targets: both are
-  // little-endian, so bit `i` of the buffer is bit `i % 32` of word
-  // `i / 32`.
-  if (onGpu()) {
-    Type i32 = builder_.getI32Type();
-    Value wordIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(5));
-    Value wordPointer =
-        builder_.create<LLVM::GEPOp>(loc_, pointer, i32, bitmap, ValueRange{asOffset(wordIndex)});
-
-    Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(31));
-    Value shift = builder_.create<arith::IndexCastOp>(loc_, i32, bitIndex);
-    Value mask = builder_.create<arith::ShLIOp>(loc_, oneOf(i32), shift);
-    Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, zeroOf(i32));
-
-    builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
-                                       LLVM::AtomicOrdering::monotonic);
-    builder_.create<func::ReturnOp>(loc_);
-    return funcOp;
-  }
-  Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, constantIndex(3));
-  Value bytePointer =
-      builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap, ValueRange{asOffset(byteIndex)});
-  Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
-
-  Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
-  Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
-  Value mask = builder_.create<arith::ShLIOp>(loc_, oneOf(i8), shift);
-  Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, zeroOf(i8));
-  builder_.create<LLVM::StoreOp>(loc_, builder_.create<arith::OrIOp>(loc_, byte, bits),
-                                 bytePointer);
-  builder_.create<func::ReturnOp>(loc_);
-  return funcOp;
+        Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, constantIndex(7));
+        Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
+        Value mask = builder_.create<arith::ShLIOp>(loc_, oneOf(i8), shift);
+        Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, zeroOf(i8));
+        builder_.create<LLVM::StoreOp>(loc_, builder_.create<arith::OrIOp>(loc_, byte, bits),
+                                       bytePointer);
+        builder_.create<func::ReturnOp>(loc_);
+      });
 }
 
 Value UnitEmitter::loadBufferPointer(Value table, Value which) {
@@ -725,36 +675,23 @@ func::FuncOp UnitEmitter::loadPayloadFunc(Type payload) {
   std::string name = loadPayloadPrefix.str();
   llvm::raw_string_ostream(name) << payload;
 
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return emitOrLookupFunc(
+      name, builder_.getFunctionType({pointer, indexType, indexType}, {payload}),
+      [&](Block *entry) {
+        Value table = entry->getArgument(0);
+        Value column = entry->getArgument(1);
+        Value row = entry->getArgument(2);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType}, {payload}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
-
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
-
-  Value table = entry->getArgument(0);
-  Value column = entry->getArgument(1);
-  Value row = entry->getArgument(2);
-
-  Value loaded =
-      isBitPacked(payload)
-          ? loadBit(valuesPointer(table, column), row)
-          : builder_
-                .create<LLVM::LoadOp>(loc_, payload, payloadPointer(table, column, payload, row))
-                .getResult();
-  builder_.create<func::ReturnOp>(loc_, loaded);
-  return funcOp;
+        Value loaded = isBitPacked(payload)
+                           ? loadBit(valuesPointer(table, column), row)
+                           : builder_
+                                 .create<LLVM::LoadOp>(loc_, payload,
+                                                       payloadPointer(table, column, payload, row))
+                                 .getResult();
+        builder_.create<func::ReturnOp>(loc_, loaded);
+      });
 }
 
 FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, Value row) {
@@ -779,49 +716,36 @@ func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
   std::string name = loadFieldPrefix.str() + "nullable_";
   llvm::raw_string_ostream(name) << payload;
 
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type i1 = builder_.getI1Type();
   Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return emitOrLookupFunc(
+      name, builder_.getFunctionType({pointer, indexType, indexType}, {payload, i1}),
+      [&](Block *entry) {
+        Value table = entry->getArgument(0);
+        Value column = entry->getArgument(1);
+        Value row = entry->getArgument(2);
+        Value loaded = loadPayload(table, column, payload, row);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType}, {payload, i1}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+        // Arrow leaves out a validity bitmap whose every bit is set, and the
+        // runtime passes a null pointer in its place. Nothing is NULL then.
+        Value validity = validityPointer(table, column);
+        Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
+                                                     builder_.create<LLVM::ZeroOp>(loc_, pointer));
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+        auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, absent,
+                                               /*withElseRegion=*/true);
+        {
+          OpBuilder::InsertionGuard guard(builder_);
+          builder_.setInsertionPointToStart(ifOp.thenBlock());
+          builder_.create<scf::YieldOp>(loc_, ValueRange{constantFalse()});
 
-  Value table = entry->getArgument(0);
-  Value column = entry->getArgument(1);
-  Value row = entry->getArgument(2);
-  Value loaded = loadPayload(table, column, payload, row);
+          builder_.setInsertionPointToStart(ifOp.elseBlock());
+          builder_.create<scf::YieldOp>(loc_, ValueRange{negate(loadBit(validity, row))});
+        }
 
-  // Arrow leaves out a validity bitmap whose every bit is set, and the
-  // runtime passes a null pointer in its place. Nothing is NULL then.
-  Value validity = validityPointer(table, column);
-  Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
-                                               builder_.create<LLVM::ZeroOp>(loc_, pointer));
-
-  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, absent,
-                                         /*withElseRegion=*/true);
-  {
-    OpBuilder::InsertionGuard guard(builder_);
-    builder_.setInsertionPointToStart(ifOp.thenBlock());
-    builder_.create<scf::YieldOp>(loc_, ValueRange{constantFalse()});
-
-    builder_.setInsertionPointToStart(ifOp.elseBlock());
-    builder_.create<scf::YieldOp>(loc_, ValueRange{negate(loadBit(validity, row))});
-  }
-
-  builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, ifOp.getResult(0)});
-  return funcOp;
+        builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, ifOp.getResult(0)});
+      });
 }
 
 void UnitEmitter::storeField(Value table, int64_t column, Type fieldType, Value row,
@@ -846,50 +770,36 @@ func::FuncOp UnitEmitter::storeFieldFunc(Type fieldType) {
     name += "nullable_";
   llvm::raw_string_ostream(name) << payload;
 
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type i1 = builder_.getI1Type();
   Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
 
   SmallVector<Type> arguments{pointer, indexType, indexType, payload};
   if (nullable)
     arguments.push_back(i1);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp =
-      moduleBuilder.create<func::FuncOp>(loc, name, moduleBuilder.getFunctionType(arguments, {}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+  return emitOrLookupFunc(name, builder_.getFunctionType(arguments, {}), [&](Block *entry) {
+    Value table = entry->getArgument(0);
+    Value column = entry->getArgument(1);
+    Value row = entry->getArgument(2);
+    Value stored = entry->getArgument(3);
+    Value values = valuesPointer(table, column);
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+    if (isBitPacked(payload)) {
+      storeBit(values, row, stored);
+    } else {
+      Value element =
+          builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
+      builder_.create<LLVM::StoreOp>(loc_, stored, element);
+    }
 
-  Value table = entry->getArgument(0);
-  Value column = entry->getArgument(1);
-  Value row = entry->getArgument(2);
-  Value stored = entry->getArgument(3);
-  Value values = valuesPointer(table, column);
+    // The validity bitmap arrives zeroed, which reads as every row NULL, so
+    // a row that is not says so with its bit.
+    if (nullable)
+      storeBit(validityPointer(table, column), row, negate(entry->getArgument(4)));
 
-  if (isBitPacked(payload)) {
-    storeBit(values, row, stored);
-  } else {
-    Value element =
-        builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values, ValueRange{asOffset(row)});
-    builder_.create<LLVM::StoreOp>(loc_, stored, element);
-  }
-
-  // The validity bitmap arrives zeroed, which reads as every row NULL, so
-  // a row that is not says so with its bit.
-  if (nullable)
-    storeBit(validityPointer(table, column), row, negate(entry->getArgument(4)));
-
-  builder_.create<func::ReturnOp>(loc_);
-  return funcOp;
+    builder_.create<func::ReturnOp>(loc_);
+  });
 }
 
 //===----------------------------------------------------------------------===//
@@ -1464,10 +1374,6 @@ func::FuncOp UnitEmitter::foldAccumulatorFunc(const Accumulator &accumulator) {
   name += "_";
   llvm::raw_string_ostream(name) << payload;
 
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
-    return existing;
-
-  MLIRContext *context = builder_.getContext();
   Type i1 = builder_.getI1Type();
 
   // A measure that can see no rows at all carries a flag saying whether it
@@ -1482,54 +1388,46 @@ func::FuncOp UnitEmitter::foldAccumulatorFunc(const Accumulator &accumulator) {
   }
   argumentTypes.push_back(i1);
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, name, moduleBuilder.getFunctionType(argumentTypes, resultTypes));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+  return emitOrLookupFunc(
+      name, builder_.getFunctionType(argumentTypes, resultTypes), [&](Block *entry) {
+        Value running = entry->getArgument(0);
+        Value seen = tracksSeen ? entry->getArgument(1) : Value();
+        Value value = tracksSeen ? entry->getArgument(2) : Value();
+        Value counts = entry->getArguments().back();
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+        Value candidate;
+        switch (accumulator.kind) {
+        case AggregateKind::Sum:
+          candidate = isa<FloatType>(payload)
+                          ? builder_.create<arith::AddFOp>(loc_, running, value).getResult()
+                          : builder_.create<arith::AddIOp>(loc_, running, value).getResult();
+          break;
+        case AggregateKind::Count:
+          candidate = builder_.create<arith::AddIOp>(loc_, running, oneOf(payload));
+          break;
+        case AggregateKind::Min:
+        case AggregateKind::Max: {
+          bool wantMin = accumulator.kind == AggregateKind::Min;
+          Value against =
+              isa<FloatType>(payload)
+                  ? (wantMin ? builder_.create<arith::MinimumFOp>(loc_, running, value).getResult()
+                             : builder_.create<arith::MaximumFOp>(loc_, running, value).getResult())
+                  : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value).getResult()
+                             : builder_.create<arith::MaxSIOp>(loc_, running, value).getResult());
+          // The first value seen is the answer so far; there is nothing to compare
+          // it against, and zero would be the wrong thing to compare it against.
+          candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value);
+          break;
+        }
+        }
 
-  Value running = entry->getArgument(0);
-  Value seen = tracksSeen ? entry->getArgument(1) : Value();
-  Value value = tracksSeen ? entry->getArgument(2) : Value();
-  Value counts = entry->getArguments().back();
+        SmallVector<Value> updated{
+            builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
+        if (tracksSeen)
+          updated.push_back(builder_.create<arith::OrIOp>(loc_, seen, counts));
 
-  Value candidate;
-  switch (accumulator.kind) {
-  case AggregateKind::Sum:
-    candidate = isa<FloatType>(payload)
-                    ? builder_.create<arith::AddFOp>(loc_, running, value).getResult()
-                    : builder_.create<arith::AddIOp>(loc_, running, value).getResult();
-    break;
-  case AggregateKind::Count:
-    candidate = builder_.create<arith::AddIOp>(loc_, running, oneOf(payload));
-    break;
-  case AggregateKind::Min:
-  case AggregateKind::Max: {
-    bool wantMin = accumulator.kind == AggregateKind::Min;
-    Value against =
-        isa<FloatType>(payload)
-            ? (wantMin ? builder_.create<arith::MinimumFOp>(loc_, running, value).getResult()
-                       : builder_.create<arith::MaximumFOp>(loc_, running, value).getResult())
-            : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value).getResult()
-                       : builder_.create<arith::MaxSIOp>(loc_, running, value).getResult());
-    // The first value seen is the answer so far; there is nothing to compare
-    // it against, and zero would be the wrong thing to compare it against.
-    candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value);
-    break;
-  }
-  }
-
-  SmallVector<Value> updated{builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
-  if (tracksSeen)
-    updated.push_back(builder_.create<arith::OrIOp>(loc_, seen, counts));
-
-  builder_.create<func::ReturnOp>(loc_, updated);
-  return funcOp;
+        builder_.create<func::ReturnOp>(loc_, updated);
+      });
 }
 
 FailureOr<SmallVector<FieldValue>> UnitEmitter::measureArguments(ArrayRef<FieldValue> row) {
@@ -1676,10 +1574,9 @@ Value UnitEmitter::packWords(Value buffer, ArrayRef<FieldValue> values) {
 //   @meld_pack_words_nullable_f64_i64(%arg0: !llvm.ptr, %arg1: f64, %arg2: i1,
 //                                     %arg3: i64) -> i64
 func::FuncOp UnitEmitter::packWordsFunc(ArrayRef<FieldValue> values) {
-  MLIRContext *context = builder_.getContext();
   Type i1 = builder_.getI1Type();
   Type i64 = builder_.getI64Type();
-  Type pointer = LLVM::LLVMPointerType::get(context);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
 
   // Which word a value goes in is where it stands among them, so the
   // types in order are the whole of what tells two packings apart.
@@ -1697,40 +1594,27 @@ func::FuncOp UnitEmitter::packWordsFunc(ArrayRef<FieldValue> values) {
       argumentTypes.push_back(i1);
   }
 
-  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
-    return existing;
+  return emitOrLookupFunc(name, builder_.getFunctionType(argumentTypes, {i64}), [&](Block *entry) {
+    Value buffer = entry->getArgument(0);
+    unsigned argument = 1;
 
-  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, name, moduleBuilder.getFunctionType(argumentTypes, {i64}));
-  funcOp.setPrivate();
-  Block *entry = funcOp.addEntryBlock();
+    Value nulls = constantI64(0);
+    for (auto [position, value] : llvm::enumerate(values)) {
+      Value payload = entry->getArgument(argument++);
+      Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer,
+                                              ValueRange{constantI64(position)});
+      builder_.create<LLVM::StoreOp>(loc_, valueBits(payload), at);
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(entry);
-  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+      if (!value.nullable())
+        continue;
+      Value bit = builder_.create<arith::ShLIOp>(
+          loc_, builder_.create<arith::ExtUIOp>(loc_, i64, entry->getArgument(argument++)),
+          constantI64(position));
+      nulls = builder_.create<arith::OrIOp>(loc_, nulls, bit);
+    }
 
-  Value buffer = entry->getArgument(0);
-  unsigned argument = 1;
-
-  Value nulls = constantI64(0);
-  for (auto [position, value] : llvm::enumerate(values)) {
-    Value payload = entry->getArgument(argument++);
-    Value at =
-        builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer, ValueRange{constantI64(position)});
-    builder_.create<LLVM::StoreOp>(loc_, valueBits(payload), at);
-
-    if (!value.nullable())
-      continue;
-    Value bit = builder_.create<arith::ShLIOp>(
-        loc_, builder_.create<arith::ExtUIOp>(loc_, i64, entry->getArgument(argument++)),
-        constantI64(position));
-    nulls = builder_.create<arith::OrIOp>(loc_, nulls, bit);
-  }
-
-  builder_.create<func::ReturnOp>(loc_, nulls);
-  return funcOp;
+    builder_.create<func::ReturnOp>(loc_, nulls);
+  });
 }
 
 LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
@@ -1839,46 +1723,52 @@ func::FuncOp UnitEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator
     name += "nullable_";
   llvm::raw_string_ostream(name) << payload;
 
+  Type i1 = builder_.getI1Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return emitOrLookupFunc(
+      name, builder_.getFunctionType({pointer, indexType, indexType, payload, i1}, {}),
+      [&](Block *entry) {
+        Value table = entry->getArgument(0);
+        Value column = entry->getArgument(1);
+        Value slot = entry->getArgument(2);
+        Value contribution = entry->getArgument(3);
+        Value counts = entry->getArgument(4);
+
+        // A row the measure does not count folds the aggregate's identity in
+        // rather than branching around the fold: folding an identity leaves a
+        // running total as it was, which is what a NULL is to do to it.
+        Value folded =
+            builder_.create<arith::SelectOp>(loc_, counts, contribution, identityOf(accumulator));
+        builder_.create<LLVM::AtomicRMWOp>(loc_, operation,
+                                           payloadPointer(table, column, payload, slot), folded,
+                                           LLVM::AtomicOrdering::monotonic);
+
+        // Whether the group has seen a value is the measure's own validity bit,
+        // and a bit is only ever set into: a row that counts says so, a row
+        // that does not leaves the bit as it found it.
+        if (nullable)
+          storeBit(validityPointer(table, column), slot, counts);
+
+        builder_.create<func::ReturnOp>(loc_);
+      });
+}
+
+func::FuncOp UnitEmitter::emitOrLookupFunc(StringRef name, FunctionType signature,
+                                           function_ref<void(Block *)> emitBody) {
   if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
     return existing;
 
-  MLIRContext *context = builder_.getContext();
-  Type i1 = builder_.getI1Type();
-  Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(context);
-
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  Location loc = UnknownLoc::get(context);
-  auto funcOp = moduleBuilder.create<func::FuncOp>(
-      loc, name, moduleBuilder.getFunctionType({pointer, indexType, indexType, payload, i1}, {}));
+  Location loc = UnknownLoc::get(builder_.getContext());
+  auto funcOp = moduleBuilder.create<func::FuncOp>(loc, name, signature);
   funcOp.setPrivate();
   Block *entry = funcOp.addEntryBlock();
 
   OpBuilder::InsertionGuard guard(builder_);
   builder_.setInsertionPointToStart(entry);
   llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
-
-  Value table = entry->getArgument(0);
-  Value column = entry->getArgument(1);
-  Value slot = entry->getArgument(2);
-  Value contribution = entry->getArgument(3);
-  Value counts = entry->getArgument(4);
-
-  // A row the measure does not count folds the aggregate's identity in
-  // rather than branching around the fold: folding an identity leaves a
-  // running total as it was, which is what a NULL is to do to it.
-  Value folded =
-      builder_.create<arith::SelectOp>(loc_, counts, contribution, identityOf(accumulator));
-  builder_.create<LLVM::AtomicRMWOp>(loc_, operation, payloadPointer(table, column, payload, slot),
-                                     folded, LLVM::AtomicOrdering::monotonic);
-
-  // Whether the group has seen a value is the measure's own validity bit,
-  // and a bit is only ever set into: a row that counts says so, a row
-  // that does not leaves the bit as it found it.
-  if (nullable)
-    storeBit(validityPointer(table, column), slot, counts);
-
-  builder_.create<func::ReturnOp>(loc_);
+  emitBody(entry);
   return funcOp;
 }
 
