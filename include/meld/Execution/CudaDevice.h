@@ -22,6 +22,8 @@
 
 #if MELD_ENABLE_CUDA
 
+#include "meld/Execution/ExecutionUnitABI.h"
+
 #include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/StringRef.h"
@@ -49,14 +51,36 @@ struct GpuLaunchShape {
   int64_t lanes() const { return static_cast<int64_t>(blockSize) * gridSize; }
 };
 
-/// How a unit that groups reads its output buffers: the first
-/// `keyColumns` of them hold a group's keys and the rest its measures,
-/// and a row is a slot of a hash table rather than the next row. No keys
-/// is a unit that does not group, and reads its buffers as rows.
-struct GroupShape {
-  int32_t keyColumns = 0;
+/// One chunk as a kernel sees it: its columns on the card, room there for
+/// the rows a unit may write, and the group table over that room when the
+/// unit groups.
+///
+/// Getting a chunk onto the card is a copy in and reading its answer back
+/// a copy out, because Arrow's buffers are the host's. A backend that
+/// keeps columns on the GPU between operations is what cuDF is for.
+class CudaChunkExecutor {
+public:
+  ~CudaChunkExecutor();
+  CudaChunkExecutor(CudaChunkExecutor &&) noexcept;
+  CudaChunkExecutor &operator=(CudaChunkExecutor &&) noexcept;
+  CudaChunkExecutor(const CudaChunkExecutor &) = delete;
+  CudaChunkExecutor &operator=(const CudaChunkExecutor &) = delete;
 
-  bool groups() const { return keyColumns != 0; }
+  /// Runs the kernel named `kernel` over these buffers, spread over the
+  /// card as `shape` says, and returns the rows it produced.
+  ///
+  /// A unit that groups leaves each group wherever its keys hashed to and
+  /// says nothing about how many it met, so what comes back is squeezed
+  /// down to the groups there are: the room made for it was the table's
+  /// slots, and the rows returned are fewer.
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> run(StringRef kernel, GpuLaunchShape shape);
+
+private:
+  friend class CudaDevice;
+  struct State;
+  explicit CudaChunkExecutor(std::unique_ptr<State> state);
+
+  std::unique_ptr<State> state;
 };
 
 /// One GPU, with Meld's compiled kernels loaded onto it.
@@ -73,30 +97,27 @@ public:
   /// This is what the plan should be compiled for.
   std::string architecture() const;
 
-  /// Makes the kernels in `ptx` available to `run`. The driver assembles
+  /// Makes the kernels in `ptx` available to run. The driver assembles
   /// it for this particular card, and what it assembles is kept: the same
   /// PTX loaded onto that same card again, here or through another
   /// `CudaDevice` of this process, is loaded rather than assembled afresh.
   arrow::Status load(const std::string &ptx);
 
-  /// Runs the kernel named `kernel` over `chunk` and returns the rows it
-  /// produced, at most `outputCapacity` of them.
+  /// Copies `chunk`'s columns onto the card and reserves room there for
+  /// the `outputCapacity` rows of `outputSchema` a unit may write, with a
+  /// group table over that room when the unit groups — in which case the
+  /// room is the table's slots rather than rows of the answer.
   ///
-  /// The chunk's buffers go to the GPU and the results come back: this is
-  /// a copy in and a copy out, because Arrow's buffers are the host's. A
-  /// backend that keeps columns on the GPU between operations is what cuDF
-  /// is for.
-  ///
-  /// A unit that groups is given a group table over its output buffers,
-  /// and what comes back of it is squeezed down to the groups there are:
-  /// `outputCapacity` is the table's slots then, and the rows returned are
-  /// fewer.
-  arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-  run(StringRef kernel, const arrow::RecordBatch &chunk,
-      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-      GpuLaunchShape shape, GroupShape groups = {});
+  /// What runs over the buffers is `CudaChunkExecutor::run`. The two are
+  /// separate because they are different work: this moves a chunk's worth
+  /// of memory, and that launches a kernel.
+  arrow::Result<CudaChunkExecutor>
+  prepareInputAndOutput(const arrow::RecordBatch &chunk,
+                        const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
+                        GroupShape groups = {});
 
 private:
+  friend class CudaChunkExecutor;
   struct State;
   explicit CudaDevice(std::unique_ptr<State> state);
 

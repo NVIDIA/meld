@@ -204,3 +204,24 @@ std::optional<int32_t> mlir::meld::valueBytesOf(const arrow::DataType &type) {
     return std::nullopt;
   }
 }
+
+arrow::Result<std::shared_ptr<arrow::ArrayData>>
+mlir::meld::allocateColumn(const arrow::Field &field, int64_t rows) {
+  std::shared_ptr<arrow::Buffer> values;
+  // A boolean column is a bitmap rather than an array of elements, which
+  // is how the generated code reads one too.
+  if (field.type()->id() == arrow::Type::BOOL) {
+    ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateEmptyBitmap(rows));
+  } else {
+    const auto &fixedWidth = static_cast<const arrow::FixedWidthType &>(*field.type());
+    ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateBuffer(arrow::bit_util::BytesForBits(
+                                      static_cast<int64_t>(fixedWidth.bit_width()) * rows)));
+  }
+
+  std::shared_ptr<arrow::Buffer> validity;
+  if (field.nullable()) {
+    ARROW_ASSIGN_OR_RAISE(validity, arrow::AllocateEmptyBitmap(rows));
+  }
+
+  return arrow::ArrayData::Make(field.type(), rows, {std::move(validity), std::move(values)});
+}

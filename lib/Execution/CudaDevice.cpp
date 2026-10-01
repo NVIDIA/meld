@@ -436,7 +436,11 @@ GpuLaunchShape GpuLaunchShape::resolve(int64_t rows) const {
 }
 
 //===----------------------------------------------------------------------===//
-// CudaDevice
+// State
+//
+// What a card and a chunk on it hold. Both are here, ahead of either's
+// methods, because each knows the other: a chunk is prepared by a device,
+// and running it reaches for the module that device loaded.
 //===----------------------------------------------------------------------===//
 
 struct CudaDevice::State {
@@ -452,6 +456,31 @@ struct CudaDevice::State {
   /// depends on what the process was allowed to see.
   std::string uuid;
 };
+
+struct CudaChunkExecutor::State {
+  /// The card the buffers are on, which is also where the kernel that
+  /// reads them is loaded. A chunk is prepared and run within one run of
+  /// a plan, and the plan holds the device for all of it.
+  CudaDevice *device = nullptr;
+
+  std::shared_ptr<arrow::Schema> outputSchema;
+  int64_t rows = 0;
+
+  /// The rows there is room for, which is the table's slots when the unit
+  /// groups.
+  int64_t capacity = 0;
+  GroupShape groups;
+
+  DeviceTable inputs;
+  LaunchOutputs outputs;
+
+  /// The table over the output buffers, when the unit groups.
+  DeviceGroupTable table;
+};
+
+//===----------------------------------------------------------------------===//
+// CudaDevice
+//===----------------------------------------------------------------------===//
 
 CudaDevice::CudaDevice(std::unique_ptr<State> state) : state(std::move(state)) {}
 
@@ -522,44 +551,68 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
   return arrow::Status::OK();
 }
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-CudaDevice::run(StringRef kernel, const arrow::RecordBatch &chunk,
-                const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-                GpuLaunchShape shape, GroupShape groups) {
+arrow::Result<CudaChunkExecutor>
+CudaDevice::prepareInputAndOutput(const arrow::RecordBatch &chunk,
+                                  const std::shared_ptr<arrow::Schema> &outputSchema,
+                                  int64_t outputCapacity, GroupShape groups) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
-  CUfunction function = nullptr;
-  MELD_CUDA_RETURN_NOT_OK(cuModuleGetFunction(&function, state->module, kernel.str().c_str()),
-                          "find a compiled unit");
+  auto prepared = std::make_unique<CudaChunkExecutor::State>();
+  prepared->device = this;
+  prepared->outputSchema = outputSchema;
+  prepared->rows = chunk.num_rows();
+  prepared->capacity = outputCapacity;
+  prepared->groups = groups;
 
-  // A copy in and a copy out, because Arrow's buffers are the host's. Both
-  // sides stay alive until the results have been read back, which is what
-  // holds the device memory the launch works over.
-  ARROW_ASSIGN_OR_RAISE(DeviceTable inputs, inputsToDevice(chunk));
-  ARROW_ASSIGN_OR_RAISE(LaunchOutputs outputs, allocateOutputs(*outputSchema, outputCapacity));
-
-  DeviceGroupTable table;
+  // The chunk holds both sides of the copy until its answer has been read
+  // back, which is what keeps the device memory a launch works over.
+  ARROW_ASSIGN_OR_RAISE(prepared->inputs, inputsToDevice(chunk));
+  ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(table,
-                          groupTableToDevice(*outputSchema, outputs, groups, outputCapacity));
+    ARROW_ASSIGN_OR_RAISE(prepared->table, groupTableToDevice(*outputSchema, prepared->outputs,
+                                                              groups, outputCapacity));
   }
 
-  ARROW_ASSIGN_OR_RAISE(int64_t written,
-                        launch(function, chunk.num_rows(), inputs, outputs.device, shape));
-  if (!groups.groups() && written > outputCapacity)
-    return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
-                                         outputCapacity);
+  return CudaChunkExecutor(std::move(prepared));
+}
 
-  ARROW_RETURN_NOT_OK(outputsToHost(outputs));
+//===----------------------------------------------------------------------===//
+// CudaChunkExecutor
+//===----------------------------------------------------------------------===//
+
+CudaChunkExecutor::CudaChunkExecutor(std::unique_ptr<State> state) : state(std::move(state)) {}
+
+CudaChunkExecutor::CudaChunkExecutor(CudaChunkExecutor &&) noexcept = default;
+
+CudaChunkExecutor &CudaChunkExecutor::operator=(CudaChunkExecutor &&) noexcept = default;
+
+CudaChunkExecutor::~CudaChunkExecutor() = default;
+
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaChunkExecutor::run(StringRef kernel,
+                                                                          GpuLaunchShape shape) {
+  const CudaDevice::State &card = *state->device->state;
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(card.context), "use a context");
+
+  CUfunction function = nullptr;
+  MELD_CUDA_RETURN_NOT_OK(cuModuleGetFunction(&function, card.module, kernel.str().c_str()),
+                          "find a compiled unit");
+
+  ARROW_ASSIGN_OR_RAISE(int64_t written,
+                        launch(function, state->rows, state->inputs, state->outputs.device, shape));
+  if (!state->groups.groups() && written > state->capacity)
+    return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
+                                         state->capacity);
+
+  ARROW_RETURN_NOT_OK(outputsToHost(state->outputs));
 
   // A unit that groups leaves each group where its keys hashed to and says
   // nothing about how many it met: the table is what answers that, and
   // only once it is back here.
-  if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(written, compactGroups(outputs, table, groups));
+  if (state->groups.groups()) {
+    ARROW_ASSIGN_OR_RAISE(written, compactGroups(state->outputs, state->table, state->groups));
   }
 
-  return toRecordBatch(outputs, written, outputSchema);
+  return toRecordBatch(state->outputs, written, state->outputSchema);
 }
 
 #endif // MELD_ENABLE_CUDA

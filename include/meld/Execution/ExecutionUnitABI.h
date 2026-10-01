@@ -101,6 +101,16 @@ inline int64_t groupTableCapacity(int64_t numRows) {
       std::bit_ceil(static_cast<uint64_t>(std::max<int64_t>(numRows, 1)) * 2));
 }
 
+/// How a unit that groups reads its output buffers: the first
+/// `keyColumns` of them hold a group's keys and the rest its measures,
+/// and a row is a slot of a hash table rather than the next row. No keys
+/// is a unit that does not group, and reads its buffers as rows.
+struct GroupShape {
+  int32_t keyColumns = 0;
+
+  bool groups() const { return keyColumns != 0; }
+};
+
 /// The type of a compiled execution unit, as the runtime calls it.
 using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numRows, void **inputs,
                                  void **outputs, int64_t *outputRows);

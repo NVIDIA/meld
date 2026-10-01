@@ -1,6 +1,7 @@
 set(MELD_EXECUTION_SOURCES
   ArrowTable.cpp
   CompilationPipeline.cpp
+  CpuChunkExecutor.cpp
   JitEngine.cpp
   RunPlan.cpp
   Target.cpp)

@@ -58,6 +58,13 @@ arrow::Status writeTable(StringRef path, const arrow::Table &table);
 /// told: all it does with a value is move it from one slot to another.
 std::optional<int32_t> valueBytesOf(const arrow::DataType &type);
 
+/// Room for `rows` rows of `field`: its values, and a validity bitmap
+/// when the field admits NULL. Bitmaps are zeroed because everything that
+/// fills a column here only ever sets bits in one, and a validity bitmap
+/// of zeroes reads as every row NULL, which is what an unwritten row is.
+arrow::Result<std::shared_ptr<arrow::ArrayData>> allocateColumn(const arrow::Field &field,
+                                                                int64_t rows);
+
 } // namespace mlir::meld
 
 #endif // MELD_EXECUTION_ARROWTABLE_H
