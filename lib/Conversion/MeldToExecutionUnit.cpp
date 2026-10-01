@@ -808,8 +808,8 @@ FailureOr<FieldValue> UnitEmitter::emitAndOr(const Call &call) {
     }
 
     Value settled = builder_.create<arith::OrIOp>(loc_, settles(result), settles(next));
-    Value isNull = builder_.create<arith::AndIOp>(loc_, isAnyNull({result, next}),
-                                                  context_.negate(settled));
+    Value isNull =
+        builder_.create<arith::AndIOp>(loc_, isAnyNull({result, next}), context_.negate(settled));
     // Settled decides the answer: false for `and`, true for `or`. Where
     // nothing settles it and nothing is NULL, both arguments are known.
     Value payload =
@@ -1567,10 +1567,9 @@ void UnitEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned c
                            ? context_.oneOf(accumulator.payload)
                            : value.payload;
   bool nullable = isa<NullableType>(outputFieldTypes_[column]);
-  builder_.create<func::CallOp>(
-      loc_, foldGroupAtomicallyFunc(accumulator, nullable),
-      ValueRange{outputTable_, context_.constantIndex(column), slot, contribution,
-                 measureCounts(accumulator, value)});
+  builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
+                                ValueRange{outputTable_, context_.constantIndex(column), slot,
+                                           contribution, measureCounts(accumulator, value)});
 }
 
 // Resulting function signature, where the name says which atomic folds and
