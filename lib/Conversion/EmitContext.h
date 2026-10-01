@@ -1,0 +1,142 @@
+//===- EmitContext.h - What every emitter shares ----------------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// The vocabulary the emitters of a unit have in common: where code is being
+// written, what machine it is for, the constants it stands on, and the
+// helpers that are shared across functions rather than written out at every
+// row.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_LIB_CONVERSION_EMITCONTEXT_H
+#define MELD_LIB_CONVERSION_EMITCONTEXT_H
+
+#include "meld/Conversion/MeldToExecutionUnit.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/DenseMap.h"
+
+namespace mlir::meld {
+
+//===----------------------------------------------------------------------===//
+// Values as the generated code carries them
+//===----------------------------------------------------------------------===//
+
+/// One field of the row being computed. A type that admits NULL is two
+/// registers, the payload and the flag saying the payload means nothing; a
+/// type that does not is the payload alone. A NULL's payload is zero, so
+/// that code reading it without consulting the flag still reads something
+/// defined.
+struct FieldValue {
+  Value payload;
+  Value isNull;
+
+  bool nullable() const { return static_cast<bool>(isNull); }
+};
+
+//===----------------------------------------------------------------------===//
+// EmitContext
+//===----------------------------------------------------------------------===//
+
+/// What the emitters of one unit share. It is held by reference rather than
+/// copied, because the location is ambient and moves: a helper shared by
+/// every row is built under its own location, and every emitter writing
+/// into it has to see that rather than the location of the row that first
+/// asked for it.
+class EmitContext {
+public:
+  EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
+              UnitTarget unitTarget)
+      : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
+        unitTarget_(unitTarget) {}
+
+  OpBuilder &builder() { return builder_; }
+
+  /// The location code is being written under. Mutable because
+  /// `emitOrLookupFunc` swaps in the shared function's own location while
+  /// its body is built.
+  Location &loc() { return loc_; }
+
+  ModuleOp module() const { return module_; }
+
+  /// The functions the plan declared, which is what a call or a measure
+  /// names.
+  SymbolTable &planSymbols() const { return planSymbols_; }
+
+  bool onGpu() const { return unitTarget_ == UnitTarget::Gpu; }
+
+  /// The type a field is held in, which is also how Arrow stores it: a date
+  /// is a day count, a timestamp a tick count, everything else itself.
+  Type payloadType(Type fieldType) const;
+
+  /// Whether a field's values buffer is a bitmap rather than an array of
+  /// elements, which is how Arrow stores booleans.
+  static bool isBitPacked(Type payloadType);
+
+  /// Ends the block being built with the state it carries to the next
+  /// iteration, if it carries any. MLIR's builders write the `scf.yield`
+  /// themselves for a loop or conditional with no results, and a block
+  /// takes only one terminator, so there is nothing left to do for those.
+  /// A loop carries nothing only when a GPU lane is streaming rows out: it
+  /// claims each output row as it writes it, so no position has to travel
+  /// with the loop. A GPU lane that aggregates carries its running totals,
+  /// the same as a CPU chunk.
+  void yieldState(ValueRange state);
+
+  /// A constant standing for `value`, made once per function and cached.
+  /// It's defined at the top of the function.
+  Value constantOf(TypedAttr value);
+
+  Value constantIndex(int64_t value);
+  Value constantI64(int64_t value);
+  Value constantTrue();
+  Value constantFalse();
+  Value zeroOf(Type type);
+
+  /// The value one of an integer `type`: the row a count adds, and the
+  /// lone bit a mask is shifted from.
+  Value oneOf(Type type);
+
+  Value negate(Value condition);
+
+  /// A row or byte number as an address computation takes it. Rows are
+  /// counted in `index`, which the loop and the arithmetic around it use,
+  /// and LLVM's getelementptr wants a definite width.
+  Value asOffset(Value indexValue);
+
+  /// A declaration of one of the runtime's functions, added to the module
+  /// the first time it is asked for.
+  LLVM::LLVMFuncOp runtimeFunction(StringRef name, Type result, ArrayRef<Type> arguments);
+
+  /// A private function named `name`, built once per module and returned as
+  /// it stands on every later ask. `emitBody` is called with the builder
+  /// inside the entry block and the shared location in force, and writes
+  /// the terminator itself.
+  func::FuncOp emitOrLookupFunc(StringRef name, FunctionType signature,
+                                function_ref<void(Block *)> emitBody);
+
+private:
+  OpBuilder &builder_;
+  Location loc_;
+  ModuleOp module_;
+  SymbolTable &planSymbols_;
+  UnitTarget unitTarget_;
+
+  /// Constants cache, by function.
+  DenseMap<std::pair<Block *, Attribute>, Value> constants_;
+};
+
+} // namespace mlir::meld
+
+#endif // MELD_LIB_CONVERSION_EMITCONTEXT_H

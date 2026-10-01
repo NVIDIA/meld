@@ -1,0 +1,121 @@
+//===- EmitContext.cpp - What every emitter shares --------------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+#include "EmitContext.h"
+
+#include "meld/Dialect/Meld/IR/MeldOps.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+
+#include "llvm/Support/SaveAndRestore.h"
+
+using namespace mlir;
+using namespace mlir::meld;
+
+//===----------------------------------------------------------------------===//
+// Types and constants
+//===----------------------------------------------------------------------===//
+
+Type EmitContext::payloadType(Type fieldType) const {
+  if (auto nullableType = dyn_cast<NullableType>(fieldType))
+    fieldType = nullableType.getValueType();
+  if (isa<DateType>(fieldType))
+    return builder_.getI32Type();
+  if (isa<TimestampType>(fieldType))
+    return builder_.getI64Type();
+  return fieldType;
+}
+
+bool EmitContext::isBitPacked(Type payloadType) {
+  auto intType = dyn_cast<IntegerType>(payloadType);
+  return intType && intType.getWidth() == 1;
+}
+
+void EmitContext::yieldState(ValueRange state) {
+  if (state.empty())
+    return;
+  builder_.create<scf::YieldOp>(loc_, state);
+}
+
+Value EmitContext::constantOf(TypedAttr value) {
+  // Find the body of the function, which owns the constant.
+  Region *body = builder_.getInsertionBlock()->getParent();
+  while (!body->getParentOp()->hasTrait<OpTrait::IsIsolatedFromAbove>())
+    body = body->getParentOp()->getParentRegion();
+  Block *entry = &body->front();
+
+  Value &cached = constants_[{entry, value}];
+  if (!cached) {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(entry);
+    cached = builder_.create<arith::ConstantOp>(loc_, value);
+  }
+  return cached;
+}
+
+Value EmitContext::constantIndex(int64_t value) { return constantOf(builder_.getIndexAttr(value)); }
+
+Value EmitContext::constantI64(int64_t value) {
+  return constantOf(builder_.getI64IntegerAttr(value));
+}
+
+Value EmitContext::constantTrue() { return constantOf(builder_.getBoolAttr(true)); }
+
+Value EmitContext::constantFalse() { return constantOf(builder_.getBoolAttr(false)); }
+
+Value EmitContext::zeroOf(Type type) {
+  if (auto floatType = dyn_cast<FloatType>(type))
+    return constantOf(
+        builder_.getFloatAttr(floatType, APFloat::getZero(floatType.getFloatSemantics())));
+  return constantOf(builder_.getIntegerAttr(type, 0));
+}
+
+Value EmitContext::oneOf(Type type) { return constantOf(builder_.getIntegerAttr(type, 1)); }
+
+Value EmitContext::negate(Value condition) {
+  return builder_.create<arith::XOrIOp>(loc_, condition, constantTrue());
+}
+
+Value EmitContext::asOffset(Value indexValue) {
+  return builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), indexValue);
+}
+
+//===----------------------------------------------------------------------===//
+// Functions shared by every row
+//===----------------------------------------------------------------------===//
+
+LLVM::LLVMFuncOp EmitContext::runtimeFunction(StringRef name, Type result,
+                                              ArrayRef<Type> arguments) {
+  auto module = builder_.getBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (auto declared = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
+    return declared;
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(module.getBody());
+  return builder_.create<LLVM::LLVMFuncOp>(loc_, name,
+                                           LLVM::LLVMFunctionType::get(result, arguments));
+}
+
+func::FuncOp EmitContext::emitOrLookupFunc(StringRef name, FunctionType signature,
+                                           function_ref<void(Block *)> emitBody) {
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(builder_.getContext());
+  auto funcOp = moduleBuilder.create<func::FuncOp>(loc, name, signature);
+  funcOp.setPrivate();
+  Block *entry = funcOp.addEntryBlock();
+
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(entry);
+  llvm::SaveAndRestore<Location> sharedLoc(loc_, loc);
+  emitBody(entry);
+  return funcOp;
+}
