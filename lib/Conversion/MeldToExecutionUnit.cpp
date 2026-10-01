@@ -18,6 +18,7 @@
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
 
+#include "ColumnAccess.h"
 #include "EmitContext.h"
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
@@ -46,13 +47,8 @@ using namespace mlir::meld;
 
 namespace {
 
-constexpr StringLiteral loadBitName = "meld_load_bit";
-constexpr StringLiteral storeBitName = "meld_store_bit";
 constexpr StringLiteral claimRowName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
-constexpr StringLiteral loadPayloadPrefix = "meld_load_payload_";
-constexpr StringLiteral loadFieldPrefix = "meld_load_field_";
-constexpr StringLiteral storeFieldPrefix = "meld_store_field_";
 constexpr StringLiteral foldGroupPrefix = "meld_fold_group_";
 constexpr StringLiteral foldPrefix = "meld_fold_";
 constexpr StringLiteral packWordsPrefix = "meld_pack_words";
@@ -101,7 +97,7 @@ StringRef aggregateKindName(AggregateKind kind) {
 class UnitEmitter {
 public:
   explicit UnitEmitter(EmitContext &context)
-      : context_(context), builder_(context.builder()), loc_(context.loc()) {}
+      : context_(context), columns_(context), builder_(context.builder()), loc_(context.loc()) {}
 
   /// Emits the body of the unit computing `rootOp` at the builder's
   /// insertion point, reading the unit's parameters from `arguments`. An
@@ -130,46 +126,6 @@ private:
   /// count. Nothing orders the lanes, so nothing orders the rows.
   Value claimOutputRow();
   func::FuncOp claimOutputRowFunc();
-
-  /// Loads bit `index` of the bitmap at `bitmap`, in Arrow's order: byte
-  /// `index / 8`, and within it the bit `index % 8` counting from the least
-  /// significant end.
-  Value loadBit(Value bitmap, Value index);
-  func::FuncOp loadBitFunc();
-
-  /// Writes `value` into bit `index` of `bitmap`.
-  void storeBit(Value bitmap, Value index, Value value);
-  func::FuncOp storeBitFunc();
-
-  /// The `which`th pointer of a flat array of buffer pointers.
-  Value loadBufferPointer(Value table, Value which);
-  Value valuesPointer(Value table, Value column);
-  Value validityPointer(Value table, Value column);
-
-  /// Where column `column`'s `which` pointer sits in that array.
-  Value bufferSlot(Value column, int64_t which);
-
-  /// Where the value of row `row` of a column of `payload` sits. Not for
-  /// a boolean, which is a bit of a bitmap and has no address of its own.
-  Value payloadPointer(Value table, Value column, Type payload, Value row);
-
-  /// The value of a field, without asking whether it is NULL. A running
-  /// total read back out of the table wants this: whether the group has
-  /// seen a value decides what the answer is, not what to fold into.
-  Value loadPayload(Value table, Value column, Type payload, Value row);
-  func::FuncOp loadPayloadFunc(Type payload);
-
-  /// Reads column `column` of `table` at `row`. One function serves every
-  /// column of a type, so the name carries the type rather than the column.
-  /// A column admitting no NULL is read by the payload loader itself, that
-  /// being all there is to reading one.
-  FieldValue loadField(Value table, int64_t column, Type fieldType, Value row);
-  func::FuncOp loadFieldFunc(Type fieldType);
-
-  /// Writes `value` into column `column` of `table` at `row`, named after the
-  /// type the same way the loader is.
-  void storeField(Value table, int64_t column, Type fieldType, Value row, FieldValue value);
-  func::FuncOp storeFieldFunc(Type fieldType);
 
   /// Evaluates `region` with `inputs` bound to its block arguments and
   /// returns what it yields. Bindings made inside are dropped afterwards,
@@ -320,6 +276,7 @@ private:
   func::FuncOp foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable);
 
   EmitContext &context_;
+  ColumnAccess columns_;
 
   /// The two the body of a unit reaches for at every step, aliasing the
   /// context's own. The location is a reference because it moves: a shared
@@ -410,266 +367,6 @@ func::FuncOp UnitEmitter::claimOutputRowFunc() {
         Value row = builder_.create<arith::IndexCastOp>(loc_, indexType, claimed);
 
         builder_.create<func::ReturnOp>(loc_, row);
-      });
-}
-
-//===----------------------------------------------------------------------===//
-// Buffers
-//===----------------------------------------------------------------------===//
-
-Value UnitEmitter::loadBit(Value bitmap, Value index) {
-  return builder_.create<func::CallOp>(loc_, loadBitFunc(), ValueRange{bitmap, index}).getResult(0);
-}
-
-// Resulting function signature: @meld_load_bit(%arg0: !llvm.ptr, %arg1: index) -> i1
-func::FuncOp UnitEmitter::loadBitFunc() {
-  Type i1 = builder_.getI1Type();
-  Type i8 = builder_.getI8Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  return context_.emitOrLookupFunc(
-      loadBitName, builder_.getFunctionType({pointer, builder_.getIndexType()}, {i1}),
-      [&](Block *entry) {
-        Value bitmap = entry->getArgument(0);
-        Value index = entry->getArgument(1);
-
-        Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, context_.constantIndex(3));
-        Value bytePointer = builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap,
-                                                         ValueRange{context_.asOffset(byteIndex)});
-        Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
-
-        Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, context_.constantIndex(7));
-        Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
-        Value shifted = builder_.create<arith::ShRUIOp>(loc_, byte, shift);
-        Value bit = builder_.create<arith::TruncIOp>(loc_, i1, shifted);
-
-        builder_.create<func::ReturnOp>(loc_, bit);
-      });
-}
-
-void UnitEmitter::storeBit(Value bitmap, Value index, Value value) {
-  builder_.create<func::CallOp>(loc_, storeBitFunc(), ValueRange{bitmap, index, value});
-}
-
-// Resulting function signature: @meld_store_bit(%arg0: !llvm.ptr, %arg1: index, %arg2: i1)
-func::FuncOp UnitEmitter::storeBitFunc() {
-  Type i1 = builder_.getI1Type();
-  Type i8 = builder_.getI8Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  return context_.emitOrLookupFunc(
-      storeBitName, builder_.getFunctionType({pointer, builder_.getIndexType(), i1}, {}),
-      [&](Block *entry) {
-        Value bitmap = entry->getArgument(0);
-        Value index = entry->getArgument(1);
-        Value value = entry->getArgument(2);
-
-        // Setting a bit is a read and a write of the byte around it, and on a
-        // GPU the other bits of that byte belong to other lanes: eight rows to
-        // a byte, written by eight lanes at once, of which seven would lose
-        // their bit. So the device sets it in one indivisible step instead, on
-        // the 32-bit word containing it, which is the smallest an NVIDIA card
-        // will do atomically.
-        //
-        // Word and bit are worked out the way Arrow lays a bitmap out, which
-        // reads a word the same way on any machine Meld targets: both are
-        // little-endian, so bit `i` of the buffer is bit `i % 32` of word
-        // `i / 32`.
-        if (context_.onGpu()) {
-          Type i32 = builder_.getI32Type();
-          Value wordIndex = builder_.create<arith::ShRUIOp>(loc_, index, context_.constantIndex(5));
-          Value wordPointer = builder_.create<LLVM::GEPOp>(
-              loc_, pointer, i32, bitmap, ValueRange{context_.asOffset(wordIndex)});
-
-          Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, context_.constantIndex(31));
-          Value shift = builder_.create<arith::IndexCastOp>(loc_, i32, bitIndex);
-          Value mask = builder_.create<arith::ShLIOp>(loc_, context_.oneOf(i32), shift);
-          Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, context_.zeroOf(i32));
-
-          builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
-                                             LLVM::AtomicOrdering::monotonic);
-          builder_.create<func::ReturnOp>(loc_);
-          return;
-        }
-        Value byteIndex = builder_.create<arith::ShRUIOp>(loc_, index, context_.constantIndex(3));
-        Value bytePointer = builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bitmap,
-                                                         ValueRange{context_.asOffset(byteIndex)});
-        Value byte = builder_.create<LLVM::LoadOp>(loc_, i8, bytePointer);
-
-        Value bitIndex = builder_.create<arith::AndIOp>(loc_, index, context_.constantIndex(7));
-        Value shift = builder_.create<arith::IndexCastOp>(loc_, i8, bitIndex);
-        Value mask = builder_.create<arith::ShLIOp>(loc_, context_.oneOf(i8), shift);
-        Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, context_.zeroOf(i8));
-        builder_.create<LLVM::StoreOp>(loc_, builder_.create<arith::OrIOp>(loc_, byte, bits),
-                                       bytePointer);
-        builder_.create<func::ReturnOp>(loc_);
-      });
-}
-
-Value UnitEmitter::loadBufferPointer(Value table, Value which) {
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  Value slot = builder_.create<LLVM::GEPOp>(loc_, pointer, pointer, table,
-                                            ValueRange{context_.asOffset(which)});
-  return builder_.create<LLVM::LoadOp>(loc_, pointer, slot);
-}
-
-Value UnitEmitter::valuesPointer(Value table, Value column) {
-  return loadBufferPointer(table, bufferSlot(column, ExecutionUnitABI::valuesPointerOffset));
-}
-
-Value UnitEmitter::validityPointer(Value table, Value column) {
-  return loadBufferPointer(table, bufferSlot(column, ExecutionUnitABI::validityPointerOffset));
-}
-
-Value UnitEmitter::bufferSlot(Value column, int64_t which) {
-  Value slot = builder_.create<arith::MulIOp>(
-      loc_, column, context_.constantIndex(ExecutionUnitABI::pointersPerColumn));
-  if (which == 0)
-    return slot;
-  return builder_.create<arith::AddIOp>(loc_, slot, context_.constantIndex(which));
-}
-
-Value UnitEmitter::payloadPointer(Value table, Value column, Type payload, Value row) {
-  return builder_.create<LLVM::GEPOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
-                                      payload, valuesPointer(table, column),
-                                      ValueRange{context_.asOffset(row)});
-}
-
-Value UnitEmitter::loadPayload(Value table, Value column, Type payload, Value row) {
-  auto callOp =
-      builder_.create<func::CallOp>(loc_, loadPayloadFunc(payload), ValueRange{table, column, row});
-  return callOp.getResult(0);
-}
-
-// Resulting function signature:
-//   @meld_load_payload_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> i64
-func::FuncOp UnitEmitter::loadPayloadFunc(Type payload) {
-  std::string name = loadPayloadPrefix.str();
-  llvm::raw_string_ostream(name) << payload;
-
-  Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType({pointer, indexType, indexType}, {payload}),
-      [&](Block *entry) {
-        Value table = entry->getArgument(0);
-        Value column = entry->getArgument(1);
-        Value row = entry->getArgument(2);
-
-        Value loaded = EmitContext::isBitPacked(payload)
-                           ? loadBit(valuesPointer(table, column), row)
-                           : builder_
-                                 .create<LLVM::LoadOp>(loc_, payload,
-                                                       payloadPointer(table, column, payload, row))
-                                 .getResult();
-        builder_.create<func::ReturnOp>(loc_, loaded);
-      });
-}
-
-FieldValue UnitEmitter::loadField(Value table, int64_t column, Type fieldType, Value row) {
-  auto callOp = builder_.create<func::CallOp>(
-      loc_, loadFieldFunc(fieldType), ValueRange{table, context_.constantIndex(column), row});
-  Value isNull = isa<NullableType>(fieldType) ? callOp.getResult(1) : Value();
-  return FieldValue{callOp.getResult(0), isNull};
-}
-
-// Resulting function signature:
-//   @meld_load_field_nullable_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> (i64, i1)
-func::FuncOp UnitEmitter::loadFieldFunc(Type fieldType) {
-  Type payload = context_.payloadType(fieldType);
-
-  // Consulting the validity bitmap is the whole of what this adds, so a
-  // column with no bitmap to consult is the payload loader itself.
-  if (!isa<NullableType>(fieldType))
-    return loadPayloadFunc(payload);
-
-  // A date and an i32 are the same load, so they are the same function: the
-  // name says what is read, not what the plan called it.
-  std::string name = loadFieldPrefix.str() + "nullable_";
-  llvm::raw_string_ostream(name) << payload;
-
-  Type i1 = builder_.getI1Type();
-  Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType({pointer, indexType, indexType}, {payload, i1}),
-      [&](Block *entry) {
-        Value table = entry->getArgument(0);
-        Value column = entry->getArgument(1);
-        Value row = entry->getArgument(2);
-        Value loaded = loadPayload(table, column, payload, row);
-
-        // Arrow leaves out a validity bitmap whose every bit is set, and the
-        // runtime passes a null pointer in its place. Nothing is NULL then.
-        Value validity = validityPointer(table, column);
-        Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
-                                                     builder_.create<LLVM::ZeroOp>(loc_, pointer));
-
-        auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, absent,
-                                               /*withElseRegion=*/true);
-        {
-          OpBuilder::InsertionGuard guard(builder_);
-          builder_.setInsertionPointToStart(ifOp.thenBlock());
-          builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
-
-          builder_.setInsertionPointToStart(ifOp.elseBlock());
-          builder_.create<scf::YieldOp>(loc_, ValueRange{context_.negate(loadBit(validity, row))});
-        }
-
-        builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, ifOp.getResult(0)});
-      });
-}
-
-void UnitEmitter::storeField(Value table, int64_t column, Type fieldType, Value row,
-                             FieldValue value) {
-  SmallVector<Value> arguments{table, context_.constantIndex(column), row, value.payload};
-  // A column that admits NULL takes the flag even from a value that cannot be
-  // one, which then says so.
-  if (isa<NullableType>(fieldType))
-    arguments.push_back(value.nullable() ? value.isNull : context_.constantFalse());
-  builder_.create<func::CallOp>(loc_, storeFieldFunc(fieldType), arguments);
-}
-
-// Resulting function signature, the last argument there only for a field that
-// admits NULL:
-//   @meld_store_field_i64(%arg0: !llvm.ptr, %arg1: index, %arg2: index, %arg3: i64, %arg4: i1)
-func::FuncOp UnitEmitter::storeFieldFunc(Type fieldType) {
-  Type payload = context_.payloadType(fieldType);
-  bool nullable = isa<NullableType>(fieldType);
-
-  std::string name = storeFieldPrefix.str();
-  if (nullable)
-    name += "nullable_";
-  llvm::raw_string_ostream(name) << payload;
-
-  Type i1 = builder_.getI1Type();
-  Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-
-  SmallVector<Type> arguments{pointer, indexType, indexType, payload};
-  if (nullable)
-    arguments.push_back(i1);
-
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType(arguments, {}), [&](Block *entry) {
-        Value table = entry->getArgument(0);
-        Value column = entry->getArgument(1);
-        Value row = entry->getArgument(2);
-        Value stored = entry->getArgument(3);
-        Value values = valuesPointer(table, column);
-
-        if (EmitContext::isBitPacked(payload)) {
-          storeBit(values, row, stored);
-        } else {
-          Value element = builder_.create<LLVM::GEPOp>(loc_, pointer, payload, values,
-                                                       ValueRange{context_.asOffset(row)});
-          builder_.create<LLVM::StoreOp>(loc_, stored, element);
-        }
-
-        // The validity bitmap arrives zeroed, which reads as every row NULL, so
-        // a row that is not says so with its bit.
-        if (nullable)
-          storeBit(validityPointer(table, column), row, context_.negate(entry->getArgument(4)));
-
-        builder_.create<func::ReturnOp>(loc_);
       });
 }
 
@@ -1064,7 +761,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
     // a kept row is told from a dropped one.
     Value outputRow = context_.onGpu() ? claimOutputRow() : carried.front();
     for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
-      storeField(outputTable_, column, fieldType, outputRow, row[column]);
+      columns_.storeField(outputTable_, column, fieldType, outputRow, row[column]);
     if (context_.onGpu())
       return SmallVector<Value>{};
     return SmallVector<Value>{
@@ -1366,8 +1063,8 @@ void UnitEmitter::storeAggregate(ValueRange carried) {
   unsigned position = 0;
   for (auto [column, accumulator] : llvm::enumerate(accumulators_)) {
     unsigned width = accumulator.tracksSeen() ? 2 : 1;
-    storeField(outputTable_, column, outputFieldTypes_[column], row,
-               finishAccumulator(accumulator, carried.slice(position, width)));
+    columns_.storeField(outputTable_, column, outputFieldTypes_[column], row,
+                        finishAccumulator(accumulator, carried.slice(position, width)));
     position += width;
   }
   if (!context_.onGpu())
@@ -1530,14 +1227,15 @@ LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
       continue;
     }
 
-    SmallVector<Value> state{loadPayload(outputTable_, context_.constantIndex(column),
-                                         context_.payloadType(fieldType), slot)};
+    SmallVector<Value> state{columns_.loadPayload(outputTable_, context_.constantIndex(column),
+                                                  context_.payloadType(fieldType), slot)};
     if (accumulator.tracksSeen())
       state.push_back(context_.constantTrue());
 
     SmallVector<Value> folded = foldAccumulator(accumulator, state, argument);
-    storeField(outputTable_, column, fieldType, slot,
-               FieldValue{folded[0], context_.negate(measureCounts(accumulator, argument))});
+    columns_.storeField(
+        outputTable_, column, fieldType, slot,
+        FieldValue{folded[0], context_.negate(measureCounts(accumulator, argument))});
   }
   return success();
 }
@@ -1606,14 +1304,14 @@ func::FuncOp UnitEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator
         Value folded =
             builder_.create<arith::SelectOp>(loc_, counts, contribution, identityOf(accumulator));
         builder_.create<LLVM::AtomicRMWOp>(loc_, operation,
-                                           payloadPointer(table, column, payload, slot), folded,
-                                           LLVM::AtomicOrdering::monotonic);
+                                           columns_.payloadPointer(table, column, payload, slot),
+                                           folded, LLVM::AtomicOrdering::monotonic);
 
         // Whether the group has seen a value is the measure's own validity bit,
         // and a bit is only ever set into: a row that counts says so, a row
         // that does not leaves the bit as it found it.
         if (nullable)
-          storeBit(validityPointer(table, column), slot, counts);
+          columns_.storeBit(columns_.validityPointer(table, column), slot, counts);
 
         builder_.create<func::ReturnOp>(loc_);
       });
@@ -1644,7 +1342,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // what it takes to read them that way follows the columns: one pointer,
   // which the unit hands to the runtime unread.
   if (grouped()) {
-    groupTable_ = loadBufferPointer(
+    groupTable_ = columns_.loadBufferPointer(
         outputTable_,
         context_.constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
                                ExecutionUnitABI::groupTablePointerOffset));
@@ -1684,7 +1382,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
 
     SmallVector<FieldValue> scanned;
     for (auto [column, fieldType] : llvm::enumerate(inputFieldTypes))
-      scanned.push_back(loadField(inputTable, column, fieldType, row));
+      scanned.push_back(columns_.loadField(inputTable, column, fieldType, row));
 
     FailureOr<SmallVector<Value>> advanced =
         emitStage(*pipeline, 1, scanned, forOp.getRegionIterArgs());

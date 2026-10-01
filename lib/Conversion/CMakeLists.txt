@@ -1,4 +1,5 @@
 add_mlir_library(MLIRMeldConversion
+  ColumnAccess.cpp
   EmitContext.cpp
   MeldToExecutionUnit.cpp
 
