@@ -175,7 +175,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> CpuChunkExecutor::run(Executi
   // nothing about it depends on the plan, so it is made here rather than
   // emitted into the unit to be made once per run of it.
   if (state->groups.groups())
-    written = compactGroupTable(&state->groupTable);
+    written = compactGroupTable(state->groupTable);
 
   arrow::ArrayVector arrays;
   for (std::shared_ptr<arrow::ArrayData> &data : state->outputData) {

@@ -244,8 +244,10 @@ MELD_RT int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint6
 
 } // namespace
 
-int64_t compactGroupTable(const MeldGroupTable *table) {
-  const auto *claims = static_cast<const uint8_t *>(table->claims);
+namespace mlir::meld {
+
+int64_t compactGroupTable(const MeldGroupTable &table) {
+  const auto *claims = static_cast<const uint8_t *>(table.claims);
 
   // The slots holding a group are scattered over the table, and the rows a
   // unit answers with start at the front of the buffers and touch. So each
@@ -253,13 +255,13 @@ int64_t compactGroupTable(const MeldGroupTable *table) {
   // because a group only ever moves to a slot the scan has already been
   // past: nothing is written over before it has been read.
   int64_t written = 0;
-  for (int64_t slot = 0; slot < table->slots; ++slot) {
+  for (int64_t slot = 0; slot < table.slots; ++slot) {
     if (!bitAt(claims, slot))
       continue;
 
     if (slot != written)
-      for (int32_t index = 0; index < table->columnCount; ++index) {
-        const MeldColumn &column = table->columns[index];
+      for (int32_t index = 0; index < table.columnCount; ++index) {
+        const MeldColumn &column = table.columns[index];
         writeWord(column, written, wordAt(column, slot));
         if (column.validity != nullptr)
           setBitTo(column.validity, written, bitAt(column.validity, slot));
@@ -268,6 +270,8 @@ int64_t compactGroupTable(const MeldGroupTable *table) {
   }
   return written;
 }
+
+} // namespace mlir::meld
 
 //===----------------------------------------------------------------------===//
 // What the generated code calls

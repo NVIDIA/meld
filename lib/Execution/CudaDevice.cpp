@@ -343,9 +343,8 @@ arrow::Result<int64_t> compactGroups(LaunchOutputs &outputs, const DeviceGroupTa
                                  width});
   }
 
-  MeldGroupTable onHost{columns.data(), static_cast<int32_t>(columns.size()), groups.keyColumns,
-                        claimed.data(), table.slots};
-  return compactGroupTable(&onHost);
+  return compactGroupTable({columns.data(), static_cast<int32_t>(columns.size()), groups.keyColumns,
+                            claimed.data(), table.slots});
 }
 
 /// Makes Arrow arrays of the first `rows` rows of what came back.
