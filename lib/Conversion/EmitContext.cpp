@@ -95,8 +95,11 @@ LLVM::LLVMFuncOp EmitContext::runtimeFunction(StringRef name, Type result,
   if (auto declared = module_.lookupSymbol<LLVM::LLVMFuncOp>(name))
     return declared;
 
+  // The declaration belongs to no row in particular, the same as the shared
+  // functions below it, so it is not pinned to the one that first asked.
   OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
-  return moduleBuilder.create<LLVM::LLVMFuncOp>(loc_, name,
+  Location loc = UnknownLoc::get(builder_.getContext());
+  return moduleBuilder.create<LLVM::LLVMFuncOp>(loc, name,
                                                 LLVM::LLVMFunctionType::get(result, arguments));
 }
 
