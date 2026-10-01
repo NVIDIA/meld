@@ -92,14 +92,12 @@ Value EmitContext::asOffset(Value indexValue) {
 
 LLVM::LLVMFuncOp EmitContext::runtimeFunction(StringRef name, Type result,
                                               ArrayRef<Type> arguments) {
-  auto module = builder_.getBlock()->getParentOp()->getParentOfType<ModuleOp>();
-  if (auto declared = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
+  if (auto declared = module_.lookupSymbol<LLVM::LLVMFuncOp>(name))
     return declared;
 
-  OpBuilder::InsertionGuard guard(builder_);
-  builder_.setInsertionPointToStart(module.getBody());
-  return builder_.create<LLVM::LLVMFuncOp>(loc_, name,
-                                           LLVM::LLVMFunctionType::get(result, arguments));
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  return moduleBuilder.create<LLVM::LLVMFuncOp>(loc_, name,
+                                                LLVM::LLVMFunctionType::get(result, arguments));
 }
 
 func::FuncOp EmitContext::emitOrLookupFunc(StringRef name, FunctionType signature,
