@@ -265,7 +265,7 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
 /// Runs `function` over `rows` rows of `inputs` and answers how many rows
 /// it wrote into `outputs`.
 arrow::Result<int64_t> launch(CUfunction function, int64_t rows, const DeviceTable &inputs,
-                              const DeviceTable &outputs, LaunchShape shape) {
+                              const DeviceTable &outputs, GpuLaunchShape shape) {
   // The tables themselves are arrays of pointers, and a unit reads them
   // the same way it reads anything else, so they have to be on the device
   // too.
@@ -417,8 +417,8 @@ llvm::ManagedStatic<CubinCache> assembledImages;
 // LaunchShape
 //===----------------------------------------------------------------------===//
 
-LaunchShape LaunchShape::resolve(int64_t rows) const {
-  LaunchShape resolved = *this;
+GpuLaunchShape GpuLaunchShape::resolve(int64_t rows) const {
+  GpuLaunchShape resolved = *this;
 
   // 256 is the usual compromise: enough lanes in a block to hide memory
   // latency, few enough that a card can hold several blocks at once.
@@ -525,7 +525,7 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 CudaDevice::run(StringRef kernel, const arrow::RecordBatch &chunk,
                 const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-                LaunchShape shape, GroupShape groups) {
+                GpuLaunchShape shape, GroupShape groups) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
   CUfunction function = nullptr;

@@ -29,7 +29,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -160,19 +159,34 @@ struct Aggregation {
   bool groups() const { return keys != 0; }
 };
 
-/// Something that runs one compiled unit over one chunk. Where the unit
-/// runs is the whole of what the two targets disagree about: chunking,
-/// combining running totals and assembling the answer are the same work
-/// either way, and are done once, above this.
-using ChunkRunner = std::function<arrow::Result<std::shared_ptr<arrow::RecordBatch>>(
-    const arrow::RecordBatch &, const std::shared_ptr<arrow::Schema> &)>;
+/// One root's execution unit and what it takes to run it over a chunk.
+/// Where it runs is the whole of what the two targets disagree about:
+/// chunking, combining running totals and assembling the answer are the
+/// same work either way, and are done once, above this.
+struct CompiledUnit {
+  /// What the unit leaves behind in its output buffers, which is not
+  /// something the chunk itself says.
+  Aggregation aggregation;
 
-/// Runs `unit` over one chunk on this machine and returns the rows it
+  /// The machine code of the unit, when it runs on this machine.
+  ExecutionUnitFn code = nullptr;
+
+#if MELD_ENABLE_CUDA
+  /// The card the unit was loaded onto, the name it answers to there and
+  /// the shape its launches were asked to have, when it runs on a GPU.
+  CudaDevice *device = nullptr;
+  std::string kernel;
+  GpuLaunchShape gpuLaunchShape;
+#endif
+};
+
+/// Runs a unit over one chunk on this machine and returns the rows it
 /// produced. A unit that groups reads its output buffers as a hash table,
 /// so it is given more room in them than the rows it will answer with.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runChunkOnCpu(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
-              const std::shared_ptr<arrow::Schema> &outputSchema, const Aggregation &aggregation) {
+runChunkOnCpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
+              const std::shared_ptr<arrow::Schema> &outputSchema) {
+  const Aggregation &aggregation = unit.aggregation;
   bool grouped = aggregation.groups();
   int64_t rows = chunk.num_rows();
   int64_t slots = grouped ? groupTableCapacity(rows) : rows;
@@ -229,7 +243,7 @@ runChunkOnCpu(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
   }
 
   int64_t written = 0;
-  unit(/*start=*/0, /*stride=*/1, rows, inputPointers.data(), outputPointers.data(), &written);
+  unit.code(/*start=*/0, /*stride=*/1, rows, inputPointers.data(), outputPointers.data(), &written);
 
   // A table is sparse by construction and the rows a chunk answers with
   // have to be next to each other, so the groups are squeezed down to the
@@ -249,13 +263,37 @@ runChunkOnCpu(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
   return arrow::RecordBatch::Make(outputSchema, written, std::move(arrays));
 }
 
-/// Runs `runner` over every chunk, `threads` of them at once. The chunks
+#if MELD_ENABLE_CUDA
+/// Runs a unit over one chunk on the card it was loaded onto and returns
+/// the rows it produced.
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+runChunkOnGpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
+              const std::shared_ptr<arrow::Schema> &outputSchema) {
+  const Aggregation &aggregation = unit.aggregation;
+  int64_t rows = chunk.num_rows();
+  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(rows);
+  GroupShape groups{static_cast<int32_t>(aggregation.keys)};
+
+  // A lane that aggregates leaves one row and a lane with no rows leaves
+  // none, so there are as many rows as the smaller of the two. Anything
+  // else passes rows through at most. A unit that groups shares one table
+  // between all the lanes instead, and its room is the table's slots
+  // rather than a row per lane.
+  int64_t capacity = groups.groups()          ? groupTableCapacity(rows)
+                     : aggregation.aggregates ? std::min<int64_t>(shape.lanes(), rows)
+                                              : rows;
+  return unit.device->run(unit.kernel, chunk, outputSchema, std::max<int64_t>(capacity, 1), shape,
+                          groups);
+}
+#endif
+
+/// Runs `unit` over every chunk, `threads` of them at once. The chunks
 /// are independent, so on the CPU this is the whole of the parallelism:
 /// nothing is shared, and each call writes only its own output buffers.
-/// A GPU runner is called with one thread, because its parallelism is
+/// A unit on the GPU is given one thread, because its parallelism is
 /// within a chunk rather than across them.
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
-dispatchChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
+dispatchChunks(const CompiledUnit &unit, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
                const std::shared_ptr<arrow::Schema> &outputSchema, unsigned threads) {
   unsigned workers = std::max(1u, std::min<unsigned>(threads, chunks.size()));
   llvm::DefaultThreadPool pool(llvm::hardware_concurrency(workers));
@@ -263,8 +301,15 @@ dispatchChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::Record
   using ChunkResult = arrow::Result<std::shared_ptr<arrow::RecordBatch>>;
   std::vector<std::shared_future<ChunkResult>> pending;
   pending.reserve(chunks.size());
-  for (const std::shared_ptr<arrow::RecordBatch> &chunk : chunks)
-    pending.push_back(pool.async([&, chunk] { return runner(*chunk, outputSchema); }));
+  for (const std::shared_ptr<arrow::RecordBatch> &chunk : chunks) {
+    pending.push_back(pool.async([&, chunk]() -> ChunkResult {
+#if MELD_ENABLE_CUDA
+      if (unit.device)
+        return runChunkOnGpu(unit, *chunk, outputSchema);
+#endif
+      return runChunkOnCpu(unit, *chunk, outputSchema);
+    }));
+  }
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> results;
   results.reserve(chunks.size());
@@ -275,6 +320,41 @@ dispatchChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::Record
     results.push_back(*result);
   }
   return results;
+}
+
+/// What a plan was compiled to, which is one of the two: the machine code
+/// of its units, or the card its kernels were loaded onto. A plan is
+/// compiled for one target, so whichever of the two is here is the one
+/// its units run on.
+struct CompiledPlan {
+  std::shared_ptr<JitEngine> engine;
+#if MELD_ENABLE_CUDA
+  std::unique_ptr<CudaDevice> gpuDevice;
+  GpuLaunchShape gpuLaunchShape;
+#endif
+};
+
+/// The `index`th unit of `plan`, wherever the plan was compiled to run
+/// it, or nothing when the plan has no such unit.
+FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
+                                       const Aggregation &aggregation) {
+  CompiledUnit unit;
+  unit.aggregation = aggregation;
+
+#if MELD_ENABLE_CUDA
+  if (plan.gpuDevice) {
+    unit.device = plan.gpuDevice.get();
+    unit.kernel = executionUnitPrefix + std::to_string(index);
+    unit.gpuLaunchShape = plan.gpuLaunchShape;
+    return unit;
+  }
+#endif
+
+  FailureOr<ExecutionUnitFn> code = plan.engine->lookupUnit(index);
+  if (failed(code))
+    return failure();
+  unit.code = *code;
+  return unit;
 }
 
 FailureOr<Aggregation> aggregationOf(RootOp rootOp, SymbolTable &planSymbols) {
@@ -600,61 +680,21 @@ combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
   return arrow::RecordBatch::Make(schema, groups.count, std::move(columns));
 }
 
-} // namespace
+// What each root produces has to be read off the plan before compiling,
+// because compiling replaces the plan with its code. What each root reads
+// is in `inputs`, which the caller read off it for the same reason.
+struct RootShape {
+  std::string tableName;
+  std::shared_ptr<arrow::Schema> outputSchema;
+  /// What the root's chunks leave behind for the runtime to fold
+  /// together, or nothing much when the root does not aggregate.
+  Aggregation aggregation;
+};
 
-FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
-  PlanInputs inputs;
-
-  for (PlanOp planOp : module.getOps<PlanOp>()) {
-    for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      NamedTableOp scanOp = scanOf(rootOp);
-      if (!scanOp)
-        return rootOp.emitError() << "the root does not read a table";
-
-      SmallVector<StringRef> columns =
-          llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
-      arrow::Result<std::shared_ptr<arrow::Schema>> schema =
-          toArrowSchema(scanOp.getResult().getType(), columns);
-      if (!schema.ok())
-        return scanOp.emitError() << "the table has no Arrow schema: " << schema.status().message();
-
-      inputs.push_back({tableName(scanOp), *schema});
-    }
-  }
-  return inputs;
-}
-
-FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
-mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
-                    const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
-                    const RunOptions &options) {
-  if (!isAvailable(options.target))
-    return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
-                                      << " target: " << unavailableBecause(options.target);
-
-  // cuDF is not another way of compiling the plan but another thing to
-  // run it, so it takes the plan as it stands and none of what follows
-  // applies to it.
-#if MELD_ENABLE_CUDF
-  if (options.target == Target::Cudf)
-    return runPlanWithCudf(module, tables);
-#endif
-
-  // What each root produces has to be read off the plan before compiling,
-  // because compiling replaces the plan with its code. What each root reads
-  // is in `inputs`, which the caller read off it for the same reason.
-  struct RootShape {
-    std::string tableName;
-    std::shared_ptr<arrow::Schema> outputSchema;
-    /// What the root's chunks leave behind for the runtime to fold
-    /// together, or nothing much when the root does not aggregate.
-    Aggregation aggregation;
-  };
+FailureOr<SmallVector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &inputs) {
   SmallVector<RootShape> shapes;
-
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     SymbolTable planSymbols(planOp);
-
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
       SmallVector<StringRef> names =
           llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
@@ -663,91 +703,25 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
       if (!schema.ok())
         return rootOp.emitError() << "the result has no Arrow schema: "
                                   << schema.status().message();
-
       FailureOr<Aggregation> aggregation = aggregationOf(rootOp, planSymbols);
       if (failed(aggregation))
         return failure();
-
       shapes.push_back({inputs[shapes.size()].tableName, *schema, std::move(*aggregation)});
     }
   }
+  return shapes;
+}
 
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &shapes,
+                ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                const RunOptions &options) {
   Location loc = module.getLoc();
-
-  // Compiling is where the targets part company, and the only place they
-  // do: what comes back either way is something that runs one unit over
-  // one chunk, and everything below works in those terms.
-  std::function<FailureOr<ChunkRunner>(unsigned index, const Aggregation &)> unitRunner;
-  std::shared_ptr<JitEngine> engine;
-#if MELD_ENABLE_CUDA
-  std::unique_ptr<CudaDevice> device;
-#endif
-
-  if (options.target == Target::Cpu) {
-    FailureOr<std::shared_ptr<JitEngine>> compiled = JitEngine::compile(module);
-    if (failed(compiled))
-      return failure();
-    engine = std::move(*compiled);
-
-    unitRunner = [&engine](unsigned index,
-                           const Aggregation &aggregation) -> FailureOr<ChunkRunner> {
-      FailureOr<ExecutionUnitFn> unit = engine->lookupUnit(index);
-      if (failed(unit))
-        return failure();
-      return ChunkRunner([unit = *unit, aggregation](const arrow::RecordBatch &chunk,
-                                                     const std::shared_ptr<arrow::Schema> &schema) {
-        return runChunkOnCpu(unit, chunk, schema, aggregation);
-      });
-    };
-  } else {
-#if MELD_ENABLE_CUDA
-    arrow::Result<std::unique_ptr<CudaDevice>> opened = CudaDevice::open();
-    if (!opened.ok())
-      return emitError(loc) << opened.status().message();
-    device = std::move(*opened);
-
-    // Compiled for the card that is actually here, rather than for the
-    // floor every card can load: the driver would assemble either, but
-    // there is no reason to hide the card's own instructions from it.
-    FailureOr<std::string> ptx = compileToPtx(module, device->architecture());
-    if (failed(ptx))
-      return failure();
-    if (arrow::Status status = device->load(*ptx); !status.ok())
-      return emitError(loc) << status.message();
-
-    LaunchShape requested{options.blockSize, options.gridSize};
-    unitRunner = [&device, requested](unsigned index,
-                                      const Aggregation &aggregation) -> FailureOr<ChunkRunner> {
-      std::string name = executionUnitPrefix + std::to_string(index);
-
-      GroupShape groups{static_cast<int32_t>(aggregation.keys)};
-      return ChunkRunner(
-          [&device, requested, name, groups, aggregates = aggregation.aggregates](
-              const arrow::RecordBatch &chunk, const std::shared_ptr<arrow::Schema> &schema) {
-            int64_t rows = chunk.num_rows();
-            LaunchShape shape = requested.resolve(rows);
-            // A lane that aggregates leaves one row and a lane with no rows
-            // leaves none, so there are as many rows as the smaller of the
-            // two. Anything else passes rows through at most. A unit that
-            // groups shares one table between all the lanes instead, and its
-            // room is the table's slots rather than a row per lane.
-            int64_t capacity = groups.groups() ? groupTableCapacity(rows)
-                               : aggregates    ? std::min<int64_t>(shape.lanes(), rows)
-                                               : rows;
-            return device->run(name, chunk, schema, std::max<int64_t>(capacity, 1), shape, groups);
-          });
-    };
-#else
-    llvm_unreachable("an unavailable target was reported as available");
-#endif
-  }
-
   // A GPU's lanes are its parallelism, so its chunks go one at a time.
   unsigned chunkThreads = options.target == Target::Cpu ? options.threads : 1;
-
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
-    FailureOr<ChunkRunner> unit = unitRunner(index, shape.aggregation);
+    FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation);
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
 
@@ -797,6 +771,81 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
 
     outputs.push_back(*result);
   }
-
   return outputs;
+}
+
+FailureOr<CompiledPlan> compilePlan(ModuleOp module, const RunOptions &options) {
+  CompiledPlan compiledPlan;
+  if (options.target == Target::Cpu) {
+    FailureOr<std::shared_ptr<JitEngine>> compiled = JitEngine::compile(module);
+    if (failed(compiled))
+      return failure();
+    compiledPlan.engine = std::move(*compiled);
+  } else {
+#if MELD_ENABLE_CUDA
+    arrow::Result<std::unique_ptr<CudaDevice>> opened = CudaDevice::open();
+    if (!opened.ok())
+      return emitError(module.getLoc()) << opened.status().message();
+    compiledPlan.gpuDevice = std::move(*opened);
+    FailureOr<std::string> ptx = compileToPtx(module, compiledPlan.gpuDevice->architecture());
+    if (failed(ptx))
+      return failure();
+    if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())
+      return emitError(module.getLoc()) << status.message();
+    compiledPlan.gpuLaunchShape = GpuLaunchShape{options.blockSize, options.gridSize};
+#else
+    llvm_unreachable("an unavailable target was reported as available");
+#endif
+  }
+  return compiledPlan;
+}
+
+} // namespace
+
+FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
+  PlanInputs inputs;
+
+  for (PlanOp planOp : module.getOps<PlanOp>()) {
+    for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
+      NamedTableOp scanOp = scanOf(rootOp);
+      if (!scanOp)
+        return rootOp.emitError() << "the root does not read a table";
+
+      SmallVector<StringRef> columns =
+          llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
+      arrow::Result<std::shared_ptr<arrow::Schema>> schema =
+          toArrowSchema(scanOp.getResult().getType(), columns);
+      if (!schema.ok())
+        return scanOp.emitError() << "the table has no Arrow schema: " << schema.status().message();
+
+      inputs.push_back({tableName(scanOp), *schema});
+    }
+  }
+  return inputs;
+}
+
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
+                    const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                    const RunOptions &options) {
+  if (!isAvailable(options.target))
+    return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
+                                      << " target: " << unavailableBecause(options.target);
+  // cuDF is not another way of compiling the plan but another thing to
+  // run it, so it takes the plan as it stands and none of what follows
+  // applies to it.
+#if MELD_ENABLE_CUDF
+  if (options.target == Target::Cudf)
+    return runPlanWithCudf(module, tables);
+#endif
+
+  const auto shapes = rootShapes(module, inputs);
+  if (failed(shapes))
+    return failure();
+
+  const auto compiledPlan = compilePlan(module, options);
+  if (failed(compiledPlan))
+    return failure();
+
+  return runCompiledPlan(*compiledPlan, *shapes, module, tables, options);
 }

@@ -36,13 +36,13 @@ namespace mlir::meld {
 
 /// How a kernel is spread over the GPU. Zero for either is a request to
 /// choose one from the rows there are to get through.
-struct LaunchShape {
+struct GpuLaunchShape {
   unsigned blockSize = 0;
   unsigned gridSize = 0;
 
   /// The shape this becomes for `rows` rows: enough lanes to cover them,
   /// within what a launch may ask for.
-  LaunchShape resolve(int64_t rows) const;
+  GpuLaunchShape resolve(int64_t rows) const;
 
   /// How many lanes the launch has, which is the most rows of running
   /// totals an aggregating unit can leave behind.
@@ -93,8 +93,8 @@ public:
   /// fewer.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>>
   run(StringRef kernel, const arrow::RecordBatch &chunk,
-      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, LaunchShape shape,
-      GroupShape groups = {});
+      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
+      GpuLaunchShape shape, GroupShape groups = {});
 
 private:
   struct State;
