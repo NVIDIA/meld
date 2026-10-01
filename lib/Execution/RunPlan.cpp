@@ -171,8 +171,8 @@ using ChunkRunner = std::function<arrow::Result<std::shared_ptr<arrow::RecordBat
 /// produced. A unit that groups reads its output buffers as a hash table,
 /// so it is given more room in them than the rows it will answer with.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
-         const std::shared_ptr<arrow::Schema> &outputSchema, const Aggregation &aggregation) {
+runChunkOnCpu(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
+              const std::shared_ptr<arrow::Schema> &outputSchema, const Aggregation &aggregation) {
   bool grouped = aggregation.groups();
   int64_t rows = chunk.num_rows();
   int64_t slots = grouped ? groupTableCapacity(rows) : rows;
@@ -255,8 +255,8 @@ runChunk(ExecutionUnitFn unit, const arrow::RecordBatch &chunk,
 /// A GPU runner is called with one thread, because its parallelism is
 /// within a chunk rather than across them.
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
-runChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
-          const std::shared_ptr<arrow::Schema> &outputSchema, unsigned threads) {
+dispatchChunks(const ChunkRunner &runner, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
+               const std::shared_ptr<arrow::Schema> &outputSchema, unsigned threads) {
   unsigned workers = std::max(1u, std::min<unsigned>(threads, chunks.size()));
   llvm::DefaultThreadPool pool(llvm::hardware_concurrency(workers));
 
@@ -696,7 +696,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
         return failure();
       return ChunkRunner([unit = *unit, aggregation](const arrow::RecordBatch &chunk,
                                                      const std::shared_ptr<arrow::Schema> &schema) {
-        return runChunk(unit, chunk, schema, aggregation);
+        return runChunkOnCpu(unit, chunk, schema, aggregation);
       });
     };
   } else {
@@ -765,7 +765,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
                             << "' in chunks: " << chunks.status().message();
 
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
-        runChunks(*unit, *chunks, shape.outputSchema, chunkThreads);
+        dispatchChunks(*unit, *chunks, shape.outputSchema, chunkThreads);
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
