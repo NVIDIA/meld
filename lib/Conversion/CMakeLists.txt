@@ -1,6 +1,8 @@
 add_mlir_library(MLIRMeldConversion
+  AggregateEmitter.cpp
   ColumnAccess.cpp
   EmitContext.cpp
+  GroupEmitter.cpp
   MeldToExecutionUnit.cpp
   RowExpressionEmitter.cpp
 

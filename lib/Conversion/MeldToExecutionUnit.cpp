@@ -18,13 +18,14 @@
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
 
+#include "AggregateEmitter.h"
 #include "ColumnAccess.h"
 #include "EmitContext.h"
+#include "GroupEmitter.h"
 #include "RowExpressionEmitter.h"
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
-#include "meld/Runtime/GroupTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -35,7 +36,6 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -48,46 +48,6 @@ namespace {
 
 constexpr StringLiteral claimRowName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
-constexpr StringLiteral foldGroupPrefix = "meld_fold_group_";
-constexpr StringLiteral foldPrefix = "meld_fold_";
-constexpr StringLiteral packWordsPrefix = "meld_pack_words";
-
-//===----------------------------------------------------------------------===//
-// Values as the generated code carries them
-//===----------------------------------------------------------------------===//
-
-/// What an aggregate function keeps between rows.
-///
-/// Every one of these is a running value and, for those that can see no
-/// rows at all, a flag saying whether it has seen one. SUM of nothing is
-/// NULL rather than zero, and the flag is how that is told apart from a sum
-/// that happens to be zero. COUNT of nothing is zero, so it carries no flag.
-struct Accumulator {
-  AggregateKind kind;
-  /// The type the running value is held in, which is the measure's own
-  /// result type: Substrait's `sum:fp64` answers in fp64.
-  Type payload;
-  /// Whether the measure is over a value at all. `count()` is not, and
-  /// counts rows.
-  bool hasArgument = true;
-
-  bool tracksSeen() const { return kind != AggregateKind::Count; }
-};
-
-/// What a fold is called, which is the bare name the measure arrived under.
-StringRef aggregateKindName(AggregateKind kind) {
-  switch (kind) {
-  case AggregateKind::Sum:
-    return "sum";
-  case AggregateKind::Count:
-    return "count";
-  case AggregateKind::Min:
-    return "min";
-  case AggregateKind::Max:
-    return "max";
-  }
-  llvm_unreachable("an unhandled aggregate kind");
-}
 
 //===----------------------------------------------------------------------===//
 // UnitEmitter
@@ -96,8 +56,9 @@ StringRef aggregateKindName(AggregateKind kind) {
 class UnitEmitter {
 public:
   explicit UnitEmitter(EmitContext &context)
-      : context_(context), columns_(context), expressions_(context), builder_(context.builder()),
-        loc_(context.loc()) {}
+      : context_(context), columns_(context), expressions_(context),
+        aggregates_(context, expressions_), groups_(context, columns_, expressions_, aggregates_),
+        builder_(context.builder()), loc_(context.loc()) {}
 
   /// Emits the body of the unit computing `rootOp` at the builder's
   /// insertion point, reading the unit's parameters from `arguments`. An
@@ -138,77 +99,14 @@ private:
   FailureOr<SmallVector<Value>> emitStage(ArrayRef<Operation *> pipeline, size_t stage,
                                           ArrayRef<FieldValue> row, ValueRange carried);
 
-  /// Reads the keys and measures of `aggregateOp` and how they accumulate.
-  LogicalResult collectAccumulators(AggregateOp aggregateOp);
-
-  SmallVector<Value> initialAccumulators();
-
-  /// What an aggregate answers over no rows at all, as a value rather than
-  /// as the absence of one: zero for a sum or a count, and for a least or
-  /// a greatest the far end of the type, which any value it meets beats.
-  Value identityOf(const Accumulator &accumulator);
-
-  /// Whether a row is one this measure counts, which every row is except a
-  /// NULL where a value was wanted.
-  Value measureCounts(const Accumulator &accumulator, FieldValue value);
-
-  /// Evaluates the measures region over `row` and returns what each
-  /// measure is to accumulate, in the order of `accumulators_`. A measure
-  /// over nothing at all, which is `count()`, has no value here.
-  FailureOr<SmallVector<FieldValue>> measureArguments(ArrayRef<FieldValue> row);
-
-  /// Folds one row's measure arguments into the running state.
-  FailureOr<SmallVector<Value>> updateAccumulators(ArrayRef<FieldValue> row, ValueRange carried);
-
-  /// One accumulator's state after `value`, which is skipped when NULL.
-  SmallVector<Value> foldAccumulator(const Accumulator &accumulator, ValueRange state,
-                                     FieldValue value);
-  func::FuncOp foldAccumulatorFunc(const Accumulator &accumulator);
-
-  /// What an accumulator answers once every row has been through it.
-  FieldValue finishAccumulator(const Accumulator &accumulator, ValueRange state);
-
   /// Writes the row of running totals this thread arrived at.
   void storeAggregate(ValueRange carried);
-
-  /// Whether the aggregation groups, which is what puts a hash table in
-  /// the output buffers instead of running totals in the loop.
-  bool grouped() const { return groupKeys_ != 0; }
-
-  /// Room for `words` words of a row, in the unit's own frame. One array
-  /// serves every row: it is written and read within the call below it.
-  Value keyBuffer(size_t words);
-
-  /// A key spelled the one way the table is to see it, so that two keys
-  /// standing for one value are the same bits. Only a float needs it.
-  FieldValue canonicalKey(FieldValue key);
-
-  /// A payload as the single word the runtime is handed it in.
-  Value valueBits(Value payload);
-
-  /// Writes `values` into `buffer`, a word each, and answers with the mask
-  /// of which of them are NULL. One function serves every row of a shape,
-  /// so the name carries the types packed and which of them admit NULL,
-  /// that being all the packing depends on.
-  Value packWords(Value buffer, ArrayRef<FieldValue> values);
-  func::FuncOp packWordsFunc(ArrayRef<FieldValue> values);
-
-  /// Accumulates one row into the group it belongs to.
-  LogicalResult emitGroupUpdate(ArrayRef<FieldValue> row);
-
-  /// The atomic this accumulator folds with.
-  LLVM::AtomicBinOp atomicFold(const Accumulator &accumulator);
-
-  /// Folds `value` into the measure the group at `slot` keeps in column
-  /// `column`, while every other lane of the launch may be folding into
-  /// the same slot at the same instant.
-  void foldGroupAtomically(const Accumulator &accumulator, unsigned column, Value slot,
-                           FieldValue value);
-  func::FuncOp foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable);
 
   EmitContext &context_;
   ColumnAccess columns_;
   RowExpressionEmitter expressions_;
+  AggregateEmitter aggregates_;
+  GroupEmitter groups_;
 
   /// The two the body of a unit reaches for at every step, aliasing the
   /// context's own. The location is a reference because it moves: a shared
@@ -223,21 +121,6 @@ private:
   /// Null unless the root aggregates, in which case the loop carries
   /// running totals rather than writing a row per row.
   AggregateOp aggregateOp_;
-  SmallVector<Accumulator> accumulators_;
-
-  /// How many of the output columns are grouping keys, which is none when
-  /// the aggregation groups by nothing. The measures are the columns after
-  /// them.
-  unsigned groupKeys_ = 0;
-
-  /// What the runtime is handed to find a row's slot in the table a
-  /// grouped aggregation builds in the output buffers: the table itself,
-  /// the keys it is handed one row at a time in, and what a measure of a
-  /// group nothing has been folded into yet holds, which is written once
-  /// and read at every claim.
-  Value groupTable_;
-  Value keyWords_;
-  Value measureIdentities_;
 };
 
 //===----------------------------------------------------------------------===//
@@ -341,11 +224,11 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
                                                      ArrayRef<FieldValue> row, ValueRange carried) {
   if (stage == pipeline.size()) {
     if (aggregateOp_) {
-      if (!grouped())
-        return updateAccumulators(row, carried);
+      if (!aggregates_.grouped())
+        return aggregates_.updateAccumulators(row, carried);
       // The table holds what a grouped aggregation has worked out so far,
       // so the loop has nothing to carry from one row to the next.
-      if (failed(emitGroupUpdate(row)))
+      if (failed(groups_.emitUpdate(aggregateOp_, row)))
         return failure();
       return SmallVector<Value>{};
     }
@@ -402,514 +285,21 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
 // Aggregation
 //===----------------------------------------------------------------------===//
 
-LogicalResult UnitEmitter::collectAccumulators(AggregateOp aggregate) {
-  auto keysYield = cast<YieldOp>(aggregate.getKeys().front().getTerminator());
-  groupKeys_ = keysYield.getValues().size();
-
-  // A row's keys are handed to the runtime as a word each, with the NULLs
-  // among them in a word of bits, which is what sets the ceiling.
-  if (groupKeys_ > static_cast<unsigned>(meldMaxGroupKeys))
-    return aggregate.emitError() << "no lowering for a grouped aggregation of more than "
-                                 << meldMaxGroupKeys << " keys";
-
-  auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
-
-  for (Value yielded : measuresYield.getValues()) {
-    auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
-    auto functionOp = context_.planSymbols().lookup<FunctionOp>(measureOp.getCallee());
-    if (!functionOp)
-      return measureOp.emitError() << "callee is not declared in this plan";
-
-    StringRef key = functionOp.getName();
-    StringRef name = key.take_front(key.find(':'));
-
-    std::optional<AggregateKind> kind = aggregateKindOf(key);
-    if (!kind)
-      return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
-
-    Accumulator accumulator;
-    accumulator.kind = *kind;
-    accumulator.payload = context_.payloadType(measureOp.getResult().getType());
-    accumulator.hasArgument = !measureOp.getArguments().empty();
-
-    if (measureOp.getInvocation() == AggregateInvocation::Distinct)
-      return measureOp.emitError() << "no lowering for a distinct aggregate yet";
-
-    if (accumulator.kind != AggregateKind::Count && !accumulator.hasArgument)
-      return measureOp.emitError() << "'" << name << "' has nothing to aggregate";
-
-    if (accumulator.kind != AggregateKind::Count &&
-        context_.payloadType(measureOp.getArguments().front().getType()) != accumulator.payload)
-      return measureOp.emitError()
-             << "no lowering for '" << name << "' answering in a type other than its argument's";
-
-    // A group keeps its running total in the output column and the flag
-    // saying whether it has seen a row in that column's validity bit, so
-    // a measure that needs the flag needs a column with one. That is not
-    // only where to put it: a group every row of which was NULL has no
-    // total, and a column admitting no NULL cannot answer with one.
-    if (grouped() && accumulator.tracksSeen() &&
-        !isa<NullableType>(measureOp.getResult().getType()))
-      return measureOp.emitError()
-             << "no lowering for a grouped '" << name << "' answering in a type admitting no NULL";
-
-    // A group's running total is written over at every row of the group,
-    // and a boolean is a bit of a bitmap, which the unit can set and not
-    // clear. Nothing Meld can add up answers in one anyway.
-    if (grouped() && EmitContext::isBitPacked(accumulator.payload))
-      return measureOp.emitError()
-             << "no lowering for a grouped '" << name << "' answering in a boolean";
-
-    // Every lane of a launch folds into one table, so a fold is one
-    // atomic on the group's slot, and the narrowest a card has is a
-    // 32-bit word.
-    if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() < 32)
-      return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
-                                   << "' answering in fewer than 32 bits";
-
-    accumulators_.push_back(accumulator);
-  }
-  return success();
-}
-
-SmallVector<Value> UnitEmitter::initialAccumulators() {
-  SmallVector<Value> initial;
-  for (const Accumulator &accumulator : accumulators_) {
-    initial.push_back(context_.zeroOf(accumulator.payload));
-    if (accumulator.tracksSeen())
-      initial.push_back(context_.constantFalse());
-  }
-  return initial;
-}
-
-Value UnitEmitter::identityOf(const Accumulator &accumulator) {
-  Type payload = accumulator.payload;
-  bool wantLeast = accumulator.kind == AggregateKind::Min;
-
-  if (auto floatType = dyn_cast<FloatType>(payload)) {
-    if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
-      return context_.zeroOf(payload);
-    return context_.constantOf(builder_.getFloatAttr(
-        floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast)));
-  }
-
-  auto intType = cast<IntegerType>(payload);
-  if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
-    return context_.zeroOf(payload);
-  APInt far = wantLeast ? APInt::getSignedMaxValue(intType.getWidth())
-                        : APInt::getSignedMinValue(intType.getWidth());
-  return context_.constantOf(builder_.getIntegerAttr(intType, far));
-}
-
-Value UnitEmitter::measureCounts(const Accumulator &accumulator, FieldValue value) {
-  // A NULL is not a value, so it changes nothing: not the running value, and
-  // not whether one has been seen.
-  if (!accumulator.hasArgument || !value.nullable())
-    return context_.constantTrue();
-  return context_.negate(value.isNull);
-}
-
-SmallVector<Value> UnitEmitter::foldAccumulator(const Accumulator &accumulator, ValueRange state,
-                                                FieldValue value) {
-  SmallVector<Value> arguments{state[0]};
-  if (accumulator.tracksSeen())
-    arguments.push_back(state[1]);
-  // A count has no value of its own to fold. It counts the rows it counts,
-  // and whether this is one of them is the whole of what it needs.
-  if (accumulator.kind != AggregateKind::Count)
-    arguments.push_back(value.payload);
-  arguments.push_back(measureCounts(accumulator, value));
-
-  auto callOp = builder_.create<func::CallOp>(loc_, foldAccumulatorFunc(accumulator), arguments);
-  return SmallVector<Value>(callOp.getResults());
-}
-
-// Resulting function signatures, the state the loop carries first and then
-// what the row brings to it:
-//   @meld_fold_min_f64(%arg0: f64, %arg1: i1, %arg2: f64, %arg3: i1) -> (f64, i1)
-//   @meld_fold_count_i64(%arg0: i64, %arg1: i1) -> i64
-//
-// Whether the measure's argument admits NULL is not in the name because it
-// is not in the fold: the caller has already come to whether the row
-// counts, which is all the fold asks about it.
-func::FuncOp UnitEmitter::foldAccumulatorFunc(const Accumulator &accumulator) {
-  Type payload = accumulator.payload;
-  bool tracksSeen = accumulator.tracksSeen();
-
-  std::string name = foldPrefix.str();
-  name += aggregateKindName(accumulator.kind);
-  name += "_";
-  llvm::raw_string_ostream(name) << payload;
-
-  Type i1 = builder_.getI1Type();
-
-  // A measure that can see no rows at all carries a flag saying whether it
-  // has, and answers with it; a count needs none, because a count of no
-  // rows is zero and not NULL.
-  SmallVector<Type> argumentTypes{payload};
-  SmallVector<Type> resultTypes{payload};
-  if (tracksSeen) {
-    argumentTypes.push_back(i1);
-    argumentTypes.push_back(payload);
-    resultTypes.push_back(i1);
-  }
-  argumentTypes.push_back(i1);
-
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType(argumentTypes, resultTypes), [&](Block *entry) {
-        Value running = entry->getArgument(0);
-        Value seen = tracksSeen ? entry->getArgument(1) : Value();
-        Value value = tracksSeen ? entry->getArgument(2) : Value();
-        Value counts = entry->getArguments().back();
-
-        Value candidate;
-        switch (accumulator.kind) {
-        case AggregateKind::Sum:
-          candidate = isa<FloatType>(payload)
-                          ? builder_.create<arith::AddFOp>(loc_, running, value).getResult()
-                          : builder_.create<arith::AddIOp>(loc_, running, value).getResult();
-          break;
-        case AggregateKind::Count:
-          candidate = builder_.create<arith::AddIOp>(loc_, running, context_.oneOf(payload));
-          break;
-        case AggregateKind::Min:
-        case AggregateKind::Max: {
-          bool wantMin = accumulator.kind == AggregateKind::Min;
-          Value against =
-              isa<FloatType>(payload)
-                  ? (wantMin ? builder_.create<arith::MinimumFOp>(loc_, running, value).getResult()
-                             : builder_.create<arith::MaximumFOp>(loc_, running, value).getResult())
-                  : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value).getResult()
-                             : builder_.create<arith::MaxSIOp>(loc_, running, value).getResult());
-          // The first value seen is the answer so far; there is nothing to compare
-          // it against, and zero would be the wrong thing to compare it against.
-          candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value);
-          break;
-        }
-        }
-
-        SmallVector<Value> updated{
-            builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
-        if (tracksSeen)
-          updated.push_back(builder_.create<arith::OrIOp>(loc_, seen, counts));
-
-        builder_.create<func::ReturnOp>(loc_, updated);
-      });
-}
-
-FailureOr<SmallVector<FieldValue>> UnitEmitter::measureArguments(ArrayRef<FieldValue> row) {
-  // The measures region computes what the measures are over, and the
-  // measures themselves stand in it as the folds to perform.
-  RowExpressionEmitter::Scope scope(expressions_);
-
-  Block &block = aggregateOp_.getMeasures().front();
-  for (auto [argument, input] : llvm::zip_equal(block.getArguments(), row))
-    expressions_.bind(argument, input);
-
-  DenseMap<Value, FieldValue> arguments;
-  for (Operation &op : block) {
-    if (auto measureOp = dyn_cast<MeasureOp>(op)) {
-      arguments[measureOp.getResult()] =
-          measureOp.getArguments().empty() ? FieldValue{}
-                                           : expressions_.lookup(measureOp.getArguments().front());
-      continue;
-    }
-    if (isa<YieldOp>(op))
-      break;
-    FailureOr<FieldValue> value = expressions_.emitOp(&op);
-    if (failed(value))
-      return failure();
-    expressions_.bind(op.getResult(0), *value);
-  }
-
-  auto measuresYield = cast<YieldOp>(block.getTerminator());
-  return llvm::map_to_vector(measuresYield.getValues(),
-                             [&](Value yielded) { return arguments.lookup(yielded); });
-}
-
-FailureOr<SmallVector<Value>> UnitEmitter::updateAccumulators(ArrayRef<FieldValue> row,
-                                                              ValueRange carried) {
-  FailureOr<SmallVector<FieldValue>> arguments = measureArguments(row);
-  if (failed(arguments))
-    return failure();
-
-  SmallVector<Value> updated;
-  unsigned position = 0;
-  for (auto [accumulator, argument] : llvm::zip_equal(accumulators_, *arguments)) {
-    unsigned width = accumulator.tracksSeen() ? 2 : 1;
-    updated.append(foldAccumulator(accumulator, carried.slice(position, width), argument));
-    position += width;
-  }
-  return updated;
-}
-
-FieldValue UnitEmitter::finishAccumulator(const Accumulator &accumulator, ValueRange state) {
-  if (!accumulator.tracksSeen())
-    return FieldValue{state[0], Value()};
-  // SUM, MIN and MAX of no rows at all are NULL, not zero.
-  return FieldValue{state[0], context_.negate(state[1])};
-}
-
 void UnitEmitter::storeAggregate(ValueRange carried) {
   // Every GPU lane arrives at running totals of its own and leaves them as
   // a row, exactly as every CPU chunk does. The runtime folds all of those
   // rows into the one the plan asked for, however many threads left them.
   Value row = context_.onGpu() ? claimOutputRow() : context_.constantIndex(0);
   unsigned position = 0;
-  for (auto [column, accumulator] : llvm::enumerate(accumulators_)) {
+  for (auto [column, accumulator] : llvm::enumerate(aggregates_.accumulators())) {
     unsigned width = accumulator.tracksSeen() ? 2 : 1;
-    columns_.storeField(outputTable_, column, outputFieldTypes_[column], row,
-                        finishAccumulator(accumulator, carried.slice(position, width)));
+    columns_.storeField(
+        outputTable_, column, outputFieldTypes_[column], row,
+        aggregates_.finishAccumulator(accumulator, carried.slice(position, width)));
     position += width;
   }
   if (!context_.onGpu())
     builder_.create<LLVM::StoreOp>(loc_, context_.constantI64(1), outputRowsPointer_);
-}
-
-//===----------------------------------------------------------------------===//
-// Grouping
-//===----------------------------------------------------------------------===//
-
-Value UnitEmitter::keyBuffer(size_t words) {
-  // Never nothing: an aggregation with no measures still hands the call a
-  // pointer, and a buffer of no words is one nothing is read through.
-  Value count = context_.constantI64(std::max<int64_t>(static_cast<int64_t>(words), 1));
-  return builder_.create<LLVM::AllocaOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
-                                         builder_.getI64Type(), count);
-}
-
-FieldValue UnitEmitter::canonicalKey(FieldValue key) {
-  auto floatType = dyn_cast<FloatType>(key.payload.getType());
-  if (!floatType)
-    return key;
-
-  // Grouping asks whether two keys are the same value, which is not the
-  // question floating-point equality answers: to it a NaN is not even
-  // itself, and -0.0 and 0.0 are one value though their bits differ. Both
-  // are the wrong way round for a group, so adding zero settles the
-  // second, which leaves every other value alone, and one NaN is made to
-  // stand for all of them. What is left is a key that says the same thing
-  // as its bits, which is all the table compares.
-  Value isNan =
-      builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::UNO, key.payload, key.payload);
-  Value quietNan = context_.constantOf(
-      builder_.getFloatAttr(floatType, APFloat::getQNaN(floatType.getFloatSemantics())));
-  Value signless = builder_.create<arith::AddFOp>(loc_, key.payload, context_.zeroOf(floatType));
-  return FieldValue{builder_.create<arith::SelectOp>(loc_, isNan, quietNan, signless), key.isNull};
-}
-
-Value UnitEmitter::valueBits(Value payload) {
-  Type i64 = builder_.getI64Type();
-  if (auto floatType = dyn_cast<FloatType>(payload.getType()))
-    payload = builder_.create<arith::BitcastOp>(loc_, builder_.getIntegerType(floatType.getWidth()),
-                                                payload);
-  if (payload.getType() == i64)
-    return payload;
-  return builder_.create<arith::ExtUIOp>(loc_, i64, payload);
-}
-
-Value UnitEmitter::packWords(Value buffer, ArrayRef<FieldValue> values) {
-  // A buffer of no words is one nothing is written to, and nothing is the
-  // NULL of nothing either.
-  if (values.empty())
-    return context_.constantI64(0);
-
-  SmallVector<Value> arguments{buffer};
-  for (const FieldValue &value : values) {
-    arguments.push_back(value.payload);
-    if (value.nullable())
-      arguments.push_back(value.isNull);
-  }
-  return builder_.create<func::CallOp>(loc_, packWordsFunc(values), arguments).getResult(0);
-}
-
-// Resulting function signature, the buffer first and then a value and, where
-// it has one, its flag:
-//   @meld_pack_words_nullable_f64_i64(%arg0: !llvm.ptr, %arg1: f64, %arg2: i1,
-//                                     %arg3: i64) -> i64
-func::FuncOp UnitEmitter::packWordsFunc(ArrayRef<FieldValue> values) {
-  Type i1 = builder_.getI1Type();
-  Type i64 = builder_.getI64Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-
-  // Which word a value goes in is where it stands among them, so the
-  // types in order are the whole of what tells two packings apart.
-  std::string name = packWordsPrefix.str();
-  llvm::raw_string_ostream nameStream(name);
-  SmallVector<Type> argumentTypes{pointer};
-  for (const FieldValue &value : values) {
-    nameStream << "_";
-    if (value.nullable())
-      nameStream << "nullable_";
-    nameStream << value.payload.getType();
-
-    argumentTypes.push_back(value.payload.getType());
-    if (value.nullable())
-      argumentTypes.push_back(i1);
-  }
-
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType(argumentTypes, {i64}), [&](Block *entry) {
-        Value buffer = entry->getArgument(0);
-        unsigned argument = 1;
-
-        Value nulls = context_.constantI64(0);
-        for (auto [position, value] : llvm::enumerate(values)) {
-          Value payload = entry->getArgument(argument++);
-          Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer,
-                                                  ValueRange{context_.constantI64(position)});
-          builder_.create<LLVM::StoreOp>(loc_, valueBits(payload), at);
-
-          if (!value.nullable())
-            continue;
-          Value bit = builder_.create<arith::ShLIOp>(
-              loc_, builder_.create<arith::ExtUIOp>(loc_, i64, entry->getArgument(argument++)),
-              context_.constantI64(position));
-          nulls = builder_.create<arith::OrIOp>(loc_, nulls, bit);
-        }
-
-        builder_.create<func::ReturnOp>(loc_, nulls);
-      });
-}
-
-LogicalResult UnitEmitter::emitGroupUpdate(ArrayRef<FieldValue> row) {
-  FailureOr<SmallVector<FieldValue>> keys = expressions_.emitRegion(aggregateOp_.getKeys(), row);
-  if (failed(keys))
-    return failure();
-  for (FieldValue &key : *keys)
-    key = canonicalKey(key);
-
-  FailureOr<SmallVector<FieldValue>> arguments = measureArguments(row);
-  if (failed(arguments))
-    return failure();
-
-  // Which slot a row's keys belong in is a question about memory: probing
-  // a table, and claiming a slot in it if this is the group's first row.
-  // Nothing in it depends on the plan, so the runtime answers it, and all
-  // the unit says is what the keys came to — a word each, and which of
-  // them are NULL.
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  Type i64 = builder_.getI64Type();
-  LLVM::LLVMFuncOp find =
-      context_.runtimeFunction("meld_group_slot", i64, {pointer, pointer, i64, pointer});
-
-  Value keyNulls = packWords(keyWords_, *keys);
-  auto callOp = builder_.create<LLVM::CallOp>(
-      loc_, find, ValueRange{groupTable_, keyWords_, keyNulls, measureIdentities_});
-  Value slot =
-      builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), callOp.getResult());
-
-  // Folding a row into the group is arithmetic on a typed value, and the
-  // unit has both the value and the type, so it stays here. A running
-  // total is already in the shape it will be answered in: the fold reads
-  // the group's column back, folds, and writes it where it was.
-  //
-  // It needs no flag saying whether the measure has seen a value, because
-  // the slot started at the aggregate's identity and folding into an
-  // identity gives the value back. The answer still needs the flag, and
-  // it is the column's validity bit: a bit of the bitmap is only ever set
-  // into, so writing "this row counted" at every row leaves behind
-  // whether any row did.
-  for (auto [measure, accumulator] : llvm::enumerate(accumulators_)) {
-    unsigned column = groupKeys_ + measure;
-    Type fieldType = outputFieldTypes_[column];
-    FieldValue argument = (*arguments)[measure];
-
-    // One table, shared by every lane of a launch, so a fold that reads
-    // and writes back is a fold another lane can be halfway through.
-    if (context_.onGpu()) {
-      foldGroupAtomically(accumulator, column, slot, argument);
-      continue;
-    }
-
-    SmallVector<Value> state{columns_.loadPayload(outputTable_, context_.constantIndex(column),
-                                                  context_.payloadType(fieldType), slot)};
-    if (accumulator.tracksSeen())
-      state.push_back(context_.constantTrue());
-
-    SmallVector<Value> folded = foldAccumulator(accumulator, state, argument);
-    columns_.storeField(
-        outputTable_, column, fieldType, slot,
-        FieldValue{folded[0], context_.negate(measureCounts(accumulator, argument))});
-  }
-  return success();
-}
-
-LLVM::AtomicBinOp UnitEmitter::atomicFold(const Accumulator &accumulator) {
-  bool isFloat = isa<FloatType>(accumulator.payload);
-  switch (accumulator.kind) {
-  case AggregateKind::Count:
-    return LLVM::AtomicBinOp::add;
-  case AggregateKind::Sum:
-    return isFloat ? LLVM::AtomicBinOp::fadd : LLVM::AtomicBinOp::add;
-  case AggregateKind::Min:
-    // NB: Use the NaN-propagating minimum for floating point numbers.
-    return isFloat ? LLVM::AtomicBinOp::fminimum : LLVM::AtomicBinOp::min;
-  case AggregateKind::Max:
-    return isFloat ? LLVM::AtomicBinOp::fmaximum : LLVM::AtomicBinOp::max;
-  }
-  llvm_unreachable("an unhandled aggregate kind");
-}
-
-void UnitEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned column, Value slot,
-                                      FieldValue value) {
-  // A count is the one measure with no value of its own to fold. What it
-  // folds is one, at every row it counts, which the fold then treats as
-  // any other contribution.
-  Value contribution = accumulator.kind == AggregateKind::Count
-                           ? context_.oneOf(accumulator.payload)
-                           : value.payload;
-  bool nullable = isa<NullableType>(outputFieldTypes_[column]);
-  builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
-                                ValueRange{outputTable_, context_.constantIndex(column), slot,
-                                           contribution, measureCounts(accumulator, value)});
-}
-
-// Resulting function signature, where the name says which atomic folds and
-// whether the measure admits NULL:
-//   @meld_fold_group_fminimum_nullable_f64(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
-//                                          %arg3: f64, %arg4: i1)
-//
-// Two measures that fold the same way share it: a SUM of i64 and a COUNT
-// both add into an i64 from zero, so both are @meld_fold_group_add_i64.
-func::FuncOp UnitEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable) {
-  Type payload = accumulator.payload;
-  LLVM::AtomicBinOp operation = atomicFold(accumulator);
-
-  std::string name = foldGroupPrefix.str() + LLVM::stringifyAtomicBinOp(operation).str() + "_";
-  if (nullable)
-    name += "nullable_";
-  llvm::raw_string_ostream(name) << payload;
-
-  Type i1 = builder_.getI1Type();
-  Type indexType = builder_.getIndexType();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType({pointer, indexType, indexType, payload, i1}, {}),
-      [&](Block *entry) {
-        Value table = entry->getArgument(0);
-        Value column = entry->getArgument(1);
-        Value slot = entry->getArgument(2);
-        Value contribution = entry->getArgument(3);
-        Value counts = entry->getArgument(4);
-
-        // A row the measure does not count folds the aggregate's identity in
-        // rather than branching around the fold: folding an identity leaves a
-        // running total as it was, which is what a NULL is to do to it.
-        Value folded =
-            builder_.create<arith::SelectOp>(loc_, counts, contribution, identityOf(accumulator));
-        builder_.create<LLVM::AtomicRMWOp>(loc_, operation,
-                                           columns_.payloadPointer(table, column, payload, slot),
-                                           folded, LLVM::AtomicOrdering::monotonic);
-
-        // Whether the group has seen a value is the measure's own validity bit,
-        // and a bit is only ever set into: a row that counts says so, a row
-        // that does not leaves the bit as it found it.
-        if (nullable)
-          columns_.storeBit(columns_.validityPointer(table, column), slot, counts);
-
-        builder_.create<func::ReturnOp>(loc_);
-      });
 }
 
 //===----------------------------------------------------------------------===//
@@ -925,7 +315,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   ArrayRef<Type> inputFieldTypes = scanOp.getResult().getType().getFieldTypes();
   outputFieldTypes_ = llvm::to_vector(rootOp.getRelationType().getFieldTypes());
 
-  if (aggregateOp_ && failed(collectAccumulators(aggregateOp_)))
+  if (aggregateOp_ && failed(aggregates_.collectAccumulators(aggregateOp_)))
     return failure();
 
   Value start = arguments[0], stride = arguments[1], numRows = arguments[2];
@@ -933,24 +323,11 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   outputTable_ = arguments[4];
   outputRowsPointer_ = arguments[5];
 
-  // A grouped aggregation reads its output buffers as a hash table, and
-  // what it takes to read them that way follows the columns: one pointer,
-  // which the unit hands to the runtime unread.
-  if (grouped()) {
-    groupTable_ = columns_.loadBufferPointer(
-        outputTable_,
-        context_.constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
-                               ExecutionUnitABI::groupTablePointerOffset));
-    keyWords_ = keyBuffer(groupKeys_);
-
-    // Where every measure of a new group starts. It is the same at every
-    // row, so it is written once here and read by the claim below.
-    measureIdentities_ = keyBuffer(accumulators_.size());
-    packWords(measureIdentities_,
-              llvm::map_to_vector(accumulators_, [&](const Accumulator &accumulator) {
-                return FieldValue{identityOf(accumulator), Value()};
-              }));
-  }
+  // A grouped aggregation keeps its running totals in a table it builds in
+  // the output buffers, which has to be laid out before any row claims a
+  // slot in it.
+  if (aggregates_.grouped())
+    groups_.prepare(outputTable_, outputFieldTypes_);
 
   auto [firstRow, rowStride] = threadRows(start, stride);
   Type index = builder_.getIndexType();
@@ -964,8 +341,8 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // the table is where the totals are. Either way a filter that drops a
   // row passes the state on untouched.
   SmallVector<Value> initial;
-  if (aggregateOp_ && !grouped())
-    initial = initialAccumulators();
+  if (aggregateOp_ && !aggregates_.grouped())
+    initial = aggregates_.initialAccumulators();
   else if (!aggregateOp_ && !context_.onGpu())
     initial = SmallVector<Value>{context_.constantIndex(0)};
 
@@ -994,7 +371,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     // body of a unit is: a kernel's every lane runs it, and a CPU thread
     // runs it once per chunk. So the runtime is called around the unit
     // rather than from inside it.
-    if (grouped())
+    if (aggregates_.grouped())
       return success();
 
     if (!context_.onGpu()) {
