@@ -8,12 +8,15 @@
 
 #include "meld/Execution/CompilationPipeline.h"
 
+#include "meld/Execution/ExecutionUnitABI.h"
+
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
 #include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 
@@ -35,4 +38,19 @@ void mlir::meld::buildCompilationPipeline(OpPassManager &passManager, UnitTarget
   passManager.addPass(createConvertControlFlowToLLVMPass());
   passManager.addPass(createConvertFuncToLLVMPass());
   passManager.addPass(createReconcileUnrealizedCastsPass());
+}
+
+std::string mlir::meld::executionUnitText(ModuleOp module) {
+  std::string text;
+  llvm::raw_string_ostream stream(text);
+
+  // Fresh out of the pass manager, so the printer has nothing to check.
+  OpPrintingFlags flags;
+  flags.assumeVerified();
+  for (auto funcOp : module.getOps<LLVM::LLVMFuncOp>()) {
+    if (!funcOp.getName().starts_with(executionUnitPrefix))
+      continue;
+    funcOp->print(stream, flags);
+  }
+  return text;
 }

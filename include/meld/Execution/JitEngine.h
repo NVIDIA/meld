@@ -28,7 +28,12 @@ class JitEngine {
 public:
   /// Compiles the plans in `module`, which is consumed: the plans are
   /// replaced by the code that runs them. `optimise` is LLVM's -O level.
-  static FailureOr<std::unique_ptr<JitEngine>> compile(ModuleOp module, unsigned optimise = 3);
+  ///
+  /// The machine code is kept and handed out again to anything that asks for
+  /// the same units at the same level, so an engine is shared rather than
+  /// owned: two plans that lower to the same units are compiled once in a
+  /// process. Optimization level is part of the key.
+  static FailureOr<std::shared_ptr<JitEngine>> compile(ModuleOp module, unsigned optimise = 3);
 
   ~JitEngine();
 

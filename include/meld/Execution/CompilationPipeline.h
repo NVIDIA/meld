@@ -17,6 +17,10 @@
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
 
+#include "mlir/IR/BuiltinOps.h"
+
+#include <string>
+
 namespace mlir {
 class OpPassManager;
 
@@ -25,6 +29,12 @@ namespace meld {
 /// Adds to `passManager` the passes that turn the plans in a module into
 /// execution units in the LLVM dialect, ready to be translated to LLVM IR.
 void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target);
+
+/// The execution units of `module` as text, which is everything the code
+/// compiled from them is decided by once the pipeline above has had them.
+/// A unit carries all it does by that point, bar the runtime functions it
+/// calls, and those are the same for all plans.
+std::string executionUnitText(ModuleOp module);
 
 } // namespace meld
 } // namespace mlir

@@ -74,7 +74,9 @@ public:
   std::string architecture() const;
 
   /// Makes the kernels in `ptx` available to `run`. The driver assembles
-  /// it for this particular card.
+  /// it for this particular card, and what it assembles is kept: the same
+  /// PTX loaded onto that same card again, here or through another
+  /// `CudaDevice` of this process, is loaded rather than assembled afresh.
   arrow::Status load(const std::string &ptx);
 
   /// Runs the kernel named `kernel` over `chunk` and returns the rows it
@@ -91,8 +93,8 @@ public:
   /// fewer.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>>
   run(StringRef kernel, const arrow::RecordBatch &chunk,
-      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-      LaunchShape shape, GroupShape groups = {});
+      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, LaunchShape shape,
+      GroupShape groups = {});
 
 private:
   struct State;

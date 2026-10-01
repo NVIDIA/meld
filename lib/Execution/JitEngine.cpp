@@ -26,12 +26,27 @@
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/Mangling.h"
+#include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/TargetSelect.h"
+
+#include <mutex>
 
 using namespace mlir;
 using namespace mlir::meld;
+
+namespace {
+
+struct NativeCodeCache {
+  std::mutex mutex;
+  llvm::StringMap<std::shared_ptr<JitEngine>> byUnits;
+};
+
+llvm::ManagedStatic<NativeCodeCache> nativeCode;
+
+} // namespace
 
 void mlir::meld::registerJitDialects(DialectRegistry &registry) {
   registry.insert<MeldDialect, arith::ArithDialect, cf::ControlFlowDialect, func::FuncDialect,
@@ -52,11 +67,19 @@ JitEngine::JitEngine(std::unique_ptr<ExecutionEngine> engine) : engine(std::move
 
 JitEngine::~JitEngine() = default;
 
-FailureOr<std::unique_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsigned optimise) {
+FailureOr<std::shared_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsigned optimise) {
   PassManager passManager(module.getContext());
   buildCompilationPipeline(passManager, UnitTarget::Cpu);
   if (failed(passManager.run(module)))
     return failure();
+
+  std::string units = "-O" + std::to_string(optimise) + "\n" + executionUnitText(module);
+  {
+    std::lock_guard<std::mutex> held(nativeCode->mutex);
+    auto cached = nativeCode->byUnits.find(units);
+    if (cached != nativeCode->byUnits.end())
+      return cached->second;
+  }
 
   static std::once_flag targetsInitialised;
   std::call_once(targetsInitialised, [] {
@@ -92,7 +115,11 @@ FailureOr<std::unique_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsign
     return symbols;
   });
 
-  return std::unique_ptr<JitEngine>(new JitEngine(std::move(*engine)));
+  std::lock_guard<std::mutex> held(nativeCode->mutex);
+  std::shared_ptr<JitEngine> &cached = nativeCode->byUnits[units];
+  if (!cached)
+    cached = std::shared_ptr<JitEngine>(new JitEngine(std::move(*engine)));
+  return cached;
 }
 
 FailureOr<ExecutionUnitFn> JitEngine::lookupUnit(unsigned index) {

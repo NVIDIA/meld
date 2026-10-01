@@ -35,7 +35,9 @@ What is there:
 - a JIT over MLIR's ORC-backed engine, and a runtime that hands the compiled code Arrow buffers
   directly, runs a table's chunks in parallel and folds the running totals they leave behind — by
   group, and ordered by the keys, so that how the input was chunked decides nothing about the
-  answer.
+  answer. Compiled code is kept by the text of the units it was compiled from, so a plan that
+  lowers to units already compiled in this process runs that code rather than compiling it again —
+  the machine code on a CPU, and on a GPU both the PTX and the image the driver assembles from it.
 
 ## Where a plan runs
 

@@ -678,13 +678,13 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   // do: what comes back either way is something that runs one unit over
   // one chunk, and everything below works in those terms.
   std::function<FailureOr<ChunkRunner>(unsigned index, const Aggregation &)> unitRunner;
-  std::unique_ptr<JitEngine> engine;
+  std::shared_ptr<JitEngine> engine;
 #if MELD_ENABLE_CUDA
   std::unique_ptr<CudaDevice> device;
 #endif
 
   if (options.target == Target::Cpu) {
-    FailureOr<std::unique_ptr<JitEngine>> compiled = JitEngine::compile(module);
+    FailureOr<std::shared_ptr<JitEngine>> compiled = JitEngine::compile(module);
     if (failed(compiled))
       return failure();
     engine = std::move(*compiled);

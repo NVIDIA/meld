@@ -18,6 +18,9 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/ManagedStatic.h"
 
 #include <arrow/api.h>
 
@@ -25,6 +28,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <optional>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -320,10 +325,9 @@ arrow::Status outputsToHost(LaunchOutputs &outputs) {
 arrow::Result<int64_t> compactGroups(LaunchOutputs &outputs, const DeviceGroupTable &table,
                                      GroupShape groups) {
   std::vector<MeldSlotClaim> claims(table.slots);
-  MELD_CUDA_RETURN_NOT_OK(
-      cuMemcpyDtoH(claims.data(), table.claims.get(),
-                   static_cast<int64_t>(claims.size() * sizeof(MeldSlotClaim))),
-      "read back which slots hold a group");
+  MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(claims.data(), table.claims.get(),
+                                       static_cast<int64_t>(claims.size() * sizeof(MeldSlotClaim))),
+                          "read back which slots hold a group");
 
   // A slot a launch took says so in a word of its own, which is what it
   // takes to claim one with a single atomic. Nothing here shares anything
@@ -356,85 +360,9 @@ std::shared_ptr<arrow::RecordBatch> toRecordBatch(LaunchOutputs &outputs, int64_
   return arrow::RecordBatch::Make(schema, rows, std::move(arrays));
 }
 
-} // namespace
-
-//===----------------------------------------------------------------------===//
-// LaunchShape
-//===----------------------------------------------------------------------===//
-
-LaunchShape LaunchShape::resolve(int64_t rows) const {
-  LaunchShape resolved = *this;
-
-  // 256 is the usual compromise: enough lanes in a block to hide memory
-  // latency, few enough that a card can hold several blocks at once.
-  if (resolved.blockSize == 0)
-    resolved.blockSize = 256;
-
-  if (resolved.gridSize == 0) {
-    // Enough blocks to give every row a lane, but no more than a card can
-    // usefully be given at once; past that the grid-stride loop in the
-    // kernel takes over and each lane does several rows.
-    int64_t blocks = (std::max<int64_t>(rows, 1) + resolved.blockSize - 1) / resolved.blockSize;
-    resolved.gridSize = static_cast<unsigned>(std::clamp<int64_t>(blocks, 1, 1024));
-  }
-  return resolved;
-}
-
-//===----------------------------------------------------------------------===//
-// CudaDevice
-//===----------------------------------------------------------------------===//
-
-struct CudaDevice::State {
-  CUdevice device = 0;
-  CUcontext context = nullptr;
-  CUmodule module = nullptr;
-  int major = 0;
-  int minor = 0;
-};
-
-CudaDevice::CudaDevice(std::unique_ptr<State> state) : state(std::move(state)) {}
-
-CudaDevice::~CudaDevice() {
-  if (state->module)
-    cuModuleUnload(state->module);
-  if (state->context)
-    cuDevicePrimaryCtxRelease(state->device);
-}
-
-arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open() {
-  MELD_CUDA_RETURN_NOT_OK(cuInit(0), "reach the driver");
-
-  int count = 0;
-  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetCount(&count), "count the GPUs");
-  if (count == 0)
-    return arrow::Status::ExecutionError("this machine has no GPU");
-
-  auto state = std::make_unique<State>();
-  MELD_CUDA_RETURN_NOT_OK(cuDeviceGet(&state->device, 0), "open a GPU");
-  // The primary context, so that Meld shares one with anything else in the
-  // process that talks to the same card, cuDF included.
-  MELD_CUDA_RETURN_NOT_OK(cuDevicePrimaryCtxRetain(&state->context, state->device),
-                          "make a context");
-  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
-  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetAttribute(&state->major,
-                                               CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                                               state->device),
-                          "ask a GPU what it is");
-  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetAttribute(&state->minor,
-                                               CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-                                               state->device),
-                          "ask a GPU what it is");
-
-  return std::unique_ptr<CudaDevice>(new CudaDevice(std::move(state)));
-}
-
-std::string CudaDevice::architecture() const {
-  return "sm_" + std::to_string(state->major) + std::to_string(state->minor);
-}
-
-arrow::Status CudaDevice::load(const std::string &ptx) {
-  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
-
+/// Assembles `ptx` for the card the current context is on and answers the
+/// image the driver made of it, which is what a module is loaded from.
+arrow::Result<std::string> linkForDevice(const std::string &ptx) {
   // A plan does not arrive alone: what it calls rather than carries is
   // Meld's runtime, compiled for the device at build time and linked
   // against it here. The driver's own linker does it, so both sides stay
@@ -470,7 +398,127 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
   if (CUresult completed = cuLinkComplete(link, &cubin, &cubinBytes); completed != CUDA_SUCCESS)
     return arrow::Status::ExecutionError("could not link a plan for the GPU: ", errors.c_str());
 
-  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&state->module, cubin), "load the compiled plan");
+  // The link owns what it answers with until it is destroyed, which is on
+  // the way out of here, so the image is taken rather than pointed at.
+  return std::string(static_cast<const char *>(cubin), cubinBytes);
+}
+
+/// The key is PTX combined with the card itself (not the kind of card).
+struct CubinCache {
+  std::mutex mutex;
+  llvm::StringMap<std::string> byPtx;
+};
+
+llvm::ManagedStatic<CubinCache> assembledImages;
+
+} // namespace
+
+//===----------------------------------------------------------------------===//
+// LaunchShape
+//===----------------------------------------------------------------------===//
+
+LaunchShape LaunchShape::resolve(int64_t rows) const {
+  LaunchShape resolved = *this;
+
+  // 256 is the usual compromise: enough lanes in a block to hide memory
+  // latency, few enough that a card can hold several blocks at once.
+  if (resolved.blockSize == 0)
+    resolved.blockSize = 256;
+
+  if (resolved.gridSize == 0) {
+    // Enough blocks to give every row a lane, but no more than a card can
+    // usefully be given at once; past that the grid-stride loop in the
+    // kernel takes over and each lane does several rows.
+    int64_t blocks = (std::max<int64_t>(rows, 1) + resolved.blockSize - 1) / resolved.blockSize;
+    resolved.gridSize = static_cast<unsigned>(std::clamp<int64_t>(blocks, 1, 1024));
+  }
+  return resolved;
+}
+
+//===----------------------------------------------------------------------===//
+// CudaDevice
+//===----------------------------------------------------------------------===//
+
+struct CudaDevice::State {
+  CUdevice device = 0;
+  CUcontext context = nullptr;
+  CUmodule module = nullptr;
+  int major = 0;
+  int minor = 0;
+
+  /// Which card this is, as the driver names it: the UUID, which tells one
+  /// card from another of the very same model and a MIG instance from the
+  /// GPU it was carved out of. An ordinal would not: what device zero is
+  /// depends on what the process was allowed to see.
+  std::string uuid;
+};
+
+CudaDevice::CudaDevice(std::unique_ptr<State> state) : state(std::move(state)) {}
+
+CudaDevice::~CudaDevice() {
+  if (state->module)
+    cuModuleUnload(state->module);
+  if (state->context)
+    cuDevicePrimaryCtxRelease(state->device);
+}
+
+arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open() {
+  MELD_CUDA_RETURN_NOT_OK(cuInit(0), "reach the driver");
+
+  int count = 0;
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetCount(&count), "count the GPUs");
+  if (count == 0)
+    return arrow::Status::ExecutionError("this machine has no GPU");
+
+  auto state = std::make_unique<State>();
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGet(&state->device, 0), "open a GPU");
+  // The primary context, so that Meld shares one with anything else in the
+  // process that talks to the same card, cuDF included.
+  MELD_CUDA_RETURN_NOT_OK(cuDevicePrimaryCtxRetain(&state->context, state->device),
+                          "make a context");
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetAttribute(&state->major,
+                                               CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                                               state->device),
+                          "ask a GPU what it is");
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetAttribute(&state->minor,
+                                               CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                               state->device),
+                          "ask a GPU what it is");
+
+  CUuuid uuid{};
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGetUuid(&uuid, state->device), "ask a GPU which one it is");
+  state->uuid = llvm::toHex(StringRef(uuid.bytes, sizeof(uuid.bytes)));
+
+  return std::unique_ptr<CudaDevice>(new CudaDevice(std::move(state)));
+}
+
+std::string CudaDevice::architecture() const {
+  return "sm_" + std::to_string(state->major) + std::to_string(state->minor);
+}
+
+arrow::Status CudaDevice::load(const std::string &ptx) {
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
+
+  // Assembling PTX for a card is the long half of loading a plan onto it, cache it.
+  std::string key = state->uuid + "\n" + ptx;
+
+  std::optional<std::string> cubin;
+  {
+    std::lock_guard<std::mutex> held(assembledImages->mutex);
+    auto cached = assembledImages->byPtx.find(key);
+    if (cached != assembledImages->byPtx.end())
+      cubin = cached->second;
+  }
+
+  if (!cubin) {
+    ARROW_ASSIGN_OR_RAISE(cubin, linkForDevice(ptx));
+    std::lock_guard<std::mutex> held(assembledImages->mutex);
+    assembledImages->byPtx.try_emplace(key, *cubin);
+  }
+
+  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&state->module, cubin->data()),
+                          "load the compiled plan");
   return arrow::Status::OK();
 }
 

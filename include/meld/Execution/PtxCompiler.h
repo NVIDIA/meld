@@ -38,6 +38,10 @@ void registerPtxDialects(DialectRegistry &registry);
 /// Compiles the plans in `module` into PTX for `architecture`, which names
 /// a compute capability the way the toolchain does, as in `sm_80`.
 /// `module` is consumed.
+///
+/// The PTX is kept and handed out again to anything that asks for the same
+/// units at the same architecture and level, so two plans that lower to the
+/// same units go through the backend once in a process.
 FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture, unsigned optimise = 3);
 
 /// The architecture to compile for when nothing says otherwise. Every GPU

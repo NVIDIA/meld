@@ -31,9 +31,11 @@
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
@@ -55,6 +57,15 @@ constexpr const char *targetTriple = "nvptx64-nvidia-cuda";
 constexpr const char *targetDataLayout =
     "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-"
     "f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64";
+
+/// The PTX compiled so far, by the units it was compiled from and the
+/// machine it was compiled for.
+struct PtxCache {
+  std::mutex mutex;
+  llvm::StringMap<std::string> byUnits;
+};
+
+llvm::ManagedStatic<PtxCache> compiledPtx;
 
 } // namespace
 
@@ -81,6 +92,19 @@ FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef archi
   buildCompilationPipeline(passManager, UnitTarget::Gpu);
   if (failed(passManager.run(module)))
     return failure();
+
+  // Lowering a plan is cheap beside compiling what it lowers to, so the
+  // lowering is done either way and only the PTX is looked for. Neither
+  // the machine nor the level is something a unit says, and either one
+  // changed is different PTX.
+  std::string units =
+      (architecture + " -O" + Twine(optimise) + "\n").str() + executionUnitText(module);
+  {
+    std::lock_guard<std::mutex> held(compiledPtx->mutex);
+    auto cached = compiledPtx->byUnits.find(units);
+    if (cached != compiledPtx->byUnits.end())
+      return cached->second;
+  }
 
   // A GPU function is only a kernel if it is said to be one, and the thing
   // that can be said to be one is the llvm.func the conversion above
@@ -137,7 +161,9 @@ FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef archi
       return module.emitError() << "the NVPTX target cannot emit assembly";
     codeGen.run(*llvmModule);
   }
-  return ptx;
+
+  std::lock_guard<std::mutex> held(compiledPtx->mutex);
+  return compiledPtx->byUnits.try_emplace(units, std::move(ptx)).first->second;
 }
 
 #endif // MELD_ENABLE_NVPTX
