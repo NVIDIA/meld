@@ -1,0 +1,365 @@
+//===- RowExpressionEmitter.cpp - Expressions over one row ------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+#include "RowExpressionEmitter.h"
+
+#include "mlir/Dialect/SCF/IR/SCF.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/ErrorHandling.h"
+
+using namespace mlir;
+using namespace mlir::meld;
+
+//===----------------------------------------------------------------------===//
+// NULLs
+//===----------------------------------------------------------------------===//
+
+Value RowExpressionEmitter::isAnyNull(ArrayRef<FieldValue> arguments) {
+  Value result;
+  for (const FieldValue &argument : arguments) {
+    if (!argument.nullable())
+      continue;
+    result = result ? builder_.create<arith::OrIOp>(loc_, result, argument.isNull).getResult()
+                    : argument.isNull;
+  }
+  return result;
+}
+
+Value RowExpressionEmitter::trueAndNotNull(FieldValue value) {
+  if (!value.nullable())
+    return value.payload;
+  return builder_.create<arith::AndIOp>(loc_, value.payload, context_.negate(value.isNull));
+}
+
+FieldValue RowExpressionEmitter::withStrictNullFlag(const Call &call, Value value) {
+  if (!call.resultNullable)
+    return FieldValue{value, Value()};
+  Value isNull = isAnyNull(call.arguments);
+  return FieldValue{value, isNull ? isNull : context_.constantFalse()};
+}
+
+//===----------------------------------------------------------------------===//
+// Calls
+//===----------------------------------------------------------------------===//
+
+InFlightDiagnostic RowExpressionEmitter::wrongArity(const Call &call, unsigned expected) {
+  return call.emitError() << "'" << call.name << "' takes " << expected << " arguments, got "
+                          << call.operands.size();
+}
+
+Value RowExpressionEmitter::compareOperands(const Call &call, arith::CmpIPredicate intPredicate,
+                                            arith::CmpFPredicate floatPredicate) {
+  if (call.isFloat)
+    return builder_.create<arith::CmpFOp>(loc_, floatPredicate, call.operands[0], call.operands[1]);
+  return builder_.create<arith::CmpIOp>(loc_, intPredicate, call.operands[0], call.operands[1]);
+}
+
+FailureOr<FieldValue> RowExpressionEmitter::emitArithmetic(const Call &call) {
+  if (call.operands.size() != 2)
+    return wrongArity(call, 2);
+
+  Value lhs = call.operands[0], rhs = call.operands[1];
+  Value result;
+  if (call.name == "add")
+    result = call.isFloat ? builder_.create<arith::AddFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::AddIOp>(loc_, lhs, rhs).getResult();
+  else if (call.name == "subtract")
+    result = call.isFloat ? builder_.create<arith::SubFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::SubIOp>(loc_, lhs, rhs).getResult();
+  else if (call.name == "multiply")
+    result = call.isFloat ? builder_.create<arith::MulFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::MulIOp>(loc_, lhs, rhs).getResult();
+  else
+    result = call.isFloat ? builder_.create<arith::DivFOp>(loc_, lhs, rhs).getResult()
+                          : builder_.create<arith::DivSIOp>(loc_, lhs, rhs).getResult();
+  return withStrictNullFlag(call, result);
+}
+
+FailureOr<FieldValue> RowExpressionEmitter::emitComparison(const Call &call) {
+  if (call.operands.size() != 2)
+    return wrongArity(call, 2);
+
+  if (call.name == "equal")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::eq, arith::CmpFPredicate::OEQ));
+  if (call.name == "not_equal")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::ne, arith::CmpFPredicate::ONE));
+  if (call.name == "lt")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::slt, arith::CmpFPredicate::OLT));
+  if (call.name == "lte")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::sle, arith::CmpFPredicate::OLE));
+  if (call.name == "gt")
+    return withStrictNullFlag(
+        call, compareOperands(call, arith::CmpIPredicate::sgt, arith::CmpFPredicate::OGT));
+  return withStrictNullFlag(
+      call, compareOperands(call, arith::CmpIPredicate::sge, arith::CmpFPredicate::OGE));
+}
+
+// Substrait's `between` is inclusive at both ends and strict in all three
+// arguments, so it is a pair of comparisons rather than an `and`.
+FailureOr<FieldValue> RowExpressionEmitter::emitBetween(const Call &call) {
+  if (call.operands.size() != 3)
+    return wrongArity(call, 3);
+
+  Value value = call.operands[0], low = call.operands[1], high = call.operands[2];
+  Value atLeast, atMost;
+  if (call.isFloat) {
+    atLeast = builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::OGE, value, low);
+    atMost = builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::OLE, value, high);
+  } else {
+    atLeast = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge, value, low);
+    atMost = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sle, value, high);
+  }
+  return withStrictNullFlag(call, builder_.create<arith::AndIOp>(loc_, atLeast, atMost));
+}
+
+FailureOr<FieldValue> RowExpressionEmitter::emitNot(const Call &call) {
+  if (call.operands.size() != 1)
+    return wrongArity(call, 1);
+  return withStrictNullFlag(call, context_.negate(call.operands[0]));
+}
+
+// `and` and `or` are the two that are not strict. A false beside a NULL
+// settles an `and`, and a true settles an `or`, so the NULL cannot change the
+// answer and does not reach it.
+FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
+  if (call.arguments.empty())
+    return call.emitError() << "'" << call.name << "' takes at least one argument, got none";
+
+  bool isAnd = call.name == "and";
+  // The value that settles the answer on its own, known for certain.
+  auto settles = [&](const FieldValue &argument) -> Value {
+    Value known = isAnd ? context_.negate(argument.payload) : argument.payload;
+    if (!argument.nullable())
+      return known;
+    return builder_.create<arith::AndIOp>(loc_, known, context_.negate(argument.isNull));
+  };
+
+  FieldValue result = call.arguments.front();
+  for (const FieldValue &next : ArrayRef<FieldValue>(call.arguments).drop_front()) {
+    if (!result.nullable() && !next.nullable()) {
+      Value both =
+          isAnd ? builder_.create<arith::AndIOp>(loc_, result.payload, next.payload).getResult()
+                : builder_.create<arith::OrIOp>(loc_, result.payload, next.payload).getResult();
+      result = FieldValue{both, Value()};
+      continue;
+    }
+
+    Value settled = builder_.create<arith::OrIOp>(loc_, settles(result), settles(next));
+    Value isNull =
+        builder_.create<arith::AndIOp>(loc_, isAnyNull({result, next}), context_.negate(settled));
+    // Settled decides the answer: false for `and`, true for `or`. Where
+    // nothing settles it and nothing is NULL, both arguments are known.
+    Value payload =
+        isAnd ? builder_
+                    .create<arith::AndIOp>(
+                        loc_, builder_.create<arith::AndIOp>(loc_, result.payload, next.payload),
+                        context_.negate(settled))
+                    .getResult()
+              : builder_
+                    .create<arith::OrIOp>(
+                        loc_, builder_.create<arith::OrIOp>(loc_, result.payload, next.payload),
+                        settled)
+                    .getResult();
+    result = FieldValue{payload, isNull};
+  }
+
+  if (!call.resultNullable)
+    return FieldValue{result.payload, Value()};
+  return FieldValue{result.payload, result.nullable() ? result.isNull : context_.constantFalse()};
+}
+
+FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
+  auto functionOp = context_.planSymbols().lookup<FunctionOp>(callOp.getCallee());
+  if (!functionOp)
+    return callOp.emitError() << "callee is not declared in this plan";
+
+  // Substrait spells a function as a name and the signature it resolved
+  // against. The name says what to compute; the operand types already say
+  // what to compute it on, so the signature is not read back.
+  StringRef key = functionOp.getName();
+  SmallVector<FieldValue> arguments = llvm::map_to_vector(
+      callOp.getArguments(), [&](Value operand) { return bindings_.lookup(operand); });
+  SmallVector<Value> operands =
+      llvm::map_to_vector(arguments, [](const FieldValue &value) { return value.payload; });
+  Call call{callOp,
+            key.take_front(key.find(':')),
+            arguments,
+            operands,
+            isa<NullableType>(callOp.getResult().getType()),
+            !operands.empty() && isa<FloatType>(operands.front().getType())};
+
+  StringRef name = call.name;
+  if (name == "add" || name == "subtract" || name == "multiply" || name == "divide")
+    return emitArithmetic(call);
+  if (name == "equal" || name == "not_equal" || name == "lt" || name == "lte" || name == "gt" ||
+      name == "gte")
+    return emitComparison(call);
+  if (name == "between")
+    return emitBetween(call);
+  if (name == "not")
+    return emitNot(call);
+  if (name == "and" || name == "or")
+    return emitAndOr(call);
+  return callOp.emitError() << "no lowering for the function '" << key << "'";
+}
+
+//===----------------------------------------------------------------------===//
+// Casts and conditionals
+//===----------------------------------------------------------------------===//
+
+FailureOr<FieldValue> RowExpressionEmitter::emitCast(CastOp castOp) {
+  FieldValue input = bindings_.lookup(castOp.getInput());
+  Type from = context_.payloadType(castOp.getInput().getType());
+  Type to = context_.payloadType(castOp.getResult().getType());
+
+  Value payload = input.payload;
+  if (from != to) {
+    auto fromInt = dyn_cast<IntegerType>(from);
+    auto toInt = dyn_cast<IntegerType>(to);
+    auto fromFloat = dyn_cast<FloatType>(from);
+    auto toFloat = dyn_cast<FloatType>(to);
+
+    if (fromInt && toInt && toInt.getWidth() > fromInt.getWidth())
+      payload = builder_.create<arith::ExtSIOp>(loc_, to, payload);
+    else if (fromInt && toFloat)
+      payload = builder_.create<arith::SIToFPOp>(loc_, to, payload);
+    else if (fromFloat && toFloat && toFloat.getWidth() > fromFloat.getWidth())
+      payload = builder_.create<arith::ExtFOp>(loc_, to, payload);
+    else
+      // Narrowing is where a cast can fail, and its failure behaviour has to
+      // be honoured rather than assumed away.
+      return castOp.emitError() << "no lowering for a cast from " << castOp.getInput().getType()
+                                << " to " << castOp.getResult().getType();
+  }
+
+  if (!isa<NullableType>(castOp.getResult().getType()))
+    return FieldValue{payload, Value()};
+  return FieldValue{payload, input.nullable() ? input.isNull : context_.constantFalse()};
+}
+
+SmallVector<Type> RowExpressionEmitter::packedIfThenResultTypes(IfThenOp ifThenOp) {
+  Type resultType = ifThenOp.getResult().getType();
+  SmallVector<Type> types{context_.payloadType(resultType)};
+  if (isa<NullableType>(resultType))
+    types.push_back(builder_.getI1Type());
+  return types;
+}
+
+SmallVector<Value> RowExpressionEmitter::packIfThenResult(IfThenOp ifThenOp, FieldValue value) {
+  SmallVector<Value> packed{value.payload};
+  if (isa<NullableType>(ifThenOp.getResult().getType()))
+    packed.push_back(value.nullable() ? value.isNull : context_.constantFalse());
+  return packed;
+}
+
+FailureOr<SmallVector<Value>> RowExpressionEmitter::emitClause(IfThenOp ifThenOp, unsigned clause) {
+  if (clause == ifThenOp.getNumClauses()) {
+    FailureOr<FieldValue> otherwise = emitScalarRegion(ifThenOp.getOtherwise(), {});
+    if (failed(otherwise))
+      return failure();
+    return packIfThenResult(ifThenOp, *otherwise);
+  }
+
+  FailureOr<FieldValue> condition = emitScalarRegion(ifThenOp.getCondition(clause), {});
+  if (failed(condition))
+    return failure();
+
+  // A NULL condition does not hold, exactly as a filter's does not.
+  auto ifOp = builder_.create<scf::IfOp>(loc_, packedIfThenResultTypes(ifThenOp),
+                                         trueAndNotNull(*condition),
+                                         /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    FailureOr<FieldValue> taken = emitScalarRegion(ifThenOp.getValue(clause), {});
+    if (failed(taken))
+      return failure();
+    builder_.create<scf::YieldOp>(loc_, packIfThenResult(ifThenOp, *taken));
+
+    builder_.setInsertionPointToStart(ifOp.elseBlock());
+    FailureOr<SmallVector<Value>> rest = emitClause(ifThenOp, clause + 1);
+    if (failed(rest))
+      return failure();
+    builder_.create<scf::YieldOp>(loc_, *rest);
+  }
+  return SmallVector<Value>(ifOp.getResults());
+}
+
+// The arms are regions so that only the ones reached are evaluated, which is
+// what nesting them in `scf.if` keeps.
+FailureOr<FieldValue> RowExpressionEmitter::emitIfThen(IfThenOp ifThenOp) {
+  FailureOr<SmallVector<Value>> packed = emitClause(ifThenOp, 0);
+  if (failed(packed))
+    return failure();
+  bool resultNullable = isa<NullableType>(ifThenOp.getResult().getType());
+  return FieldValue{(*packed)[0], resultNullable ? (*packed)[1] : Value()};
+}
+
+//===----------------------------------------------------------------------===//
+// Operations and regions
+//===----------------------------------------------------------------------===//
+
+FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
+  if (auto literalOp = dyn_cast<LiteralOp>(op))
+    return FieldValue{context_.constantOf(cast<TypedAttr>(literalOp.getValue())), Value()};
+
+  if (auto nullOp = dyn_cast<NullOp>(op))
+    return FieldValue{context_.zeroOf(context_.payloadType(nullOp.getResult().getType())),
+                      context_.constantTrue()};
+
+  if (auto callOp = dyn_cast<CallOp>(op))
+    return emitCall(callOp);
+
+  if (auto castOp = dyn_cast<CastOp>(op))
+    return emitCast(castOp);
+
+  if (auto ifThenOp = dyn_cast<IfThenOp>(op))
+    return emitIfThen(ifThenOp);
+
+  return op->emitError() << "no lowering for this operation";
+}
+
+FailureOr<SmallVector<FieldValue>> RowExpressionEmitter::emitRegion(Region &region,
+                                                                    ArrayRef<FieldValue> inputs) {
+  Scope scope(*this);
+
+  Block &block = region.front();
+  for (auto [argument, input] : llvm::zip_equal(block.getArguments(), inputs))
+    bind(argument, input);
+
+  for (Operation &op : block) {
+    if (auto yieldOp = dyn_cast<YieldOp>(op))
+      return llvm::map_to_vector(yieldOp.getValues(),
+                                 [&](Value yielded) { return lookup(yielded); });
+
+    FailureOr<FieldValue> value = emitOp(&op);
+    if (failed(value))
+      return failure();
+    bind(op.getResult(0), *value);
+  }
+  llvm::report_fatal_error("a verified region ends in meld.yield");
+}
+
+FailureOr<FieldValue> RowExpressionEmitter::emitScalarRegion(Region &region,
+                                                             ArrayRef<FieldValue> inputs) {
+  FailureOr<SmallVector<FieldValue>> values = emitRegion(region, inputs);
+  if (failed(values))
+    return failure();
+  // Checked in release too: the verifier settles this, so a violation is a
+  // bug here rather than in the input, and reading a value that is not there
+  // is worse than stopping.
+  if (values->size() != 1)
+    llvm::report_fatal_error("a verified region of this shape yields one value");
+  return values->front();
+}
