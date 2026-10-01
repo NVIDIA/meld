@@ -97,6 +97,18 @@ struct MeldGroupTable {
   int64_t slots;
 };
 
+/// Moves the slots that hold a group down to the front of the columns and
+/// answers with how many there were. A table is sparse by construction and
+/// the rows a unit answers with have to be next to each other.
+///
+/// This one is not compiled for the device, and cannot be: it moves a slot
+/// down over the free slots ahead of it, which is only safe because one
+/// thread walks the table in order. Many threads at once would write over
+/// slots the others have not read. A table a launch built is compacted
+/// here too, once it is back, by this very function — which is what
+/// `meld_group_claims_from_launch` is for.
+int64_t compactGroupTable(const MeldGroupTable *table);
+
 /// How many keys one grouped unit may group by. A row's NULL flags are
 /// handed over as a word of bits, and this is how many fit.
 inline constexpr int32_t meldMaxGroupKeys = 64;
@@ -123,18 +135,6 @@ extern "C" {
 /// key is for.
 MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
                                 uint64_t keyNulls, const uint64_t *measureWords);
-
-/// Moves the slots that hold a group down to the front of the columns and
-/// answers with how many there were. A table is sparse by construction and
-/// the rows a unit answers with have to be next to each other.
-///
-/// This one is not compiled for the device, and cannot be: it moves a slot
-/// down over the free slots ahead of it, which is only safe because one
-/// thread walks the table in order. Many threads at once would write over
-/// slots the others have not read. A table a launch built is compacted
-/// here too, once it is back, by this very function — which is what
-/// `meld_group_claims_from_launch` is for.
-int64_t meld_group_compact(const MeldGroupTable *table);
 
 /// The claims a launch left, written into `bits` as the host says which
 /// slots hold a group: one bit per slot in place of the word per slot a

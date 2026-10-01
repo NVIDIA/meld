@@ -244,24 +244,7 @@ MELD_RT int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint6
 
 } // namespace
 
-//===----------------------------------------------------------------------===//
-// What the generated code calls
-//===----------------------------------------------------------------------===//
-
-MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
-                                uint64_t keyNulls, const uint64_t *measureWords) {
-  // Beside a NULL is whatever the row happened to hold, which is not the
-  // same thing beside every NULL, so the word is dropped and the flag
-  // alone tells the group. It shares a word with a zero key, which costs a
-  // probe and not an answer.
-  uint64_t keys[meldMaxGroupKeys];
-  for (int32_t key = 0; key < table->keyCount; ++key)
-    keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
-
-  return slotFor(*table, keys, keyNulls, measureWords);
-}
-
-int64_t meld_group_compact(const MeldGroupTable *table) {
+int64_t compactGroupTable(const MeldGroupTable *table) {
   const auto *claims = static_cast<const uint8_t *>(table->claims);
 
   // The slots holding a group are scattered over the table, and the rows a
@@ -284,6 +267,23 @@ int64_t meld_group_compact(const MeldGroupTable *table) {
     ++written;
   }
   return written;
+}
+
+//===----------------------------------------------------------------------===//
+// What the generated code calls
+//===----------------------------------------------------------------------===//
+
+MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
+                                uint64_t keyNulls, const uint64_t *measureWords) {
+  // Beside a NULL is whatever the row happened to hold, which is not the
+  // same thing beside every NULL, so the word is dropped and the flag
+  // alone tells the group. It shares a word with a zero key, which costs a
+  // probe and not an answer.
+  uint64_t keys[meldMaxGroupKeys];
+  for (int32_t key = 0; key < table->keyCount; ++key)
+    keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
+
+  return slotFor(*table, keys, keyNulls, measureWords);
 }
 
 void meld_group_claims_from_launch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots) {
