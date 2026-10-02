@@ -170,6 +170,35 @@
 // EXTREMES-NEXT: 9,
 // EXTREMES-NEXT: -2
 
+// A count is the measure that has an answer before it has seen a value,
+// and a card is where that is easiest to get wrong: the bit a lane sets is
+// the same bit the least and the greatest above leave alone, and a lane
+// folding a NULL into a count has to set it anyway. The group whose
+// quantities are all missing answers zero where those answer NULL.
+//
+// RUN: meld-run %S/group-by-count-nulls.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   | FileCheck %s --check-prefix=COUNTED
+// RUN: meld-run %S/group-by-count-nulls.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   | FileCheck %s --check-prefix=COUNTED
+// RUN: meld-run %S/group-by-count-nulls.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   | FileCheck %s --check-prefix=COUNTED
+
+// COUNTED:      quantity:
+// COUNTED:      26,
+// COUNTED-NEXT: 14,
+// COUNTED-NEXT: null,
+// COUNTED-NEXT: -12
+
+// COUNTED:      lines:
+// COUNTED:      3,
+// COUNTED-NEXT: 2,
+// COUNTED-NEXT: 0,
+// COUNTED-NEXT: 2
+// COUNTED-NEXT: ]
+
 // A NaN is the group's answer at both ends, which is the one thing that
 // tells the folds apart: the card's atomic least is the NaN-propagating
 // one and so is the CPU's, and the answer is the same as the CPU test

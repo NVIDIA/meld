@@ -120,6 +120,16 @@ public:
   /// NULL where a value was wanted.
   Value measureCounts(const Accumulator &accumulator, FieldValue value);
 
+  /// Whether the measure has an answer for its group once `value` is in.
+  ///
+  /// A grouped measure keeps whether its group has seen a value in the
+  /// column's validity bit, and this is what a row writes there. For most
+  /// measures that is whether the row counted — a group every row of which
+  /// was NULL has no sum, no least and no greatest. A count has an answer
+  /// from the start, zero, so every row writes that it has one, including
+  /// a row the count does not count.
+  Value measureHasAnswer(const Accumulator &accumulator, FieldValue value);
+
 private:
   func::FuncOp foldAccumulatorFunc(const Accumulator &accumulator);
 

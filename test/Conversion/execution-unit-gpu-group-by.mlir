@@ -12,27 +12,43 @@
 // folds, and those two are what the function is named for, so measures
 // that fold alike are one function however many of them a plan has. What
 // is left at the point of the fold is a call: the table, the column, the
-// slot, a value and whether the row counts toward the measure.
+// slot, a value, whether the row counts toward the measure, and whether
+// the measure has an answer once it is in. The last two are separate
+// because a count's answer over no values is zero rather than NULL, so a
+// row a count does not count still leaves it with an answer.
 //
 // They are emitted as they are first needed, which is the reverse of the
 // order the measures come in.
+
+// A count folds a one with the same atomic a sum of the type would, and
+// the same zero for a row it does not count. What it does not do is leave
+// the validity bit alone for such a row: the bit says whether the measure
+// has an answer, and this one has had one since the slot was claimed.
+// CHECK-LABEL: func.func private @meld_fold_group_add_nullable_i64
+// CHECK-SAME: %[[SLOT:[^:]*]]: index, %[[VALUE:[^:]*]]: i64,
+// CHECK-SAME: %[[COUNTS:[^:]*]]: i1, %[[ANSWERS:[^:]*]]: i1)
+// CHECK: %[[ZERO:.*]] = arith.constant 0 : i64
+// CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[ZERO]] : i64
+// CHECK: llvm.atomicrmw add %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, i64
+// CHECK: call @meld_store_bit(%{{.*}}, %[[SLOT]], %[[ANSWERS]])
 
 // An integer least is one instruction, and a signed one: a measure is
 // signed everywhere in Meld. A row the measure does not count folds the
 // aggregate's identity in rather than branching around the fold, and a
 // least starts at the far end of its type so the first value beats it.
 // CHECK-LABEL: func.func private @meld_fold_group_min_nullable_i32
-// CHECK-SAME: %[[SLOT:[^:]*]]: index, %[[VALUE:[^:]*]]: i32, %[[COUNTS:[^:]*]]: i1)
+// CHECK-SAME: %[[SLOT:[^:]*]]: index, %[[VALUE:[^:]*]]: i32,
+// CHECK-SAME: %[[COUNTS:[^:]*]]: i1, %[[ANSWERS:[^:]*]]: i1)
 // CHECK: %[[FAR:.*]] = arith.constant 2147483647 : i32
 // CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[FAR]] : i32
 // CHECK: llvm.atomicrmw min %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, i32
 
-// Whether the group has seen a value is the measure's validity bit, and a
-// bit is only ever set into, so a row that counts says so and a row that
+// Whether the group has an answer is the measure's validity bit, and a bit
+// is only ever set into, so a row that gives it one says so and a row that
 // does not leaves it as it found it. This is why a measure over a column
 // that admits no NULL still answers one: a group that met no row at all
 // has nobody to set its bit.
-// CHECK: call @meld_store_bit(%{{.*}}, %[[SLOT]], %[[COUNTS]])
+// CHECK: call @meld_store_bit(%{{.*}}, %[[SLOT]], %[[ANSWERS]])
 
 // A least of two floats is the same one atomic, folding an infinity for a
 // row it does not count. Which least it is matters: `fminimum` is the
@@ -41,7 +57,7 @@
 // it. A card has no such instruction and the backend spells one out of a
 // compare and exchange, which is its business and not the unit's.
 // CHECK-LABEL: func.func private @meld_fold_group_fminimum_nullable_f64
-// CHECK-SAME: %[[VALUE:[^:]*]]: f64, %[[COUNTS:[^:]*]]: i1)
+// CHECK-SAME: %[[VALUE:[^:]*]]: f64, %[[COUNTS:[^:]*]]: i1, %{{[^:]*}}: i1)
 // CHECK: %[[INFINITY:.*]] = arith.constant 0x7FF0000000000000 : f64
 // CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[INFINITY]] : f64
 // CHECK: llvm.atomicrmw fminimum %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, f64
@@ -49,9 +65,9 @@
 // A sum differs only in the atomic and the identity: adding zero leaves a
 // running total as it was, which is what a NULL is to do to it.
 // CHECK-LABEL: func.func private @meld_fold_group_fadd_nullable_f64
-// CHECK-SAME: %[[VALUE:[^:]*]]: f64, %[[COUNTS:[^:]*]]: i1)
-// CHECK: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f64
-// CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[ZERO]] : f64
+// CHECK-SAME: %[[VALUE:[^:]*]]: f64, %[[COUNTS:[^:]*]]: i1, %{{[^:]*}}: i1)
+// CHECK: %[[FZERO:.*]] = arith.constant 0.000000e+00 : f64
+// CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[FZERO]] : f64
 // CHECK: llvm.atomicrmw fadd %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, f64
 
 // CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
@@ -65,21 +81,28 @@
 // CHECK-DAG: %[[LEAST:.*]] = arith.constant 2 : index
 // CHECK-DAG: %[[PART:.*]] = arith.constant 3 : index
 // CHECK-DAG: %[[FREIGHT:.*]] = arith.constant 4 : index
+// CHECK-DAG: %[[LINES:.*]] = arith.constant 5 : index
 
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(
 // CHECK: %[[GROUP:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
-// One call a measure, all three into the slot the row's keys came to. A
+// One call a measure, all of them into the slot the row's keys came to. A
 // measure over a column that admits NULL counts the row when the value is
 // not one; a measure over a column that does not counts it always.
 // CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %{{.*}} : i1
-// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[SUM]], %[[GROUP]], %{{.*}}, %[[COUNTED]])
-// CHECK: call @meld_fold_group_fminimum_nullable_f64(%{{.*}}, %[[LEAST]], %[[GROUP]], %{{.*}}, %{{.*}})
-// CHECK: call @meld_fold_group_min_nullable_i32(%{{.*}}, %[[PART]], %[[GROUP]], %{{.*}}, %[[ALWAYS]])
+// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[SUM]], %[[GROUP]], %{{.*}}, %[[COUNTED]], %{{.*}})
+// CHECK: call @meld_fold_group_fminimum_nullable_f64(%{{.*}}, %[[LEAST]], %[[GROUP]], %{{.*}}, %{{.*}}, %{{.*}})
+// CHECK: call @meld_fold_group_min_nullable_i32(%{{.*}}, %[[PART]], %[[GROUP]], %{{.*}}, %[[ALWAYS]], %[[ALWAYS]])
 
 // The second sum is the first sum's function again, at another column:
 // what the two measures differ in is all in the call.
-// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[FREIGHT]], %[[GROUP]], %{{.*}}, %{{.*}})
+// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[FREIGHT]], %[[GROUP]], %{{.*}}, %{{.*}}, %{{.*}})
+
+// The count over the same column as the sum and the least: it folds a one
+// rather than the value, and the two bits it is handed differ. The row
+// counts only if the value is there; the answer is there either way.
+// CHECK: %[[COUNTS:.*]] = arith.xori %{{.*}}, %{{.*}} : i1
+// CHECK: call @meld_fold_group_add_nullable_i64(%{{.*}}, %[[LINES]], %[[GROUP]], %{{.*}}, %[[COUNTS]], %[[ALWAYS]])
 
 // The table goes back to the host as the launch left it. Squeezing it is
 // one pass over the whole of it that has to happen exactly once, and
@@ -91,8 +114,10 @@ meld.plan version "0.99.0" {
   meld.function @sum in @arithmetic "sum:fp64"
   meld.function @min_price in @arithmetic "min:fp64"
   meld.function @min_part in @arithmetic "min:i32"
+  meld.function @count in @arithmetic "count:fp64"
 
-  meld.root names ["key", "total", "cheapest", "smallest_part", "freight"] {
+  meld.root names ["key", "total", "cheapest", "smallest_part", "freight",
+                   "lines"] {
     %t = meld.named_table ["t"] columns ["k", "x", "p", "f"]
         : !meld.relation<i64, !meld.nullable<f64>, i32, !meld.nullable<f64>>
 
@@ -110,14 +135,22 @@ meld.plan version "0.99.0" {
       // first and so through the same function.
       %freight = meld.measure all @sum(%f)
           : (!meld.nullable<f64>) -> !meld.nullable<f64>
-      meld.yield %total, %cheapest, %smallest, %freight
+      // A count over the same column the sum and the least are over, which
+      // is where the two bits a fold is handed part ways: the same NULL
+      // that keeps a row out of the sum leaves the count with the answer
+      // it already had.
+      %lines = meld.measure all @count(%x)
+          : (!meld.nullable<f64>) -> !meld.nullable<i64>
+      meld.yield %total, %cheapest, %smallest, %freight, %lines
           : !meld.nullable<f64>, !meld.nullable<f64>, !meld.nullable<i32>,
-            !meld.nullable<f64>
+            !meld.nullable<f64>, !meld.nullable<i64>
     } : !meld.relation<i64, !meld.nullable<f64>, !meld.nullable<f64>,
-                       !meld.nullable<i32>, !meld.nullable<f64>>
+                       !meld.nullable<i32>, !meld.nullable<f64>,
+                       !meld.nullable<i64>>
 
     meld.yield %grouped
         : !meld.relation<i64, !meld.nullable<f64>, !meld.nullable<f64>,
-                         !meld.nullable<i32>, !meld.nullable<f64>>
+                         !meld.nullable<i32>, !meld.nullable<f64>,
+                         !meld.nullable<i64>>
   }
 }

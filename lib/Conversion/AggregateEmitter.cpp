@@ -204,6 +204,17 @@ Value AggregateEmitter::measureCounts(const Accumulator &accumulator, FieldValue
   return context_.negate(value.isNull);
 }
 
+Value AggregateEmitter::measureHasAnswer(const Accumulator &accumulator, FieldValue value) {
+  // A count of no values is zero rather than NULL, so a count has an
+  // answer before it has seen anything and there is nothing for the bit to
+  // say. Writing whether the row counted would say that a group every row
+  // of which was NULL counted nothing, which is the answer zero and not
+  // the absence of one.
+  if (!accumulator.tracksSeen())
+    return context_.constantTrue();
+  return measureCounts(accumulator, value);
+}
+
 FieldValue AggregateEmitter::finishAccumulator(const Accumulator &accumulator, ValueRange state) {
   if (!accumulator.tracksSeen())
     return FieldValue{state[0], Value()};

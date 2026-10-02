@@ -198,8 +198,8 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
   // the slot started at the aggregate's identity and folding into an
   // identity gives the value back. The answer still needs the flag, and
   // it is the column's validity bit: a bit of the bitmap is only ever set
-  // into, so writing "this row counted" at every row leaves behind
-  // whether any row did.
+  // into, so writing at every row whether the measure has an answer leaves
+  // behind whether it ever did.
   for (auto [measure, accumulator] : llvm::enumerate(aggregates_.accumulators())) {
     unsigned column = aggregates_.groupKeys() + measure;
     Type fieldType = outputFieldTypes_[column];
@@ -218,9 +218,9 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
       state.push_back(context_.constantTrue());
 
     SmallVector<Value> folded = aggregates_.foldAccumulator(accumulator, state, argument);
-    columns_.storeField(
-        outputTable_, column, fieldType, slot,
-        FieldValue{folded[0], context_.negate(aggregates_.measureCounts(accumulator, argument))});
+    columns_.storeField(outputTable_, column, fieldType, slot,
+                        FieldValue{folded[0], context_.negate(aggregates_.measureHasAnswer(
+                                                  accumulator, argument))});
   }
   return success();
 }
@@ -257,15 +257,18 @@ void GroupEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned 
   builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
                                 ValueRange{outputTable_, context_.constantIndex(column), slot,
                                            contribution,
-                                           aggregates_.measureCounts(accumulator, value)});
+                                           aggregates_.measureCounts(accumulator, value),
+                                           aggregates_.measureHasAnswer(accumulator, value)});
 }
 
 // Resulting function signature, where the name says which atomic folds and
 // whether the measure admits NULL:
 //   @meld_fold_group_fminimum_nullable_f64(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
-//                                          %arg3: f64, %arg4: i1)
+//                                          %arg3: f64, %arg4: i1, %arg5: i1)
 //
-// Two measures that fold the same way share it: a SUM of i64 and a COUNT
+// Whether the row counts and whether the measure has an answer are two
+// arguments because for a count they differ, and because they are what two
+// measures sharing this function disagree about: a SUM of i64 and a COUNT
 // both add into an i64 from zero, so both are @meld_fold_group_add_i64.
 func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable) {
   Type payload = accumulator.payload;
@@ -280,13 +283,14 @@ func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulato
   Type indexType = builder_.getIndexType();
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
   return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType({pointer, indexType, indexType, payload, i1}, {}),
+      name, builder_.getFunctionType({pointer, indexType, indexType, payload, i1, i1}, {}),
       [&](Block *entry) {
         Value table = entry->getArgument(0);
         Value column = entry->getArgument(1);
         Value slot = entry->getArgument(2);
         Value contribution = entry->getArgument(3);
         Value counts = entry->getArgument(4);
+        Value hasAnswer = entry->getArgument(5);
 
         // A row the measure does not count folds the aggregate's identity in
         // rather than branching around the fold: folding an identity leaves a
@@ -297,11 +301,11 @@ func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulato
                                            columns_.payloadPointer(table, column, payload, slot),
                                            folded, LLVM::AtomicOrdering::monotonic);
 
-        // Whether the group has seen a value is the measure's own validity bit,
-        // and a bit is only ever set into: a row that counts says so, a row
-        // that does not leaves the bit as it found it.
+        // Whether the group has an answer is the measure's own validity bit,
+        // and a bit is only ever set into: a row that gives it one says so, a
+        // row that does not leaves the bit as it found it.
         if (nullable)
-          columns_.storeBit(columns_.validityPointer(table, column), slot, counts);
+          columns_.storeBit(columns_.validityPointer(table, column), slot, hasAnswer);
 
         builder_.create<func::ReturnOp>(loc_);
       });
