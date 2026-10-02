@@ -287,7 +287,7 @@ auto kept = cudf::filter(lineitem, keep, lineitem);
 | `aggregate` with keys | `cudf::groupby::groupby(keys).aggregate(requests)` |
 | `aggregate` without keys | `cudf::reduce(column, make_sum_aggregation(), type)` |
 | `join` with equality keys | `cudf::hash_join(build).inner_join(probe)` for index pairs, then `cudf::gather`; a residual condition through `cudf::filter_join_indices_jit` |
-| `sort` | `cudf::sort_by_key` |
+| `sort` | `cudf::stable_sort_by_key`, a `column_order` and a `null_precedence` per key; stable so that rows the keys leave equal come out in the order they arrived |
 | `fetch` | `cudf::slice` |
 | `named_table` | the backend's scan: `cudf::io::read_parquet` or tables already on the device |
 

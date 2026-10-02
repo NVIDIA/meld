@@ -12,15 +12,16 @@ Could use some editing / trimming.
 ## Status
 
 Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
-it and aggregates it, with grouping or without, runs over Arrow inputs by three routes that agree —
-TPC-H Q6 in [test/Execution](./test/Execution) answers the same on all of them. Joins, sorting and
-the Substrait importer are still to come.
+it, aggregates it with grouping or without, and puts the answer in order and takes a page of it,
+runs over Arrow inputs by three routes that agree — TPC-H Q6 in
+[test/Execution](./test/Execution) answers the same on all of them. Joins and the Substrait
+importer are still to come.
 
 What is there:
 
 - the `meld` dialect: types, a plan with its declarations and roots, a logical scan, a filter, a
-  projection and an aggregation, and the expressions that go inside them — literals, function
-  calls, casts, conditionals and measures;
+  projection, an aggregation, a sort and a fetch, and the expressions that go inside them —
+  literals, function calls, casts, conditionals and measures;
 - a lowering that fuses a scan, its filters, its projections and an aggregation into one function
   over rows, taking a start and a stride so that the same body serves a CPU thread and a GPU lane;
 - a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
@@ -37,7 +38,12 @@ What is there:
   group, and ordered by the keys, so that how the input was chunked decides nothing about the
   answer. Compiled code is kept by the text of the units it was compiled from, so a plan that
   lowers to units already compiled in this process runs that code rather than compiling it again —
-  the machine code on a CPU, and on a GPU both the PTX and the image the driver assembles from it.
+  the machine code on a CPU, and on a GPU both the PTX and the image the driver assembles from it;
+- ORDER BY, with every key's own ASC or DESC and NULLS FIRST or NULLS LAST, and LIMIT with its
+  OFFSET. A sort needs every row before it can place one, so it is no part of a unit: the runtime
+  reads the ordering off the plan and applies it to the assembled answer, with Arrow's compute
+  kernels or with cuDF's sort. Those are engineered primitives and a sort written here would not
+  be, which is the whole of why this is a call and not a loop.
 
 ## Where a plan runs
 
@@ -52,7 +58,10 @@ What is there:
   aggregate a reduction. It is there to be compared against.
 
 A filter on the GPU answers with the same rows as one on the CPU but not in the same order: lanes
-claim their output rows as they reach them, and nothing decides which lane gets there first. A
+claim their output rows as they reach them, and nothing decides which lane gets there first. An
+ORDER BY over those rows still answers the same on every target where it leaves no two of them
+equal, which is what a sort can be asked to settle; where it does leave two equal, what decides
+which comes first is the order they arrived in, and that is the one thing a card does not fix. A
 grouped aggregation does answer in the same order, because the same keys hash to the same slots,
 but the table underneath is shared where the CPU's is not. A CPU thread has its chunk's table to
 itself and pays nothing for company it does not have: it takes a slot by setting a bit, and folds a
@@ -83,7 +92,8 @@ answer. `meld-opt --meld-to-execution-unit` prints the code a plan compiles to, 
 
 ## Building
 
-Meld builds out of tree against an installed LLVM and MLIR, and against Arrow. On Ubuntu with the
+Meld builds out of tree against an installed LLVM and MLIR, and against Arrow and its compute
+kernels, which are a library of their own out of the same Arrow installation. On Ubuntu with the
 `llvm-dev`, `libmlir-dev` and `libarrow-dev` packages:
 
 ```bash
