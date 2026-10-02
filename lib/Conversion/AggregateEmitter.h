@@ -63,7 +63,19 @@ public:
   /// first.
   LogicalResult collectAccumulators(AggregateOp aggregateOp);
 
+  /// One per column of running totals the unit leaves behind, in the order
+  /// it writes them, which is a column per measure except for an average:
+  /// that is a sum and the count it is to be divided by, and the division
+  /// is none of the unit's business. The keys come first in the output, so
+  /// the column an accumulator writes is `groupKeys()` past its index
+  /// here.
   ArrayRef<Accumulator> accumulators() const { return accumulators_; }
+
+  /// The types of the columns the unit writes: the aggregation's keys, and
+  /// then one per accumulator. These are the aggregation's own field types
+  /// wherever a measure is one column, which is every measure but an
+  /// average.
+  ArrayRef<Type> unitFieldTypes() const { return unitFieldTypes_; }
 
   /// Whether the aggregation groups, which is what puts a hash table in
   /// the output buffers instead of running totals in the loop.
@@ -89,8 +101,9 @@ public:
   /// exactly as this one does.
 
   /// Evaluates the measures region over `row` and returns what each
-  /// measure is to accumulate, in the order of `accumulators()`. A measure
-  /// over nothing at all, which is `count()`, has no value here.
+  /// column is to accumulate, in the order of `accumulators()`. A measure
+  /// over nothing at all, which is `count()`, has no value here, and an
+  /// average's two columns accumulate the one value twice.
   FailureOr<SmallVector<FieldValue>> measureArguments(ArrayRef<FieldValue> row);
 
   /// One accumulator's state after `value`, which is skipped when NULL.
@@ -109,6 +122,12 @@ public:
 private:
   func::FuncOp foldAccumulatorFunc(const Accumulator &accumulator);
 
+  /// Adds one column of running totals: what it folds, the type it is
+  /// written in, and the value it folds as that value stands in the
+  /// measures region — null for a count of rows, which is over nothing at
+  /// all.
+  void addColumn(const Accumulator &accumulator, Type fieldType, Value argument);
+
   EmitContext &context_;
   RowExpressionEmitter &expressions_;
   OpBuilder &builder_;
@@ -118,6 +137,13 @@ private:
   /// evaluated out of it again at every row.
   AggregateOp aggregateOp_;
   SmallVector<Accumulator> accumulators_;
+  SmallVector<Type> unitFieldTypes_;
+
+  /// The value each column folds, as it stands in the measures region.
+  /// One per accumulator: two columns name the same value where the
+  /// measure is an average, and a count of rows names none.
+  SmallVector<Value> columnArguments_;
+
   unsigned groupKeys_ = 0;
 };
 

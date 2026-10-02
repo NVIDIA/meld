@@ -12,7 +12,6 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -56,6 +55,11 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     return aggregate.emitError() << "no lowering for a grouped aggregation of more than "
                                  << meldMaxGroupKeys << " keys";
 
+  // The keys are the unit's first columns, in the order the group table
+  // keeps them, and the measures write the columns after them.
+  ArrayRef<Type> fieldTypes = aggregate.getResult().getType().getFieldTypes();
+  unitFieldTypes_ = llvm::to_vector(fieldTypes.take_front(groupKeys_));
+
   auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
 
   for (Value yielded : measuresYield.getValues()) {
@@ -67,13 +71,14 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     StringRef key = functionOp.getName();
     StringRef name = key.take_front(key.find(':'));
 
-    std::optional<AggregateKind> kind = aggregateKindOf(key);
-    if (!kind)
+    std::optional<MeasureFold> fold = measureFoldOf(key);
+    if (!fold)
       return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
 
+    Type fieldType = measureOp.getResult().getType();
     Accumulator accumulator;
-    accumulator.kind = *kind;
-    accumulator.payload = context_.payloadType(measureOp.getResult().getType());
+    accumulator.kind = fold->kind;
+    accumulator.payload = context_.payloadType(fieldType);
     accumulator.hasArgument = !measureOp.getArguments().empty();
 
     if (measureOp.getInvocation() == AggregateInvocation::Distinct)
@@ -87,13 +92,28 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       return measureOp.emitError()
              << "no lowering for '" << name << "' answering in a type other than its argument's";
 
+    // Substrait defines an average over a wider running sum than the
+    // average answers in — `STRUCT<i64,i64>` for every integer width,
+    // `STRUCT<fp64,i64>` for fp32 — and narrows only when it takes the
+    // quotient. A unit keeps the sum in the type the average answers in,
+    // which is that same intermediate for `avg:i64` and `avg:fp64` and a
+    // narrower one for the rest: an i8 average of enough rows would wrap
+    // round, and an fp32 one would lose more than the rounding the
+    // definition allows. Answering those means folding into a column
+    // wider than the plan asked for and narrowing it as the quotient is
+    // taken, which is not something a unit does yet, so they are refused
+    // rather than answered approximately.
+    if (fold->averages && accumulator.payload.getIntOrFloatBitWidth() < 64)
+      return measureOp.emitError()
+             << "no lowering for an average answering in fewer than 64 bits: its running sum "
+                "would be narrower than the intermediate an average is defined over";
+
     // A group keeps its running total in the output column and the flag
     // saying whether it has seen a row in that column's validity bit, so
     // a measure that needs the flag needs a column with one. That is not
     // only where to put it: a group every row of which was NULL has no
     // total, and a column admitting no NULL cannot answer with one.
-    if (grouped() && accumulator.tracksSeen() &&
-        !isa<NullableType>(measureOp.getResult().getType()))
+    if (grouped() && accumulator.tracksSeen() && !isa<NullableType>(fieldType))
       return measureOp.emitError()
              << "no lowering for a grouped '" << name << "' answering in a type admitting no NULL";
 
@@ -111,9 +131,28 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
                                    << "' answering in fewer than 32 bits";
 
-    accumulators_.push_back(accumulator);
+    Value argument = accumulator.hasArgument ? measureOp.getArguments().front() : Value();
+    addColumn(accumulator, fieldType, argument);
+    if (!fold->averages)
+      continue;
+
+    // An average is the sum just added and a count of the values that
+    // went into it, which the answer divides one by the other once every
+    // chunk is in. The unit folds the two side by side and says nothing
+    // about their being a pair.
+    Accumulator counted;
+    counted.kind = AggregateKind::Count;
+    counted.payload = builder_.getI64Type();
+    counted.hasArgument = true;
+    addColumn(counted, counted.payload, argument);
   }
   return success();
+}
+
+void AggregateEmitter::addColumn(const Accumulator &accumulator, Type fieldType, Value argument) {
+  accumulators_.push_back(accumulator);
+  unitFieldTypes_.push_back(fieldType);
+  columnArguments_.push_back(argument);
 }
 
 //===----------------------------------------------------------------------===//
@@ -269,25 +308,24 @@ FailureOr<SmallVector<FieldValue>> AggregateEmitter::measureArguments(ArrayRef<F
   for (auto [argument, input] : llvm::zip_equal(block.getArguments(), row))
     expressions_.bind(argument, input);
 
-  DenseMap<Value, FieldValue> arguments;
   for (Operation &op : block) {
-    if (auto measureOp = dyn_cast<MeasureOp>(op)) {
-      arguments[measureOp.getResult()] =
-          measureOp.getArguments().empty() ? FieldValue{}
-                                           : expressions_.lookup(measureOp.getArguments().front());
-      continue;
-    }
     if (isa<YieldOp>(op))
       break;
+    // A measure is the fold to perform rather than a value of the row, and
+    // what it folds stands before it.
+    if (isa<MeasureOp>(op))
+      continue;
     FailureOr<FieldValue> value = expressions_.emitOp(&op);
     if (failed(value))
       return failure();
     expressions_.bind(op.getResult(0), *value);
   }
 
-  auto measuresYield = cast<YieldOp>(block.getTerminator());
-  return llvm::map_to_vector(measuresYield.getValues(),
-                             [&](Value yielded) { return arguments.lookup(yielded); });
+  // A column at a time rather than a measure at a time, because the two
+  // part ways at an average: its sum and its count fold the one value.
+  return llvm::map_to_vector(columnArguments_, [&](Value argument) {
+    return argument ? expressions_.lookup(argument) : FieldValue{};
+  });
 }
 
 FailureOr<SmallVector<Value>> AggregateEmitter::updateAccumulators(ArrayRef<FieldValue> row,

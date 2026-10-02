@@ -126,10 +126,16 @@ inline constexpr const char *executionUnitPrefix = "meld_unit_";
 /// ends have to read a measure the same way; this is where they agree on it.
 enum class AggregateKind { Sum, Count, Min, Max };
 
+/// The name a Substrait function key is known by, with the signature it
+/// was resolved for dropped: `sum` of `sum:fp64`.
+inline std::string_view bareFunctionName(std::string_view key) {
+  return key.substr(0, key.find(':'));
+}
+
 /// The kind the Substrait function key `name` asks for, `sum:fp64` being a
 /// sum, or nothing when it is not one of these.
 inline std::optional<AggregateKind> aggregateKindOf(std::string_view name) {
-  std::string_view bare = name.substr(0, name.find(':'));
+  std::string_view bare = bareFunctionName(name);
   if (bare == "sum")
     return AggregateKind::Sum;
   if (bare == "count")
@@ -138,6 +144,51 @@ inline std::optional<AggregateKind> aggregateKindOf(std::string_view name) {
     return AggregateKind::Min;
   if (bare == "max")
     return AggregateKind::Max;
+  return std::nullopt;
+}
+
+/// What a unit keeps for one of a plan's measures, which is not always the
+/// measure the plan asked for.
+///
+/// Almost every aggregate is a single running total that folds into
+/// itself: a sum of sums is a sum, a least of leasts is the least, so a
+/// chunk can answer for its own rows and the chunks can be folded
+/// afterwards. An average is the one that cannot — the average of two
+/// chunks' averages is not the average of their rows, in whatever order
+/// they are folded — so a unit is asked for the two totals an average is
+/// the quotient of instead: the sum of the values, in the column the
+/// average would have answered from, and the count of them in a 64-bit
+/// column written directly after it.
+///
+/// Neither the unit nor the folding knows that pair was ever an average.
+/// The sum folds as a sum and the count as a count, which is the whole of
+/// why the chunks still combine, and the division waits until both are
+/// final — one pass over the groups where the answer is assembled, rather
+/// than anything a row pays for.
+struct MeasureFold {
+  /// How the column the measure answers from folds. An average answers
+  /// from the sum of its values.
+  AggregateKind kind;
+
+  /// Whether a count of those same values follows that column, which is
+  /// what makes the two of them an average.
+  bool averages = false;
+};
+
+/// The fold the Substrait function key `name` asks a unit for, `avg:fp64`
+/// being an average, or nothing when it is not one Meld folds.
+///
+/// Both the lowering and the runtime ask here. A unit that writes a column
+/// the plan never asked for is only sound if both ends lay its columns out
+/// the same way, so this is where they agree that an average is a sum
+/// followed by a count.
+inline std::optional<MeasureFold> measureFoldOf(std::string_view name) {
+  // The count an average keeps is of the values it averages and not of the
+  // rows it saw, so it counts exactly the rows the sum adds.
+  if (bareFunctionName(name) == "avg")
+    return MeasureFold{AggregateKind::Sum, /*averages=*/true};
+  if (std::optional<AggregateKind> kind = aggregateKindOf(name))
+    return MeasureFold{*kind};
   return std::nullopt;
 }
 

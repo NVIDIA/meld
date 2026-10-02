@@ -299,7 +299,58 @@ combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int colu
   }
 }
 
+/// Divides one column of totals by the counts beside them, which is the
+/// last step of an average.
+template <typename ArrowType>
+arrow::Result<std::shared_ptr<arrow::Array>> averageColumn(const arrow::Array &sums,
+                                                           const arrow::Int64Array &counts,
+                                                           const arrow::Field &field) {
+  using CType = typename ArrowType::c_type;
+  const auto &totals = static_cast<const arrow::NumericArray<ArrowType> &>(sums);
+
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
+                        allocateColumn(field, totals.length()));
+  for (int64_t row = 0; row < totals.length(); ++row) {
+    // A total of no values is NULL and its count is zero, which are the
+    // same row said two ways; either is reason enough not to divide, and
+    // what is left behind is the zero the column was allocated with.
+    if (totals.IsNull(row) || counts.Value(row) == 0)
+      continue;
+
+    // The count divides in the type the total was kept in, so that an
+    // average of floating-point values is not truncated to an integer by
+    // the count alone.
+    data->GetMutableValues<CType>(1)[row] =
+        totals.Value(row) / static_cast<CType>(counts.Value(row));
+    if (field.nullable())
+      arrow::bit_util::SetBit(data->buffers[0]->mutable_data(), row);
+  }
+  return arrow::MakeArray(data);
+}
+
 } // namespace
+
+arrow::Result<std::shared_ptr<arrow::Array>> mlir::meld::averageOf(const arrow::Array &sums,
+                                                                   const arrow::Array &counts,
+                                                                   const arrow::Field &field) {
+  // The counts are a column the unit was asked for rather than one the
+  // plan wrote, and it is asked for in exactly one type.
+  const auto &counted = static_cast<const arrow::Int64Array &>(counts);
+
+  // An average answers in the type of the values it averaged, and a unit
+  // refuses to keep its running sum in fewer than the 64 bits an average
+  // is defined over, so these two widths are the only ones that reach
+  // here. A timestamp is 64 bits as well and falls through: what the
+  // average of one is supposed to mean is for the plan to say first.
+  switch (field.type()->id()) {
+  case arrow::Type::INT64:
+    return averageColumn<arrow::Int64Type>(sums, counted, field);
+  case arrow::Type::DOUBLE:
+    return averageColumn<arrow::DoubleType>(sums, counted, field);
+  default:
+    return arrow::Status::NotImplemented("no average of ", field.type()->ToString());
+  }
+}
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 mlir::meld::combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,

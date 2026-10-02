@@ -137,11 +137,19 @@ meld.plan version "0.99.0" {
 // -----
 
 // A projection above an aggregation may choose among its keys and
-// measures, and that is all. An average is the other kind: it is worked
-// out from two measures, and neither the sum nor the count a chunk left
-// is the one the answer has, so there is nowhere in a unit for the
-// division to go. It belongs to a pass over the groups, which the
-// lowering does not have.
+// measures, and that is all. This one computes: neither the sum nor the
+// count a chunk left is the one the answer has, so there is nowhere in a
+// unit for the division to go. It belongs to a pass over the groups,
+// which the lowering does not have.
+//
+// The division this plan spells out is the very one an average is made
+// of, and an average is lowered — see `execution-unit-average.mlir`. The
+// difference is who owns it. There the division is a measure's, so the
+// aggregation knows it is coming and the answer takes it; here it is an
+// expression over two measures that already stand on their own, and
+// recognising an arbitrary expression as an average is not something the
+// lowering sets out to do. A plan that wants the average asks for the
+// average.
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
   meld.function @sum in @arithmetic "sum:fp64"
@@ -170,6 +178,34 @@ meld.plan version "0.99.0" {
       meld.yield %mean : !meld.nullable<f64>
     } : !meld.relation<!meld.nullable<f64>>
     meld.yield %mean : !meld.relation<!meld.nullable<f64>>
+  }
+}
+
+// -----
+
+// An average is defined over a running sum wider than the average
+// answers in: Substrait's `avg:i32` adds into an i64 and narrows when it
+// divides. A unit adds into the column the average answers from, so it
+// can serve `avg:i64` and `avg:fp64`, where that column is already the
+// width the definition asks for, and would have to wrap an i32 round to
+// pretend to serve this one. Refused instead: a wrong sum is a wrong
+// average, and it would be wrong silently.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @avg in @arithmetic "avg:i32"
+
+  meld.root names ["mean"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
+    %summary = meld.aggregate %t keys {
+    ^bb0(%x: i32):
+      meld.yield
+    } measures {
+    ^bb0(%x: i32):
+      // expected-error @+1 {{no lowering for an average answering in fewer than 64 bits}}
+      %mean = meld.measure all @avg(%x) : (i32) -> !meld.nullable<i32>
+      meld.yield %mean : !meld.nullable<i32>
+    } : !meld.relation<!meld.nullable<i32>>
+    meld.yield %summary : !meld.relation<!meld.nullable<i32>>
   }
 }
 

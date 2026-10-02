@@ -11,6 +11,10 @@
 // which is what keeps the chunks independent; the rows a group was left by
 // different chunks are folded here into the one row the plan asked for.
 //
+// It is also where an average becomes one: a unit is asked for the sum and
+// the count instead, because those are what fold, and the division waits
+// until the folding is done with them.
+//
 // This is the same work however the chunks were run and however many there
 // were, so it is here rather than beside either target: it is what makes
 // the answer the same whichever way the input was chunked.
@@ -58,6 +62,22 @@ struct Aggregation {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
                 const Aggregation &aggregation, const std::shared_ptr<arrow::Schema> &schema);
+
+/// The average that the totals in `sums` and the counts in `counts` are
+/// of, one row at a time, as `field` holds it.
+///
+/// This is all that is left of an average once the chunks are folded. An
+/// average does not fold into itself, so a unit was asked for the sum and
+/// the count instead, which do; the quotient is theirs to take, and it is
+/// taken once — a pass over the groups rather than over the rows.
+///
+/// A group that counted no values has no average, and says so the way its
+/// total already does: with a NULL. Dividing is skipped there rather than
+/// answered from, because nothing divided by no values is no average of
+/// them, and an integer divided by zero is not a value a machine hands
+/// back at all.
+arrow::Result<std::shared_ptr<arrow::Array>>
+averageOf(const arrow::Array &sums, const arrow::Array &counts, const arrow::Field &field);
 
 } // namespace mlir::meld
 

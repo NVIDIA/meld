@@ -81,6 +81,35 @@
 // CHOSEN-NEXT: 1,
 // CHOSEN-NEXT: 1
 
+// An average per group is two of the table's columns and two atomics a
+// row, neither of which is an average: a lane adds the value into the
+// group's sum and adds one to the group's count, and no lane ever holds
+// both halves of a quotient at once. The division is not the card's work
+// at all — it waits until the table is back and every chunk is folded,
+// and then runs once per group.
+//
+// RUN: meld-run %S/group-by-average.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s --check-prefix=MEAN
+// RUN: meld-run %S/group-by-average.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s --check-prefix=MEAN
+// RUN: meld-run %S/group-by-average.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s --check-prefix=MEAN
+
+// MEAN:      mean:
+// MEAN:      10.333333333333334,
+// MEAN-NEXT: 5.5,
+// MEAN-NEXT: 3.5,
+// MEAN-NEXT: 4.5
+
+// MEAN:      lines:
+// MEAN:      3,
+// MEAN-NEXT: 2,
+// MEAN-NEXT: 2,
+// MEAN-NEXT: 2
+
 // The least and the greatest, folded with the same one atomic as a sum. A
 // group that met no value at all still answers NULL, because what says so
 // is the measure's validity bit and no lane ever set it.

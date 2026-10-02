@@ -32,6 +32,14 @@
 // answer drops is still a column a row is folded into, and one it repeats
 // has two places to be.
 //
+// An average is the one measure a unit is not asked for as written. It
+// does not fold into itself — the average of two chunks' averages is not
+// the average of their rows — so what a unit folds is the sum and the
+// count it is the quotient of, in two columns rather than one, and the
+// division is left to the answer along with the choice above. That is the
+// one place where a unit writes a column the plan never asked for, and
+// `measureFoldOf` is where both ends agree on which one.
+//
 //===----------------------------------------------------------------------===//
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
@@ -355,16 +363,17 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   auto scanOp = cast<NamedTableOp>(pipeline->front());
   ArrayRef<Type> inputFieldTypes = scanOp.getResult().getType().getFieldTypes();
 
-  // What a unit writes is what it computes, which is not always what the
-  // root answers with: an aggregation's keys and measures are written in
-  // the order the group table keeps them in, and a projection above it
-  // choosing among them is answered elsewhere.
-  outputFieldTypes_ =
-      llvm::to_vector(aggregateOp_ ? aggregateOp_.getResult().getType().getFieldTypes()
-                                   : rootOp.getRelationType().getFieldTypes());
-
   if (aggregateOp_ && failed(aggregates_.collectAccumulators(aggregateOp_)))
     return failure();
+
+  // What a unit writes is what it computes, which is not always what the
+  // root answers with: an aggregation's keys and measures are written in
+  // the order the group table keeps them in, an average is written as the
+  // sum and the count it is the quotient of, and a projection above it
+  // choosing among the columns is answered elsewhere. So the columns are
+  // the aggregation's to describe, and it has just been read.
+  outputFieldTypes_ = llvm::to_vector(aggregateOp_ ? aggregates_.unitFieldTypes()
+                                                   : rootOp.getRelationType().getFieldTypes());
 
   Value start = arguments[0], stride = arguments[1], numRows = arguments[2];
   Value inputTable = arguments[3];

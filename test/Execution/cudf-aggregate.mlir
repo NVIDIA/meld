@@ -36,6 +36,24 @@
 // CHOSEN: total_again:
 // CHOSEN: 174
 
+// An average costs cuDF nothing extra either, and for the opposite reason
+// to everything else here: cuDF is handed the whole column at once, so
+// there are no chunks to fold and nothing an average has to be taken
+// apart into. It reduces to a mean directly, where Meld's own units are
+// asked for the sum and the count. Both arrive at the same quotient.
+//
+// RUN: meld-run %S/average.mlir --target cudf \
+// RUN:   --table t=%S/Inputs/lineitem.csv | FileCheck %s --check-prefix=MEAN
+
+// MEAN: rows:
+// MEAN: 9
+// MEAN: mean:
+// MEAN: 19.333333333333332
+// MEAN: total:
+// MEAN: 174
+// MEAN: mean_price:
+// MEAN: 23591.308
+
 // A reduction over nothing answers with a scalar that is not valid, which
 // is the NULL a sum of no rows should be; a count of no rows is still a
 // number, and it is zero.

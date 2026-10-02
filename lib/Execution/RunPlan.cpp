@@ -22,6 +22,7 @@
 #include "mlir/IR/Diagnostics.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ThreadPool.h"
 
@@ -214,14 +215,59 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   return unit;
 }
 
-FailureOr<Aggregation> aggregationOf(AggregateOp aggregateOp, SymbolTable &planSymbols) {
-  Aggregation aggregation;
-  if (!aggregateOp)
-    return aggregation;
+/// Where one of an aggregation's columns is read from among the columns
+/// its unit writes, which is not always a column for a column.
+struct SourceColumn {
+  /// The column of the unit the values come from.
+  unsigned column;
 
-  aggregation.aggregates = true;
+  /// The column holding the count those values are to be divided by, or
+  /// none when they are the answer as they stand. An average arrives as
+  /// a sum and a count, because that is the only shape of it the chunks
+  /// can fold, and this is where the two become the one column the plan
+  /// asked for.
+  std::optional<unsigned> counts;
+};
+
+/// How a unit writes what an aggregation asked for: the columns it leaves
+/// behind, how each of them folds, and where each of the aggregation's own
+/// columns is read from among them.
+struct UnitAggregation {
+  Aggregation aggregation;
+
+  /// The types of the unit's columns: the keys, then one or two per
+  /// measure.
+  SmallVector<Type> fieldTypes;
+
+  /// One per column of the aggregation, keys first, as the plan counts
+  /// them. Empty when the aggregation is nothing at all.
+  SmallVector<SourceColumn> columns;
+
+  /// Whether any of them is a quotient, which is the only reason the
+  /// unit's columns are not the aggregation's.
+  bool averages() const {
+    return llvm::any_of(columns,
+                        [](const SourceColumn &column) { return column.counts.has_value(); });
+  }
+};
+
+FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTable &planSymbols) {
+  UnitAggregation unit;
+  if (!aggregateOp)
+    return unit;
+
+  unit.aggregation.aggregates = true;
   auto keysYield = cast<YieldOp>(aggregateOp.getKeys().front().getTerminator());
-  aggregation.keys = keysYield.getValues().size();
+  unit.aggregation.keys = keysYield.getValues().size();
+
+  // A key is a column of the unit and of the aggregation alike, and in the
+  // same place: the group table keeps the keys first, which is the order
+  // the aggregation names them in too.
+  ArrayRef<Type> fieldTypes = aggregateOp.getResult().getType().getFieldTypes();
+  for (auto [key, fieldType] : llvm::enumerate(fieldTypes.take_front(unit.aggregation.keys))) {
+    unit.fieldTypes.push_back(fieldType);
+    unit.columns.push_back({static_cast<unsigned>(key), std::nullopt});
+  }
 
   auto measuresYield = cast<YieldOp>(aggregateOp.getMeasures().front().getTerminator());
   for (Value yielded : measuresYield.getValues()) {
@@ -231,40 +277,65 @@ FailureOr<Aggregation> aggregationOf(AggregateOp aggregateOp, SymbolTable &planS
       return measureOp.emitError() << "callee is not declared in this plan";
 
     StringRef key = functionOp.getName();
-    std::optional<AggregateKind> kind = aggregateKindOf(key);
-    if (!kind)
+    std::optional<MeasureFold> fold = measureFoldOf(key);
+    if (!fold)
       return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
-    aggregation.measures.push_back(*kind);
+
+    auto column = static_cast<unsigned>(unit.fieldTypes.size());
+    unit.aggregation.measures.push_back(fold->kind);
+    unit.fieldTypes.push_back(measureOp.getResult().getType());
+    unit.columns.push_back({column, std::nullopt});
+    if (!fold->averages)
+      continue;
+
+    // The column just added holds the sum, and the one after it the count
+    // of the values that went into it. Both fold as themselves, which is
+    // what lets the chunks be folded at all; what makes them an average
+    // is the division, and that happens where the answer is assembled.
+    unit.aggregation.measures.push_back(AggregateKind::Count);
+    unit.fieldTypes.push_back(IntegerType::get(aggregateOp.getContext(), 64));
+    unit.columns.back().counts = column + 1;
   }
-  return aggregation;
+  return unit;
 }
 
 /// The names the columns a unit writes go by, where the answer's columns
-/// are a choice among them. Nothing reads these — the answer is assembled
-/// under the root's own names — but a schema has to have them, so a
-/// column the answer keeps borrows the name it has there and a column a
-/// projection drops is named for where it sits.
+/// are read off them. Nothing reads these — the answer is assembled under
+/// the root's own names — but a schema has to have them, so a column the
+/// answer keeps borrows the name it has there, and one a projection drops
+/// or that the unit was asked for on its own, such as the count under an
+/// average, is named for where it sits.
 SmallVector<std::string> unitColumnNames(ArrayRef<StringRef> answerNames,
-                                         ArrayRef<unsigned> answerColumns, size_t columns) {
+                                         ArrayRef<SourceColumn> answerColumns, size_t columns) {
   SmallVector<std::string> names(columns);
   for (auto [answer, column] : llvm::enumerate(answerColumns))
-    if (names[column].empty())
-      names[column] = answerNames[answer].str();
+    if (names[column.column].empty())
+      names[column.column] = answerNames[answer].str();
   for (auto [column, name] : llvm::enumerate(names))
     if (name.empty())
       name = "column" + std::to_string(column);
   return names;
 }
 
-/// `chunk` with its columns put in the order `columns` asks for, under
-/// `schema`. Nothing moves but the pointers to the columns.
-std::shared_ptr<arrow::RecordBatch> chooseColumns(const arrow::RecordBatch &chunk,
-                                                  ArrayRef<unsigned> columns,
-                                                  const std::shared_ptr<arrow::Schema> &schema) {
+/// `chunk` read as the answer under `schema`: `columns` says which of the
+/// unit's columns each of the answer's comes from, and which of them are
+/// quotients. Nothing moves but the pointers to the columns, bar an
+/// average, which is the one column that has to be worked out here.
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+readAnswer(const arrow::RecordBatch &chunk, ArrayRef<SourceColumn> columns,
+           const std::shared_ptr<arrow::Schema> &schema) {
   arrow::ArrayVector chosen;
   chosen.reserve(columns.size());
-  for (unsigned column : columns)
-    chosen.push_back(chunk.column(column));
+  for (auto [answer, column] : llvm::enumerate(columns)) {
+    if (!column.counts) {
+      chosen.push_back(chunk.column(column.column));
+      continue;
+    }
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> averaged,
+                          averageOf(*chunk.column(column.column), *chunk.column(*column.counts),
+                                    *schema->field(answer)));
+    chosen.push_back(std::move(averaged));
+  }
   return arrow::RecordBatch::Make(schema, chunk.num_rows(), std::move(chosen));
 }
 
@@ -276,18 +347,19 @@ struct RootShape {
 
   /// The columns the compiled unit writes, and so the ones a chunk's
   /// running totals are combined in. They are the root's own, except
-  /// where a projection above an aggregation chooses among the keys and
-  /// measures: a unit writes the keys and the measures themselves, in
-  /// the one order the group table and the combining know.
+  /// where an aggregation stands under it: a unit writes the keys and
+  /// the measures themselves, in the one order the group table and the
+  /// combining know, and an average as the two columns that fold.
   std::shared_ptr<arrow::Schema> unitOutputSchema;
 
-  /// The columns the root answers with, which are the unit's chosen
-  /// among: `answerColumns` says which of the unit's columns each of the
-  /// answer's is, reordered, dropped and repeated as the root asked. It
-  /// is empty where the answer is the unit's columns as they stand,
-  /// which is every root that chooses nothing.
+  /// The columns the root answers with, and how they are read off the
+  /// unit's: `answerColumns` says which of the unit's columns each of
+  /// the answer's comes from, reordered, dropped and repeated as the
+  /// root asked, and which of them are an average's quotient. It is
+  /// empty where the answer is the unit's columns as they stand, which
+  /// is every root that neither chooses nor averages.
   std::shared_ptr<arrow::Schema> answerSchema;
-  SmallVector<unsigned> answerColumns;
+  SmallVector<SourceColumn> answerColumns;
 
   /// What the root's chunks leave behind for the runtime to fold
   /// together, or nothing much when the root does not aggregate.
@@ -303,22 +375,34 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, String
                               << answerSchema.status().message();
 
   AggregateAnswer answer = aggregateAnswerOf(rootOp);
-  FailureOr<Aggregation> aggregation = aggregationOf(answer.aggregateOp, planSymbols);
-  if (failed(aggregation))
+  FailureOr<UnitAggregation> unit = unitAggregationOf(answer.aggregateOp, planSymbols);
+  if (failed(unit))
     return failure();
 
-  RootShape shape{std::string(tableName), *answerSchema, *answerSchema, answer.columns,
-                  std::move(*aggregation)};
-  if (answer.columns.empty())
+  RootShape shape{
+      std::string(tableName), *answerSchema, *answerSchema, {}, std::move(unit->aggregation)};
+
+  // Nothing to read differently when the unit's columns are already the
+  // answer's: every root that does not aggregate, and an aggregating one
+  // that neither chooses among its columns nor averages.
+  if (answer.columns.empty() && !unit->averages())
     return shape;
 
-  // A unit writes what it worked out, which the answer chooses among, so
-  // its columns are the aggregation's rather than the root's.
-  RelationType unitType = answer.aggregateOp.getResult().getType();
+  // Composed the way the two were decided: a projection chose among the
+  // aggregation's columns, and each of those is read off the unit's. A
+  // root with no projection above it chooses them all, in order.
+  SmallVector<unsigned> chosen = answer.columns;
+  if (chosen.empty())
+    chosen = llvm::to_vector(llvm::seq<unsigned>(0, unit->columns.size()));
+  shape.answerColumns =
+      llvm::map_to_vector(chosen, [&](unsigned column) { return unit->columns[column]; });
+
+  // A unit writes what it worked out, which the answer is read off, so its
+  // columns are the aggregation's rather than the root's.
   SmallVector<std::string> unitNames =
-      unitColumnNames(names, answer.columns, unitType.getFieldTypes().size());
+      unitColumnNames(names, shape.answerColumns, unit->fieldTypes.size());
   arrow::Result<std::shared_ptr<arrow::Schema>> unitOutputSchema = toArrowSchema(
-      unitType,
+      RelationType::get(rootOp.getContext(), unit->fieldTypes),
       llvm::map_to_vector(unitNames, [](const std::string &name) { return StringRef(name); }));
   if (!unitOutputSchema.ok())
     return rootOp.emitError() << "the keys and measures have no Arrow schema: "
@@ -394,13 +478,21 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
       return chunk->num_rows() == 0;
     });
 
-    // Where the root asked for its columns in an order of its own, this
-    // is the whole of what that costs. It is left until here because a
-    // measure is not what it will answer with until the chunks have been
-    // folded together, and a key is not where it will answer from.
-    if (!shape.answerColumns.empty())
-      for (std::shared_ptr<arrow::RecordBatch> &chunk : *results)
-        chunk = chooseColumns(*chunk, shape.answerColumns, shape.answerSchema);
+    // Where the root asked for its columns in an order of its own, or for
+    // an average, this is the whole of what that costs. It is left until
+    // here because a measure is not what it will answer with until the
+    // chunks have been folded together — least of all an average, which
+    // is not even the column it will answer from — and a key is not where
+    // it will answer from.
+    if (!shape.answerColumns.empty()) {
+      for (std::shared_ptr<arrow::RecordBatch> &chunk : *results) {
+        arrow::Result<std::shared_ptr<arrow::RecordBatch>> read =
+            readAnswer(*chunk, shape.answerColumns, shape.answerSchema);
+        if (!read.ok())
+          return emitError(loc) << "could not assemble the result: " << read.status().message();
+        chunk = *read;
+      }
+    }
 
     arrow::Result<std::shared_ptr<arrow::Table>> result =
         arrow::Table::FromRecordBatches(shape.answerSchema, *results);

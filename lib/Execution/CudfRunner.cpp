@@ -433,6 +433,12 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
     aggregation = cudf::make_min_aggregation<cudf::reduce_aggregation>();
   else if (name == "max")
     aggregation = cudf::make_max_aggregation<cudf::reduce_aggregation>();
+  // An average is a reduction here and nothing more. Meld's own units are
+  // asked for the sum and the count instead, because a unit sees one chunk
+  // and an average does not fold into itself; cuDF is handed the whole
+  // column at once, so there is nothing to fold and nothing to desugar.
+  else if (name == "avg")
+    aggregation = cudf::make_mean_aggregation<cudf::reduce_aggregation>();
   else
     return measureOp.emitError() << "cuDF has no reduction for the aggregate function '" << name
                                  << "'";
