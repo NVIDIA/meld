@@ -345,13 +345,14 @@ FailureOr<const ast::expression *> TreeBuilder::buildValue(Region &region, Value
 // The pipeline
 //===----------------------------------------------------------------------===//
 
-/// The relational operations between a root's scan and what it yields,
-/// scan first, with any aggregation at the top reported separately.
-FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp &aggregateOp) {
+/// The relational operations between a root's scan and the rows that
+/// reach `aggregateOp`, or what the root yields when it does not
+/// aggregate, scan first.
+FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp aggregateOp) {
   auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
   SmallVector<Operation *> pipeline;
 
-  Value relation = yieldOp.getValues().front();
+  Value relation = aggregateOp ? aggregateOp.getInput() : yieldOp.getValues().front();
   while (Operation *definingOp = relation.getDefiningOp()) {
     if (isa<NamedTableOp>(definingOp)) {
       pipeline.push_back(definingOp);
@@ -368,11 +369,14 @@ FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp &aggre
       relation = projectOp.getInput();
       continue;
     }
-    if (auto found = dyn_cast<AggregateOp>(definingOp); found && pipeline.empty()) {
-      aggregateOp = found;
-      relation = found.getInput();
-      continue;
-    }
+    // An aggregation is reached here only when something between it and
+    // the yield kept it from being the root's own: a projection over the
+    // groups that computes rather than chooses, or a filter over them.
+    // Either is a second pass, and cuDF is not asked for one.
+    if (isa<AggregateOp>(definingOp))
+      return definingOp->emitError()
+             << "cuDF has no operation for what stands above this aggregation: a projection "
+                "there may only reorder, drop and repeat the keys and the measures";
     return definingOp->emitError() << "cuDF has no operation for this relational operation";
   }
   return rootOp.emitError() << "the root does not read a table";
@@ -505,8 +509,8 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
     SymbolTable planSymbols(planOp);
 
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      AggregateOp aggregateOp;
-      FailureOr<SmallVector<Operation *>> pipeline = pipelineOf(rootOp, aggregateOp);
+      AggregateAnswer answer = aggregateAnswerOf(rootOp);
+      FailureOr<SmallVector<Operation *>> pipeline = pipelineOf(rootOp, answer.aggregateOp);
       if (failed(pipeline))
         return failure();
 
@@ -537,6 +541,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
         return emitError(loc) << input.status().message();
 
       std::unique_ptr<cudf::table> current = std::move(*input);
+      cudf::table_view answered;
 
       try {
         for (Operation *stage : ArrayRef(*pipeline).drop_front()) {
@@ -569,18 +574,25 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
           current = std::make_unique<cudf::table>(std::move(projected));
         }
 
-        if (aggregateOp) {
+        if (answer.aggregateOp) {
           FailureOr<std::unique_ptr<cudf::table>> reduced =
-              reduceTable(aggregateOp, planSymbols, current->view());
+              reduceTable(answer.aggregateOp, planSymbols, current->view());
           if (failed(reduced))
             return failure();
           current = std::move(*reduced);
         }
+
+        // A root may ask for the keys and measures in an order of its
+        // own, which says where a column goes and nothing about what is
+        // in one, so the answer is read off the columns as they stand.
+        answered = answer.columns.empty() ? current->view()
+                                          : current->view().select(std::vector<cudf::size_type>(
+                                                answer.columns.begin(), answer.columns.end()));
       } catch (const std::exception &error) {
         return emitError(loc) << "cuDF could not run the plan: " << error.what();
       }
 
-      arrow::Result<std::shared_ptr<arrow::Table>> result = toArrow(current->view(), *outputSchema);
+      arrow::Result<std::shared_ptr<arrow::Table>> result = toArrow(answered, *outputSchema);
       if (!result.ok())
         return emitError(loc) << result.status().message();
       outputs.push_back(*result);

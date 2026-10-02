@@ -21,6 +21,21 @@
 // CHECK: largest:
 // CHECK: 41
 
+// A root asking for the measures in an order of its own costs cuDF
+// nothing either: the reductions answer in the order they are written in
+// and the answer is read off those columns, so the choice is which
+// column view goes where.
+//
+// RUN: meld-run %S/aggregate-chosen.mlir --target cudf \
+// RUN:   --table t=%S/Inputs/lineitem.csv | FileCheck %s --check-prefix=CHOSEN
+
+// CHOSEN: total:
+// CHOSEN: 174
+// CHOSEN: rows:
+// CHOSEN: 9
+// CHOSEN: total_again:
+// CHOSEN: 174
+
 // A reduction over nothing answers with a scalar that is not valid, which
 // is the NULL a sum of no rows should be; a count of no rows is still a
 // number, and it is zero.

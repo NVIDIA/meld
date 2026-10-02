@@ -214,11 +214,8 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   return unit;
 }
 
-FailureOr<Aggregation> aggregationOf(RootOp rootOp, SymbolTable &planSymbols) {
+FailureOr<Aggregation> aggregationOf(AggregateOp aggregateOp, SymbolTable &planSymbols) {
   Aggregation aggregation;
-
-  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
-  auto aggregateOp = dyn_cast_or_null<AggregateOp>(yieldOp.getValues().front().getDefiningOp());
   if (!aggregateOp)
     return aggregation;
 
@@ -242,33 +239,101 @@ FailureOr<Aggregation> aggregationOf(RootOp rootOp, SymbolTable &planSymbols) {
   return aggregation;
 }
 
+/// The names the columns of a chunk go by, where the answer's columns are
+/// a choice among them. Nothing reads these — the answer is assembled
+/// under the root's own names — but a schema has to have them, so a
+/// column the answer keeps borrows the name it has there and a column a
+/// projection drops is named for where it sits.
+SmallVector<std::string> chunkColumnNames(ArrayRef<StringRef> answerNames,
+                                          ArrayRef<unsigned> answerColumns, size_t columns) {
+  SmallVector<std::string> names(columns);
+  for (auto [answer, column] : llvm::enumerate(answerColumns))
+    if (names[column].empty())
+      names[column] = answerNames[answer].str();
+  for (auto [column, name] : llvm::enumerate(names))
+    if (name.empty())
+      name = "column" + std::to_string(column);
+  return names;
+}
+
+/// `chunk` with its columns put in the order `columns` asks for, under
+/// `schema`. Nothing moves but the pointers to the columns.
+std::shared_ptr<arrow::RecordBatch> chooseColumns(const arrow::RecordBatch &chunk,
+                                                  ArrayRef<unsigned> columns,
+                                                  const std::shared_ptr<arrow::Schema> &schema) {
+  arrow::ArrayVector chosen;
+  chosen.reserve(columns.size());
+  for (unsigned column : columns)
+    chosen.push_back(chunk.column(column));
+  return arrow::RecordBatch::Make(schema, chunk.num_rows(), std::move(chosen));
+}
+
 // What each root produces has to be read off the plan before compiling,
 // because compiling replaces the plan with its code. What each root reads
 // is in `inputs`, which the caller read off it for the same reason.
 struct RootShape {
   std::string tableName;
-  std::shared_ptr<arrow::Schema> outputSchema;
+
+  /// The columns a chunk is written in. They are the root's own, except
+  /// where a projection above an aggregation chooses among the keys and
+  /// measures: a chunk holds the keys and the measures themselves, which
+  /// is the only order the group table and the combining know.
+  std::shared_ptr<arrow::Schema> chunkSchema;
+
+  /// The columns the root answers with, and which column of a chunk each
+  /// of them is. The choice is empty when the answer is a chunk as it
+  /// stands, which is every root that does not choose.
+  std::shared_ptr<arrow::Schema> answerSchema;
+  SmallVector<unsigned> answerColumns;
+
   /// What the root's chunks leave behind for the runtime to fold
   /// together, or nothing much when the root does not aggregate.
   Aggregation aggregation;
 };
+
+FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, StringRef tableName) {
+  SmallVector<StringRef> names = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
+  arrow::Result<std::shared_ptr<arrow::Schema>> answerSchema =
+      toArrowSchema(rootOp.getRelationType(), names);
+  if (!answerSchema.ok())
+    return rootOp.emitError() << "the result has no Arrow schema: "
+                              << answerSchema.status().message();
+
+  AggregateAnswer answer = aggregateAnswerOf(rootOp);
+  FailureOr<Aggregation> aggregation = aggregationOf(answer.aggregateOp, planSymbols);
+  if (failed(aggregation))
+    return failure();
+
+  RootShape shape{std::string(tableName), *answerSchema, *answerSchema, answer.columns,
+                  std::move(*aggregation)};
+  if (answer.columns.empty())
+    return shape;
+
+  // A chunk holds what the unit computed, which the answer chooses
+  // among, so its columns are the aggregation's rather than the root's.
+  RelationType chunkType = answer.aggregateOp.getResult().getType();
+  SmallVector<std::string> held =
+      chunkColumnNames(names, answer.columns, chunkType.getFieldTypes().size());
+  arrow::Result<std::shared_ptr<arrow::Schema>> chunkSchema = toArrowSchema(
+      chunkType,
+      llvm::map_to_vector(held, [](const std::string &name) { return StringRef(name); }));
+  if (!chunkSchema.ok())
+    return rootOp.emitError() << "the keys and measures have no Arrow schema: "
+                              << chunkSchema.status().message();
+  shape.chunkSchema = *chunkSchema;
+  return shape;
+}
 
 FailureOr<SmallVector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &inputs) {
   SmallVector<RootShape> shapes;
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     SymbolTable planSymbols(planOp);
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      SmallVector<StringRef> names =
-          llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
-      arrow::Result<std::shared_ptr<arrow::Schema>> schema =
-          toArrowSchema(rootOp.getRelationType(), names);
-      if (!schema.ok())
-        return rootOp.emitError() << "the result has no Arrow schema: "
-                                  << schema.status().message();
-      FailureOr<Aggregation> aggregation = aggregationOf(rootOp, planSymbols);
-      if (failed(aggregation))
+      FailureOr<RootShape> shape =
+          rootShapeOf(rootOp, planSymbols, inputs[shapes.size()].tableName);
+      if (failed(shape))
         return failure();
-      shapes.push_back({inputs[shapes.size()].tableName, *schema, std::move(*aggregation)});
+      shapes.push_back(std::move(*shape));
     }
   }
   return shapes;
@@ -301,7 +366,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
                             << "' in chunks: " << chunks.status().message();
 
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
-        dispatchChunks(*unit, *chunks, shape.outputSchema, chunkThreads);
+        dispatchChunks(*unit, *chunks, shape.chunkSchema, chunkThreads);
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
@@ -312,7 +377,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
       // was left by different chunks is the rest of the aggregate, and
       // small enough to do here.
       arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
-          combinePartials(*results, shape.aggregation, shape.outputSchema);
+          combinePartials(*results, shape.aggregation, shape.chunkSchema);
       if (!combined.ok())
         return emitError(loc) << "could not combine the running totals: "
                               << combined.status().message();
@@ -326,8 +391,16 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
       return chunk->num_rows() == 0;
     });
 
+    // Where the root asked for its columns in an order of its own, this
+    // is the whole of what that costs. It is left until here because a
+    // measure is not what it will answer with until the chunks have been
+    // folded together, and a key is not where it will answer from.
+    if (!shape.answerColumns.empty())
+      for (std::shared_ptr<arrow::RecordBatch> &chunk : *results)
+        chunk = chooseColumns(*chunk, shape.answerColumns, shape.answerSchema);
+
     arrow::Result<std::shared_ptr<arrow::Table>> result =
-        arrow::Table::FromRecordBatches(shape.outputSchema, *results);
+        arrow::Table::FromRecordBatches(shape.answerSchema, *results);
     if (!result.ok())
       return emitError(loc) << "could not assemble the result: " << result.status().message();
 

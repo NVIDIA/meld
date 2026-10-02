@@ -45,6 +45,42 @@
 // CHECK-NEXT: 2,
 // CHECK-NEXT: 2
 
+// Where the root asks for the keys and the measures in an order of its
+// own, the lanes know nothing of it: they fill in the one table, in the
+// one order a table is built in, and the columns are read off it in the
+// order asked for once it is back. So the answer is the CPU's.
+//
+// RUN: meld-run %S/group-by-chosen.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s --check-prefix=CHOSEN
+// RUN: meld-run %S/group-by-chosen.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s --check-prefix=CHOSEN
+
+// CHOSEN:      quantity:
+// CHOSEN:      31,
+// CHOSEN-NEXT: 11,
+// CHOSEN-NEXT: 7,
+// CHOSEN-NEXT: 9
+
+// CHOSEN:      flag:
+// CHOSEN:      0,
+// CHOSEN-NEXT: 0,
+// CHOSEN-NEXT: 1,
+// CHOSEN-NEXT: 1
+
+// CHOSEN:      lines:
+// CHOSEN:      3,
+// CHOSEN-NEXT: 2,
+// CHOSEN-NEXT: 2,
+// CHOSEN-NEXT: 2
+
+// CHOSEN:      flag_again:
+// CHOSEN:      0,
+// CHOSEN-NEXT: 0,
+// CHOSEN-NEXT: 1,
+// CHOSEN-NEXT: 1
+
 // The least and the greatest, folded with the same one atomic as a sum. A
 // group that met no value at all still answers NULL, because what says so
 // is the measure's validity bit and no lane ever set it.

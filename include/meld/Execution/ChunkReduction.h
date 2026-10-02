@@ -38,8 +38,9 @@ namespace mlir::meld {
 struct Aggregation {
   bool aggregates = false;
 
-  /// How many of the columns the root answers with are grouping keys.
-  /// The measures are the columns after them.
+  /// How many of the columns a chunk is written in are grouping keys.
+  /// The measures are the columns after them. What the root answers with
+  /// may be a choice among the two, which is made after this.
   unsigned keys = 0;
 
   /// How the running totals the chunks leave behind combine, one per

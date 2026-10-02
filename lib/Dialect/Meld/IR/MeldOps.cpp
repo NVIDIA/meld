@@ -13,6 +13,9 @@
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+
+#include <optional>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -139,6 +142,42 @@ LogicalResult RootOp::verify() {
                          << counted(getNames().size(), "name") << " for "
                          << counted(fieldCount, "field");
   return success();
+}
+
+AggregateAnswer mlir::meld::aggregateAnswerOf(RootOp rootOp) {
+  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
+
+  // What stands between the aggregation and the yield, nearest the yield
+  // first. Only projections can: anything else is a stage the rows go
+  // through, and there are no rows left above an aggregation.
+  SmallVector<ProjectOp> projections;
+  Value relation = yieldOp.getValues().front();
+  while (auto projectOp = relation.getDefiningOp<ProjectOp>()) {
+    projections.push_back(projectOp);
+    relation = projectOp.getInput();
+  }
+
+  AggregateAnswer answer;
+  auto aggregateOp = relation.getDefiningOp<AggregateOp>();
+  if (!aggregateOp)
+    return answer;
+
+  // Composed from the aggregation upwards: each projection chooses among
+  // the columns the one below it chose, so folding them in that order
+  // leaves one choice made directly on the aggregation.
+  SmallVector<unsigned> columns = llvm::to_vector(
+      llvm::seq<unsigned>(0, aggregateOp.getResult().getType().getFieldTypes().size()));
+  for (ProjectOp projectOp : llvm::reverse(projections)) {
+    std::optional<SmallVector<unsigned>> chosen = projectOp.getChosenFields();
+    if (!chosen)
+      return answer;
+    columns = llvm::map_to_vector(*chosen, [&](unsigned field) { return columns[field]; });
+  }
+
+  answer.aggregateOp = aggregateOp;
+  if (!projections.empty())
+    answer.columns = std::move(columns);
+  return answer;
 }
 
 //===----------------------------------------------------------------------===//
@@ -297,6 +336,25 @@ ParseResult ProjectOp::parse(OpAsmParser &parser, OperationState &state) {
 void ProjectOp::print(OpAsmPrinter &printer) {
   printInputAndRegion(printer, *this, getInput(), getExpressions());
   printer << " : " << getResult().getType();
+}
+
+std::optional<SmallVector<unsigned>> ProjectOp::getChosenFields() {
+  Block &block = getExpressions().front();
+  auto yieldOp = cast<YieldOp>(block.getTerminator());
+
+  SmallVector<unsigned> chosen;
+  chosen.reserve(yieldOp.getValues().size());
+  for (Value yielded : yieldOp.getValues()) {
+    // A yielded block argument is the input field of that position and
+    // nothing else. Anything else was worked out from the fields, even
+    // where it was worked out: a value from an enclosing region is a
+    // field of no row of this one.
+    auto argument = dyn_cast<BlockArgument>(yielded);
+    if (!argument || argument.getOwner() != &block)
+      return std::nullopt;
+    chosen.push_back(argument.getArgNumber());
+  }
+  return chosen;
 }
 
 LogicalResult ProjectOp::verify() {

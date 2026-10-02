@@ -278,6 +278,19 @@ def Meld_ProjectOp : Meld_Op<"project", [
 
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// Which field of the input each field of the result is, when the
+    /// project only chooses among them: reordering, dropping and repeating
+    /// fields, and computing none. Nothing when any field is computed.
+    ///
+    /// This is the half of a project that computes nothing: it decides
+    /// where a value goes and never what it is. What that is worth is the
+    /// backend's to say — it is free where a column can be put in another
+    /// place without moving it — and asking is how a backend finds out
+    /// whether a project is only this.
+    ::std::optional<::llvm::SmallVector<unsigned>> getChosenFields();
+  }];
 }
 
 //===----------------------------------------------------------------------===//

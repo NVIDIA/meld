@@ -14,6 +14,24 @@
 // the runtime when it groups: the table it builds is the same for every
 // plan, so the unit only says what a row's keys and measures came to.
 //
+// A projection above the aggregation is not a stage of that loop and is not
+// lowered here at all. By the time it runs there are no rows left to run it
+// over, and what it reads are not the measures but the running totals of
+// one chunk, which the answer's measures are only the sum of. What such a
+// projection may still do is choose which of the keys and measures the
+// answer's columns are, in the order it asks for them: the unit writes the
+// keys and the measures, and the choice is made where the answer is
+// assembled.
+//
+// Leaving it until then is what makes it free, and it is free because the
+// answer is columnar — a column is reached on its own, so putting the
+// columns in another order moves no value. Were a unit ever to answer in
+// rows, the same choice would be a pass over every one of them, and the
+// permutation of the measures would be worth pushing down to where they
+// are stored instead. Only that much of it would push down: a measure the
+// answer drops is still a column a row is folded into, and one it repeats
+// has two places to be.
+//
 //===----------------------------------------------------------------------===//
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
@@ -48,6 +66,22 @@ namespace {
 
 constexpr StringLiteral claimRowName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
+
+/// Checks that `above`, the operations standing between an aggregation and
+/// what the root yields, do no more than choose which of the aggregation's
+/// columns the answer's are.
+LogicalResult verifyAnswerIsChosen(ArrayRef<Operation *> above) {
+  for (Operation *op : above) {
+    auto projectOp = dyn_cast<ProjectOp>(op);
+    if (!projectOp)
+      return op->emitError() << "no lowering for this relational operation";
+    if (!projectOp.getChosenFields())
+      return projectOp.emitError() << "no lowering for a projection above an aggregation that "
+                                      "computes a field: it may only reorder, drop and repeat "
+                                      "the keys and the measures";
+  }
+  return success();
+}
 
 //===----------------------------------------------------------------------===//
 // UnitEmitter
@@ -209,8 +243,16 @@ FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) 
       continue;
     }
     // An aggregation ends the pipeline: it is not a stage a row passes
-    // through but what the rows add up to, and the loop carries it.
-    if (auto found = dyn_cast<AggregateOp>(definingOp); found && pipeline.empty()) {
+    // through but what the rows add up to, and the loop carries it. What
+    // was collected above it is no stage either — there is no row left
+    // for it to run over — so it has to be a choice among the
+    // aggregation's columns, which the unit does nothing about. A second
+    // aggregation is a second loop, so only the one nearest the yield is
+    // this unit's.
+    if (auto found = dyn_cast<AggregateOp>(definingOp); found && !aggregateOp_) {
+      if (failed(verifyAnswerIsChosen(pipeline)))
+        return failure();
+      pipeline.clear();
       aggregateOp_ = found;
       relation = found.getInput();
       continue;
@@ -293,9 +335,8 @@ void UnitEmitter::storeAggregate(ValueRange carried) {
   unsigned position = 0;
   for (auto [column, accumulator] : llvm::enumerate(aggregates_.accumulators())) {
     unsigned width = accumulator.tracksSeen() ? 2 : 1;
-    columns_.storeField(
-        outputTable_, column, outputFieldTypes_[column], row,
-        aggregates_.finishAccumulator(accumulator, carried.slice(position, width)));
+    columns_.storeField(outputTable_, column, outputFieldTypes_[column], row,
+                        aggregates_.finishAccumulator(accumulator, carried.slice(position, width)));
     position += width;
   }
   if (!context_.onGpu())
@@ -313,7 +354,14 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
 
   auto scanOp = cast<NamedTableOp>(pipeline->front());
   ArrayRef<Type> inputFieldTypes = scanOp.getResult().getType().getFieldTypes();
-  outputFieldTypes_ = llvm::to_vector(rootOp.getRelationType().getFieldTypes());
+
+  // What a unit writes is what it computes, which is not always what the
+  // root answers with: an aggregation's keys and measures are written in
+  // the order the group table keeps them in, and a projection above it
+  // choosing among them is answered elsewhere.
+  outputFieldTypes_ =
+      llvm::to_vector(aggregateOp_ ? aggregateOp_.getResult().getType().getFieldTypes()
+                                   : rootOp.getRelationType().getFieldTypes());
 
   if (aggregateOp_ && failed(aggregates_.collectAccumulators(aggregateOp_)))
     return failure();

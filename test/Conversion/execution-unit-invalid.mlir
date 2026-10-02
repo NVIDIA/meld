@@ -136,6 +136,80 @@ meld.plan version "0.99.0" {
 
 // -----
 
+// A projection above an aggregation may choose among its keys and
+// measures, and that is all. An average is the other kind: it is worked
+// out from two measures, and neither the sum nor the count a chunk left
+// is the one the answer has, so there is nowhere in a unit for the
+// division to go. It belongs to a pass over the groups, which the
+// lowering does not have.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @sum in @arithmetic "sum:fp64"
+  meld.function @count in @arithmetic "count:fp64"
+  meld.function @divide in @arithmetic "divide:fp64"
+
+  meld.root names ["mean"] {
+    %t = meld.named_table ["t"] columns ["x"]
+        : !meld.relation<!meld.nullable<f64>>
+    %summary = meld.aggregate %t keys {
+    ^bb0(%x: !meld.nullable<f64>):
+      meld.yield
+    } measures {
+    ^bb0(%x: !meld.nullable<f64>):
+      %total = meld.measure all @sum(%x)
+          : (!meld.nullable<f64>) -> !meld.nullable<f64>
+      %rows = meld.measure all @count(%x) : (!meld.nullable<f64>) -> i64
+      meld.yield %total, %rows : !meld.nullable<f64>, i64
+    } : !meld.relation<!meld.nullable<f64>, i64>
+
+    // expected-error @+1 {{no lowering for a projection above an aggregation that computes a field}}
+    %mean = meld.project %summary {
+    ^bb0(%total: !meld.nullable<f64>, %rows: i64):
+      %mean = meld.call @divide(%total, %rows)
+          : (!meld.nullable<f64>, i64) -> !meld.nullable<f64>
+      meld.yield %mean : !meld.nullable<f64>
+    } : !meld.relation<!meld.nullable<f64>>
+    meld.yield %mean : !meld.relation<!meld.nullable<f64>>
+  }
+}
+
+// -----
+
+// HAVING is the same answer: a filter above an aggregation reads the
+// groups, and a unit has none to read — it has the running totals of one
+// chunk, which are not what any group came to until the chunks are in.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @sum in @arithmetic "sum:fp64"
+  meld.function @gt in @arithmetic "gt:fp64"
+
+  meld.root names ["key", "total"] {
+    %t = meld.named_table ["t"] columns ["k", "x"]
+        : !meld.relation<i64, !meld.nullable<f64>>
+    %grouped = meld.aggregate %t keys {
+    ^bb0(%k: i64, %x: !meld.nullable<f64>):
+      meld.yield %k : i64
+    } measures {
+    ^bb0(%k: i64, %x: !meld.nullable<f64>):
+      %total = meld.measure all @sum(%x)
+          : (!meld.nullable<f64>) -> !meld.nullable<f64>
+      meld.yield %total : !meld.nullable<f64>
+    } : !meld.relation<i64, !meld.nullable<f64>>
+
+    // expected-error @+1 {{no lowering for this relational operation}}
+    %big = meld.filter %grouped {
+    ^bb0(%k: i64, %total: !meld.nullable<f64>):
+      %zero = meld.literal 0.000000e+00 : f64
+      %keep = meld.call @gt(%total, %zero)
+          : (!meld.nullable<f64>, f64) -> !meld.nullable<i1>
+      meld.yield %keep : !meld.nullable<i1>
+    }
+    meld.yield %big : !meld.relation<i64, !meld.nullable<f64>>
+  }
+}
+
+// -----
+
 // A narrowing cast can fail, and its failure behaviour is not something the
 // lowering may assume away.
 meld.plan version "0.99.0" {
