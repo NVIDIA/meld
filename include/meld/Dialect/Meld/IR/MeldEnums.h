@@ -17,4 +17,20 @@
 
 #include "meld/Dialect/Meld/IR/MeldEnums.h.inc"
 
+namespace mlir::meld {
+
+/// Whether `direction` puts the greater of two values first.
+inline bool isDescending(SortDirection direction) {
+  return direction == SortDirection::DescNullsFirst || direction == SortDirection::DescNullsLast;
+}
+
+/// Whether `direction` puts NULL before every value rather than after
+/// every value. NULL is neither greater nor smaller than a value, so
+/// where it goes is said outright and does not follow from the direction.
+inline bool putsNullsFirst(SortDirection direction) {
+  return direction == SortDirection::AscNullsFirst || direction == SortDirection::DescNullsFirst;
+}
+
+} // namespace mlir::meld
+
 #endif // MELD_DIALECT_MELD_IR_MELDENUMS_H

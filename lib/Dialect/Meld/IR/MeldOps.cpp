@@ -15,6 +15,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
+#include <algorithm>
 #include <optional>
 
 using namespace mlir;
@@ -144,14 +145,30 @@ LogicalResult RootOp::verify() {
   return success();
 }
 
-AggregateAnswer mlir::meld::aggregateAnswerOf(RootOp rootOp) {
+RootOrdering mlir::meld::rootOrderingOf(RootOp rootOp) {
   auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
 
+  RootOrdering ordering{{}, yieldOp.getValues().front()};
+  while (Operation *definingOp = ordering.rows.getDefiningOp()) {
+    if (!isa<SortOp, FetchOp>(definingOp))
+      break;
+    ordering.stages.push_back(definingOp);
+    ordering.rows = definingOp->getOperand(0);
+  }
+
+  // Collected from the yield downwards, and applied the other way.
+  std::reverse(ordering.stages.begin(), ordering.stages.end());
+  return ordering;
+}
+
+AggregateAnswer mlir::meld::aggregateAnswerOf(RootOp rootOp) {
   // What stands between the aggregation and the yield, nearest the yield
   // first. Only projections can: anything else is a stage the rows go
-  // through, and there are no rows left above an aggregation.
+  // through, and there are no rows left above an aggregation. An ordering
+  // is neither — it is a pass over the rows the aggregation answered
+  // with — so the answer is read from under it.
   SmallVector<ProjectOp> projections;
-  Value relation = yieldOp.getValues().front();
+  Value relation = rootOrderingOf(rootOp).rows;
   while (auto projectOp = relation.getDefiningOp<ProjectOp>()) {
     projections.push_back(projectOp);
     relation = projectOp.getInput();
@@ -247,11 +264,33 @@ static ParseResult parseInputAndRegion(OpAsmParser &parser, OperationState &stat
   return parser.resolveOperand(input, inputType, state.operands);
 }
 
-static void printInputAndRegion(OpAsmPrinter &printer, Operation *op, Value input, Region &region) {
+static void printInputAndRegion(OpAsmPrinter &printer, Operation *op, Value input, Region &region,
+                                ArrayRef<StringRef> elidedAttrs = {}) {
   printer << ' ' << input;
-  printer.printOptionalAttrDictWithKeyword(op->getAttrs());
+  printer.printOptionalAttrDictWithKeyword(op->getAttrs(), elidedAttrs);
   printer << ' ';
   printer.printRegion(region);
+}
+
+/// Which field of its input each value `block` yields is, when every one
+/// of them is a field rather than a value worked out from the fields.
+/// Nothing when any of them is computed.
+static std::optional<SmallVector<unsigned>> yieldedFieldsOf(Block &block) {
+  auto yieldOp = cast<YieldOp>(block.getTerminator());
+
+  SmallVector<unsigned> fields;
+  fields.reserve(yieldOp.getValues().size());
+  for (Value yielded : yieldOp.getValues()) {
+    // A yielded block argument is the input field of that position and
+    // nothing else. Anything else was worked out from the fields, even
+    // where it was worked out: a value from an enclosing region is a
+    // field of no row of this one.
+    auto argument = dyn_cast<BlockArgument>(yielded);
+    if (!argument || argument.getOwner() != &block)
+      return std::nullopt;
+    fields.push_back(argument.getArgNumber());
+  }
+  return fields;
 }
 
 /// Checks that `block` takes one argument per field of `relationType`, which
@@ -339,22 +378,7 @@ void ProjectOp::print(OpAsmPrinter &printer) {
 }
 
 std::optional<SmallVector<unsigned>> ProjectOp::getChosenFields() {
-  Block &block = getExpressions().front();
-  auto yieldOp = cast<YieldOp>(block.getTerminator());
-
-  SmallVector<unsigned> chosen;
-  chosen.reserve(yieldOp.getValues().size());
-  for (Value yielded : yieldOp.getValues()) {
-    // A yielded block argument is the input field of that position and
-    // nothing else. Anything else was worked out from the fields, even
-    // where it was worked out: a value from an enclosing region is a
-    // field of no row of this one.
-    auto argument = dyn_cast<BlockArgument>(yielded);
-    if (!argument || argument.getOwner() != &block)
-      return std::nullopt;
-    chosen.push_back(argument.getArgNumber());
-  }
-  return chosen;
+  return yieldedFieldsOf(getExpressions().front());
 }
 
 LogicalResult ProjectOp::verify() {
@@ -590,6 +614,119 @@ LogicalResult AggregateOp::verify() {
     return diagnostic << "a field of the input";
   }
   return success();
+}
+
+//===----------------------------------------------------------------------===//
+// SortOp
+//===----------------------------------------------------------------------===//
+
+/// Parses `[asc_nulls_last, desc_nulls_first]`: one direction per sort key,
+/// each written as the bare keyword it was declared with.
+static ParseResult parseSortDirections(OpAsmParser &parser, ArrayAttr &directions) {
+  SmallVector<Attribute> parsed;
+  if (parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Square, [&]() -> ParseResult {
+        SortDirectionAttr direction;
+        if (parseEnumKeyword(
+                parser, direction,
+                [](StringRef keyword) { return symbolizeSortDirection(keyword); },
+                "'asc_nulls_first', 'asc_nulls_last', 'desc_nulls_first' or "
+                "'desc_nulls_last'"))
+          return failure();
+        parsed.push_back(direction);
+        return success();
+      }))
+    return failure();
+
+  directions = parser.getBuilder().getArrayAttr(parsed);
+  return success();
+}
+
+ParseResult SortOp::parse(OpAsmParser &parser, OperationState &state) {
+  RelationType inputType;
+  if (parseInputAndRegion(parser, state, inputType))
+    return failure();
+
+  ArrayAttr directions;
+  if (parser.parseKeyword("directions") || parseSortDirections(parser, directions))
+    return failure();
+  state.addAttribute(getDirectionsAttrName(state.name), directions);
+
+  // A sort rearranges rows, not fields, so its result is its input.
+  state.addTypes(inputType);
+  return success();
+}
+
+void SortOp::print(OpAsmPrinter &printer) {
+  printInputAndRegion(printer, *this, getInput(), getKeys(), getDirectionsAttrName().getValue());
+  printer << " directions [";
+  llvm::interleaveComma(getDirections().getAsRange<SortDirectionAttr>(), printer,
+                        [&](SortDirectionAttr direction) {
+                          printer << stringifySortDirection(direction.getValue());
+                        });
+  printer << ']';
+}
+
+std::optional<SmallVector<unsigned>> SortOp::getKeyFields() {
+  return yieldedFieldsOf(getKeys().front());
+}
+
+LogicalResult SortOp::verify() {
+  Block &block = getKeys().front();
+  if (failed(verifyFieldArguments(*this, block, getInput().getType())))
+    return failure();
+
+  auto yieldOp = cast<YieldOp>(block.getTerminator());
+  // A sort by nothing is not an order: it names no comparison, so every
+  // arrangement of the rows satisfies it.
+  if (yieldOp.getValues().empty())
+    return yieldOp.emitOpError() << "expected a sort to order by at least one key, got none";
+
+  if (getDirections().size() != yieldOp.getValues().size())
+    return emitOpError() << "expected one direction per key, got "
+                         << counted(getDirections().size(), "direction") << " for "
+                         << counted(yieldOp.getValues().size(), "key");
+
+  for (auto [position, key] : llvm::enumerate(yieldOp.getValues())) {
+    Type keyType = key.getType();
+    if (!isFieldType(keyType))
+      return yieldOp.emitOpError() << "expected key " << position
+                                   << " to be a scalar value, optionally nullable, got " << keyType;
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// FetchOp
+//===----------------------------------------------------------------------===//
+
+/// Parses a fetch's count: a number of rows, or `all` for the count that
+/// keeps every row after the offset.
+static ParseResult parseFetchCount(OpAsmParser &parser, IntegerAttr &count) {
+  if (succeeded(parser.parseOptionalKeyword("all"))) {
+    count = parser.getBuilder().getI64IntegerAttr(FetchOp::allRows);
+    return success();
+  }
+
+  SMLoc loc = parser.getCurrentLocation();
+  int64_t rows = 0;
+  if (parser.parseInteger(rows))
+    return failure();
+  // `all` is the only count that is not a number of rows, so a negative
+  // number is a count spelled the way it is held rather than the way it
+  // is written.
+  if (rows < 0)
+    return parser.emitError(loc) << "expected a count of no rows or more, or 'all', got " << rows;
+
+  count = parser.getBuilder().getI64IntegerAttr(rows);
+  return success();
+}
+
+static void printFetchCount(OpAsmPrinter &printer, Operation *, IntegerAttr count) {
+  if (count.getInt() == FetchOp::allRows) {
+    printer << "all";
+    return;
+  }
+  printer << count.getInt();
 }
 
 //===----------------------------------------------------------------------===//

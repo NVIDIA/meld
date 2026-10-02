@@ -26,6 +26,16 @@ class Meld_Op<string mnemonic, list<Trait> traits = []>
 // Substrait states a plan's version as three unsigned numbers.
 def Meld_VersionNumber : ConfinedAttr<I32Attr, [IntNonNegative]>;
 
+// A number of rows, held in an `i64` and read back as a signed one. The
+// width is Substrait's; reading it signed is what makes a count of `-1`,
+// which is Substrait's "every row", that rather than the largest number
+// of rows there is.
+class Meld_RowCount<list<AttrConstraint> constraints>
+    : ConfinedAttr<I64Attr, constraints> {
+  let returnType = "int64_t";
+  let convertFromStorage = "$_self.getValue().getSExtValue()";
+}
+
 //===----------------------------------------------------------------------===//
 // meld.plan
 //===----------------------------------------------------------------------===//
@@ -528,6 +538,116 @@ def Meld_AggregateOp : Meld_Op<"aggregate", [
 
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// meld.sort
+//===----------------------------------------------------------------------===//
+
+def Meld_SortOp : Meld_Op<"sort", [
+    Pure, SameOperandsAndResultType,
+    SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "the rows, in the order the keys put them in";
+  let description = [{
+    Substrait's `SortRel`. The region's block takes one argument per field
+    of the input, as a filter's does, and yields the keys the rows are put
+    in order by, outermost first. `directions` gives one direction per
+    key, each saying both which way that key orders and where it puts
+    NULL.
+
+    A sort rearranges rows and neither drops nor computes one, so its
+    result is its input, and the input's type is read off the block
+    arguments rather than written again — both as in `meld.filter`.
+
+    Rows no key tells apart may come out in any order relative to each
+    other, which is what SQL says of them too. A plan that needs one order
+    and not another says so with another key.
+
+    ```mlir
+    %ordered = meld.sort %lineitem {
+    ^bb0(%quantity: !meld.nullable<f64>, %price: f64):
+      meld.yield %price, %quantity : f64, !meld.nullable<f64>
+    } directions [desc_nulls_last, asc_nulls_first]
+    ```
+  }];
+
+  let arguments = (ins
+    Meld_RelationType:$input,
+    Meld_SortDirectionArrayAttr:$directions);
+
+  let results = (outs Meld_RelationType:$result);
+
+  let regions = (region SizedRegion<1>:$keys);
+
+  let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// Which field of the input each key is, when every key is one of
+    /// them rather than an expression over them. Nothing when any key is
+    /// computed.
+    ///
+    /// A sort is a pipeline breaker, so the rows a backend orders are
+    /// ones it has already written: a key that is a field of them is a
+    /// column it can order by, and a key worked out from them is a pass
+    /// over rows that are no longer there to be read. Asking is how a
+    /// backend finds out which of the two it was handed, and a plan whose
+    /// keys are computed says so with a `meld.project` below the sort.
+    ::std::optional<::llvm::SmallVector<unsigned>> getKeyFields();
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// meld.fetch
+//===----------------------------------------------------------------------===//
+
+def Meld_FetchOp : Meld_Op<"fetch", [Pure, SameOperandsAndResultType]> {
+  let summary = "a window of the rows, by position";
+  let description = [{
+    Substrait's `FetchRel`: SQL's OFFSET and LIMIT. `offset` rows are
+    skipped and the `count` after them are kept, which neither drops a
+    field nor computes one, so the result is the input.
+
+    A count of `all` keeps every row after the offset, and is Substrait's
+    own `-1`. An offset with no count is OFFSET on its own, which SQL
+    admits and which has no other spelling here.
+
+    Which rows these are is the order its input is in, and nothing orders
+    rows but a `meld.sort`. So a fetch below a sort takes a window of
+    whatever order the rows arrived in, and a fetch above one takes a
+    window of that sort's order — the two are different questions, and the
+    one asked is the one the operations are nested in.
+
+    ```mlir
+    %page = meld.fetch %ordered offset 10 count 10
+        : !meld.relation<!meld.nullable<f64>>
+    %rest = meld.fetch %ordered offset 10 count all
+        : !meld.relation<!meld.nullable<f64>>
+    ```
+  }];
+
+  let arguments = (ins
+    Meld_RelationType:$input,
+    Meld_RowCount<[IntNonNegative]>:$offset,
+    Meld_RowCount<[IntMinValue<-1>]>:$count);
+
+  let results = (outs Meld_RelationType:$result);
+
+  // Qualified, as a scan's result type is, and written because a fetch has
+  // no region to read its input's schema off.
+  let assemblyFormat = [{
+    $input `offset` $offset `count` custom<FetchCount>($count) attr-dict
+    `:` qualified(type($result))
+  }];
+
+  let extraClassDeclaration = [{
+    /// The count that keeps every row after the offset, which is
+    /// Substrait's own.
+    static constexpr int64_t allRows = -1;
+
+    /// Whether the fetch keeps every row after the offset.
+    bool countsAllRows() { return getCount() == allRows; }
+  }];
 }
 
 //===----------------------------------------------------------------------===//

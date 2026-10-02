@@ -48,4 +48,25 @@ def Meld_AggregateInvocation : I32EnumAttr<"AggregateInvocation",
   let genSpecializedAttr = 0;
 }
 
+// Substrait's SortDirection, without UNSPECIFIED and without CLUSTERED.
+// The first does not say which order it wants; the second asks for equal
+// rows to be next to each other and says nothing about where they go,
+// which is not an order a reader can check an answer against.
+//
+// SQL writes the two choices apart, as ASC or DESC and then NULLS FIRST or
+// NULLS LAST, and Substrait writes their four combinations as one value.
+// The dialect follows Substrait, down to the numbers: a key's order is one
+// thing decided once, and splitting it into two attributes would admit a
+// direction with no null ordering beside it.
+def Meld_SortDirection : I32EnumAttr<"SortDirection",
+    "The order a sort key puts rows in, and where it puts NULL", [
+  I32EnumAttrCase<"AscNullsFirst", 1, "asc_nulls_first">,
+  I32EnumAttrCase<"AscNullsLast", 2, "asc_nulls_last">,
+  I32EnumAttrCase<"DescNullsFirst", 3, "desc_nulls_first">,
+  I32EnumAttrCase<"DescNullsLast", 4, "desc_nulls_last">,
+]> {
+  let cppNamespace = "::mlir::meld";
+  let genSpecializedAttr = 0;
+}
+
 #endif // MELD_DIALECT_MELD_IR_MELDENUMS_TD

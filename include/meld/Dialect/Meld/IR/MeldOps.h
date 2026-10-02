@@ -50,6 +50,31 @@ struct AggregateAnswer {
 /// operation.
 AggregateAnswer aggregateAnswerOf(RootOp rootOp);
 
+/// The ordering a root ends in: what puts its rows in order, and what
+/// takes a window of them.
+///
+/// Sorting is a pipeline breaker. A unit streams one row at a time through
+/// filters and projections and never holds two at once, which is the whole
+/// of what putting rows in order needs, so a `meld.sort` is not a stage of
+/// one. Neither is a `meld.fetch` above a sort: which rows the first ones
+/// are is not settled until the last of them has been ordered. Both are
+/// work over the rows a unit has already written, done once the chunks are
+/// in, and this is how a backend tells them from the pipeline below.
+struct RootOrdering {
+  /// The `meld.sort` and `meld.fetch` operations the root ends in,
+  /// bottom-most first, which is the order they are applied in. Empty when
+  /// the root orders nothing.
+  SmallVector<Operation *> stages;
+
+  /// The relation they order, and so the one the root's pipeline computes.
+  /// It is what the root yields when there is no ordering above it.
+  Value rows;
+};
+
+/// Reads `rootOp`'s ordering that way. Only meaningful on a verified
+/// operation.
+RootOrdering rootOrderingOf(RootOp rootOp);
+
 } // namespace mlir::meld
 
 #endif // MELD_DIALECT_MELD_IR_MELDOPS_H
