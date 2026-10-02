@@ -11,6 +11,7 @@
 #if MELD_ENABLE_CUDF
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
+#include "meld/Execution/AnswerOrdering.h"
 #include "meld/Execution/ArrowTable.h"
 
 #include "mlir/IR/Diagnostics.h"
@@ -30,6 +31,7 @@
 #include <cudf/interop.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/transform.hpp>
@@ -350,10 +352,12 @@ FailureOr<const ast::expression *> TreeBuilder::buildValue(Region &region, Value
 /// reach `aggregateOp`, or what the root yields when it does not
 /// aggregate, scan first.
 FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp aggregateOp) {
-  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
   SmallVector<Operation *> pipeline;
 
-  Value relation = aggregateOp ? aggregateOp.getInput() : yieldOp.getValues().front();
+  // The ordering a root ends in is not part of the pipeline: cuDF sorts a
+  // table it has and the pipeline is how that table is arrived at, so the
+  // ordering runs over the answer and is asked for separately.
+  Value relation = aggregateOp ? aggregateOp.getInput() : rootOrderingOf(rootOp).rows;
   while (Operation *definingOp = relation.getDefiningOp()) {
     if (isa<NamedTableOp>(definingOp)) {
       pipeline.push_back(definingOp);
@@ -381,6 +385,69 @@ FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp aggreg
     return definingOp->emitError() << "cuDF has no operation for this relational operation";
   }
   return rootOp.emitError() << "the root does not read a table";
+}
+
+//===----------------------------------------------------------------------===//
+// Ordering
+//===----------------------------------------------------------------------===//
+
+/// Which way `direction` compares values, as cuDF says it.
+cudf::order columnOrderOf(SortDirection direction) {
+  return isDescending(direction) ? cudf::order::DESCENDING : cudf::order::ASCENDING;
+}
+
+/// Where `direction` puts NULL, as cuDF says it.
+///
+/// cuDF's null order is how a NULL compares with a value and not which
+/// end of the column it comes out at: `BEFORE` makes a NULL the smaller,
+/// and a descending sort then answers with the greatest first and the
+/// NULLs last. SQL's NULLS FIRST is the end it comes out at, whichever
+/// way the values go, so a descending key asks cuDF for the opposite of
+/// what it reads like.
+cudf::null_order nullOrderOf(SortDirection direction) {
+  bool nullIsSmaller = putsNullsFirst(direction) != isDescending(direction);
+  return nullIsSmaller ? cudf::null_order::BEFORE : cudf::null_order::AFTER;
+}
+
+/// `table` in the order `ordering` asks for and cut down to the window it
+/// asks for, with the sorted rows left in `sorted` for the view returned
+/// to point into.
+///
+/// cuDF gives every key its own null precedence, which is what SQL and
+/// Substrait say and more than Arrow's own sort takes, so the keys go
+/// across one for one. The sort is the stable one because the answer
+/// should not turn on how rows the order leaves equal happened to arrive.
+cudf::table_view windowOfOrdered(cudf::table_view table, const Ordering &ordering,
+                                 std::unique_ptr<cudf::table> &sorted) {
+  for (const OrderingStage &stage : ordering) {
+    if (stage.orders()) {
+      std::vector<cudf::size_type> keyColumns;
+      std::vector<cudf::order> columnOrder;
+      std::vector<cudf::null_order> nullPrecedence;
+      for (const SortKey &key : stage.keys) {
+        keyColumns.push_back(static_cast<cudf::size_type>(key.column));
+        columnOrder.push_back(columnOrderOf(key.direction));
+        nullPrecedence.push_back(nullOrderOf(key.direction));
+      }
+      sorted =
+          cudf::stable_sort_by_key(table, table.select(keyColumns), columnOrder, nullPrecedence);
+      table = sorted->view();
+    }
+
+    if (stage.takesEveryRow())
+      continue;
+
+    // An offset past the last row leaves nothing, which is a page beyond
+    // the end of the answer and not an error, and a count is the most a
+    // fetch keeps rather than a number of rows it promises.
+    int64_t rows = table.num_rows();
+    auto skipped = static_cast<cudf::size_type>(std::min(stage.offset, rows));
+    int64_t left = rows - skipped;
+    auto kept = static_cast<cudf::size_type>(
+        stage.count == FetchOp::allRows ? left : std::min(stage.count, left));
+    table = cudf::slice(table, {skipped, skipped + kept}).front();
+  }
+  return table;
 }
 
 /// How cuDF names the type a field is held in.
@@ -533,6 +600,10 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       if (failed(pipeline))
         return failure();
 
+      FailureOr<Ordering> ordering = orderingOf(rootOrderingOf(rootOp).stages);
+      if (failed(ordering))
+        return failure();
+
       auto scanOp = cast<NamedTableOp>(pipeline->front());
       std::string name;
       llvm::raw_string_ostream stream(name);
@@ -560,6 +631,9 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
         return emitError(loc) << input.status().message();
 
       std::unique_ptr<cudf::table> current = std::move(*input);
+      // The rows an ordering gathered, which the answer is a view of and
+      // so has to outlive it.
+      std::unique_ptr<cudf::table> ordered;
       cudf::table_view answered;
 
       try {
@@ -607,6 +681,11 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
         answered = answer.columns.empty() ? current->view()
                                           : current->view().select(std::vector<cudf::size_type>(
                                                 answer.columns.begin(), answer.columns.end()));
+
+        // Last of all, over the answer's own columns: a sort key is a
+        // field of what the root answers with, and the rows to put in
+        // order are all of them.
+        answered = windowOfOrdered(answered, *ordering, ordered);
       } catch (const std::exception &error) {
         return emitError(loc) << "cuDF could not run the plan: " << error.what();
       }
