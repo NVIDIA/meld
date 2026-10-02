@@ -8,12 +8,14 @@
 
 #include "meld/Execution/ChunkReduction.h"
 
+#include "meld/Execution/ArrowCompute.h"
 #include "meld/Execution/ArrowTable.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 
 #include <cmath>
 #include <cstdint>
@@ -27,6 +29,8 @@
 
 using namespace mlir;
 using namespace mlir::meld;
+
+namespace compute = arrow::compute;
 
 namespace {
 
@@ -299,74 +303,34 @@ combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int colu
   }
 }
 
-/// Divides one column of totals by the counts beside them, which is the
-/// last step of an average.
-///
-/// `SumArrowType` is the wider type the totals were added up in and
-/// `ArrowType` the narrower one the average answers in. Taking the
-/// quotient in the wider and narrowing it is what makes the average of
-/// values that overflowed their own type come out in that type anyway,
-/// and nothing is lost by the narrowing: an average of values of a type
-/// lies between the least and the greatest of them, so it is a value that
-/// type can hold.
-template <typename SumArrowType, typename ArrowType>
-arrow::Result<std::shared_ptr<arrow::Array>> averageColumn(const arrow::Array &sums,
-                                                           const arrow::Int64Array &counts,
-                                                           const arrow::Field &field) {
-  using SumCType = typename SumArrowType::c_type;
-  using CType = typename ArrowType::c_type;
-  const auto &totals = static_cast<const arrow::NumericArray<SumArrowType> &>(sums);
-
-  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
-                        allocateColumn(field, totals.length()));
-  for (int64_t row = 0; row < totals.length(); ++row) {
-    // A total of no values is NULL and its count is zero, which are the
-    // same row said two ways; either is reason enough not to divide, and
-    // what is left behind is the zero the column was allocated with.
-    if (totals.IsNull(row) || counts.Value(row) == 0)
-      continue;
-
-    // The count divides in the type the total was kept in, so that an
-    // average of floating-point values is not truncated to an integer by
-    // the count alone.
-    data->GetMutableValues<CType>(1)[row] =
-        static_cast<CType>(totals.Value(row) / static_cast<SumCType>(counts.Value(row)));
-    if (field.nullable())
-      arrow::bit_util::SetBit(data->buffers[0]->mutable_data(), row);
-  }
-  return arrow::MakeArray(data);
-}
-
 } // namespace
 
 arrow::Result<std::shared_ptr<arrow::Array>> mlir::meld::averageOf(const arrow::Array &sums,
                                                                    const arrow::Array &counts,
                                                                    const arrow::Field &field) {
-  // The counts are a column the unit was asked for rather than one the
-  // plan wrote, and it is asked for in exactly one type.
-  const auto &counted = static_cast<const arrow::Int64Array &>(counts);
+  ARROW_RETURN_NOT_OK(initializeCompute());
 
-  // `field` is the column the average answers in, which is narrower than
-  // the totals beside it were added up in: every integral average adds up
-  // in an i64 and every floating-point one in an fp64. The two types have
-  // to be paired here exactly as `averageSumType` paired them, because
-  // the totals are read as the one and written as the other.
-  switch (field.type()->id()) {
-  case arrow::Type::INT8:
-    return averageColumn<arrow::Int64Type, arrow::Int8Type>(sums, counted, field);
-  case arrow::Type::INT16:
-    return averageColumn<arrow::Int64Type, arrow::Int16Type>(sums, counted, field);
-  case arrow::Type::INT32:
-    return averageColumn<arrow::Int64Type, arrow::Int32Type>(sums, counted, field);
-  case arrow::Type::INT64:
-    return averageColumn<arrow::Int64Type, arrow::Int64Type>(sums, counted, field);
-  case arrow::Type::FLOAT:
-    return averageColumn<arrow::DoubleType, arrow::FloatType>(sums, counted, field);
-  case arrow::Type::DOUBLE:
-    return averageColumn<arrow::DoubleType, arrow::DoubleType>(sums, counted, field);
-  default:
-    return arrow::Status::NotImplemented("no average of ", field.type()->ToString());
-  }
+  // A group that counted nothing has no average, and dividing by its
+  // count is how that has to be said rather than something to say it
+  // around: an integer divided by zero is not a value a machine hands
+  // back at all. Arrow's division answers NULL wherever either side is
+  // NULL, so a count of zero is made one, and the row Arrow skips is
+  // exactly the row with no average to work out.
+  arrow::Datum none(arrow::MakeScalar(static_cast<int64_t>(0)));
+  ARROW_ASSIGN_OR_RAISE(arrow::Datum counted,
+                        compute::CallFunction("not_equal", {arrow::Datum(counts), none}));
+  ARROW_ASSIGN_OR_RAISE(arrow::Datum divisor,
+                        compute::IfElse(counted, arrow::Datum(counts),
+                                        arrow::Datum(arrow::MakeNullScalar(counts.type()))));
+
+  // The quotient is taken in the type the totals were added up in, which
+  // is wider than the average answers in, and is narrowed once it is a
+  // quotient. Nothing is lost by the narrowing that the type could have
+  // held: an average of values of a type lies between the least and the
+  // greatest of them.
+  ARROW_ASSIGN_OR_RAISE(arrow::Datum quotient, compute::Divide(arrow::Datum(sums), divisor));
+  ARROW_ASSIGN_OR_RAISE(arrow::Datum averaged, compute::Cast(quotient, field.type()));
+  return averaged.make_array();
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>

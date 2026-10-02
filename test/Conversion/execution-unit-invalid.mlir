@@ -211,6 +211,33 @@ meld.plan version "0.99.0" {
 
 // -----
 
+// An average of no rows is NULL, and a column admitting no NULL cannot
+// say so. Every other measure can: a sum or a count of no rows answers
+// with the zero it started from, and a least or a greatest of none is the
+// one case those cannot answer, which is why they are refused the same
+// way when they group. An average is refused whether it groups or not,
+// because a quotient by a count of zero is not a number to hand back.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @avg in @arithmetic "avg:fp64"
+
+  meld.root names ["mean"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<!meld.nullable<f64>>
+    %summary = meld.aggregate %t keys {
+    ^bb0(%x: !meld.nullable<f64>):
+      meld.yield
+    } measures {
+    ^bb0(%x: !meld.nullable<f64>):
+      // expected-error @+1 {{no lowering for an average answering in a type admitting no NULL}}
+      %mean = meld.measure all @avg(%x) : (!meld.nullable<f64>) -> f64
+      meld.yield %mean : f64
+    } : !meld.relation<f64>
+    meld.yield %summary : !meld.relation<f64>
+  }
+}
+
+// -----
+
 // A boolean is the one integer with no average, for the same reason: it
 // is a truth rather than a quantity, and nothing Meld can add up answers
 // in one.

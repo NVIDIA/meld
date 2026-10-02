@@ -104,6 +104,16 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
         return measureOp.emitError() << "no lowering for an average of " << fieldType;
       columnType = *sumType;
       accumulator.payload = context_.payloadType(columnType);
+
+      // An average of no values is NULL and has no second answer to fall
+      // back on. A sum of none can be handed back as the zero it started
+      // from, which is what a sum answering in a type admitting no NULL
+      // does; a quotient by a count of zero is not a number at all, so
+      // there is nothing for this one to hand back. Substrait asks the
+      // same, declaring every average it has nullable.
+      if (!isa<NullableType>(fieldType))
+        return measureOp.emitError()
+               << "no lowering for an average answering in a type admitting no NULL";
     }
 
     // A group keeps its running total in the output column and the flag

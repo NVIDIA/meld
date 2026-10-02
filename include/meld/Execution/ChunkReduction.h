@@ -72,10 +72,13 @@ combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
 /// taken once — a pass over the groups rather than over the rows.
 ///
 /// A group that counted no values has no average, and says so the way its
-/// total already does: with a NULL. Dividing is skipped there rather than
-/// answered from, because nothing divided by no values is no average of
-/// them, and an integer divided by zero is not a value a machine hands
-/// back at all.
+/// total already does: with a NULL. Its count is turned into one first, so
+/// that the division is asked to skip the row rather than to answer it —
+/// nothing divided by no values is no average of them, and an integer
+/// divided by zero is not a value a machine hands back at all.
+///
+/// So the answer admits NULL wherever a group might count nothing, which
+/// is any group at all, and an average is refused a column that does not.
 arrow::Result<std::shared_ptr<arrow::Array>>
 averageOf(const arrow::Array &sums, const arrow::Array &counts, const arrow::Field &field);
 

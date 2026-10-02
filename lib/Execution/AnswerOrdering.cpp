@@ -8,11 +8,12 @@
 
 #include "meld/Execution/AnswerOrdering.h"
 
+#include "meld/Execution/ArrowCompute.h"
+
 #include "llvm/ADT/STLExtras.h"
 
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
-#include <arrow/compute/initialize.h>
 
 #include <algorithm>
 #include <optional>
@@ -26,18 +27,6 @@ using namespace mlir::meld;
 namespace compute = arrow::compute;
 
 namespace {
-
-/// Puts Arrow's kernels in its function registry, once.
-///
-/// The kernels are a library beside Arrow's own and register themselves
-/// when asked rather than when loaded, so a call by name — which is how
-/// Arrow's compute functions are reached — finds nothing until this has
-/// run. Doing it here rather than at startup is what keeps it the
-/// business of the one file that calls them.
-arrow::Status initializeCompute() {
-  static arrow::Status initialized = []() { return compute::Initialize(); }();
-  return initialized;
-}
 
 /// Where `direction` puts NULL, as Arrow says it.
 compute::NullPlacement nullPlacementOf(SortDirection direction) {
@@ -65,8 +54,8 @@ compute::SortOrder sortOrderOf(SortDirection direction) {
 /// The added columns are ordered by and never answered with: the rows come
 /// back from the table as it arrived, under the indices the sort worked
 /// out.
-arrow::Result<std::shared_ptr<arrow::Table>>
-orderTable(const std::shared_ptr<arrow::Table> &table, ArrayRef<SortKey> keys) {
+arrow::Result<std::shared_ptr<arrow::Table>> orderTable(const std::shared_ptr<arrow::Table> &table,
+                                                        ArrayRef<SortKey> keys) {
   ARROW_RETURN_NOT_OK(initializeCompute());
 
   compute::NullPlacement placement = nullPlacementOf(keys.front().direction);
@@ -82,14 +71,13 @@ orderTable(const std::shared_ptr<arrow::Table> &table, ArrayRef<SortKey> keys) {
       ARROW_ASSIGN_OR_RAISE(arrow::Datum valid,
                             compute::IsValid(arrow::Datum(table->column(column))));
       // Ascending puts false first, which is where the NULLs are.
-      compute::SortOrder nullOrder = putsNullsFirst(key.direction)
-                                         ? compute::SortOrder::Ascending
-                                         : compute::SortOrder::Descending;
-      ARROW_ASSIGN_OR_RAISE(
-          ordered, ordered->AddColumn(ordered->num_columns(),
-                                      arrow::field(field->name() + " is not null",
-                                                   arrow::boolean(), /*nullable=*/false),
-                                      valid.chunked_array()));
+      compute::SortOrder nullOrder = putsNullsFirst(key.direction) ? compute::SortOrder::Ascending
+                                                                   : compute::SortOrder::Descending;
+      ARROW_ASSIGN_OR_RAISE(ordered,
+                            ordered->AddColumn(ordered->num_columns(),
+                                               arrow::field(field->name() + " is not null",
+                                                            arrow::boolean(), /*nullable=*/false),
+                                               valid.chunked_array()));
       sortKeys.emplace_back(arrow::FieldRef(ordered->num_columns() - 1), nullOrder);
     }
 
