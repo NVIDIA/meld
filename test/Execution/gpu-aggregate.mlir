@@ -64,3 +64,20 @@
 // MEAN: 174
 // MEAN: mean_price:
 // MEAN: 23591.308
+
+// The same, over values whose sums do not fit the type the averages
+// answer in. A lane folds into the wider column the sum needs, so what
+// reaches the card is the widening already done and nothing it has to
+// know about.
+//
+// RUN: meld-run %S/average-narrow.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-wide.csv \
+// RUN:   | FileCheck %s --check-prefix=NARROW
+// RUN: meld-run %S/average-narrow.mlir --target gpu --chunk-rows 2 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-wide.csv \
+// RUN:   | FileCheck %s --check-prefix=NARROW
+
+// NARROW: mean_partkey:
+// NARROW: 1800000000
+// NARROW: mean_discount:
+// NARROW: 2.3999999e+38

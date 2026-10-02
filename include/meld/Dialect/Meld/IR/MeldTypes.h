@@ -15,6 +15,8 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 
+#include <optional>
+
 #define GET_TYPEDEF_CLASSES
 #include "meld/Dialect/Meld/IR/MeldTypes.h.inc"
 
@@ -28,6 +30,24 @@ bool isScalarType(Type type);
 /// Whether `type` can be a field of a relation, and so the type of an
 /// expression over one: a scalar type, or a nullable one.
 bool isFieldType(Type type);
+
+/// The type an average of values of type `fieldType` adds them up in,
+/// which is wider than the average answers in, or nothing where averaging
+/// such values is not defined.
+///
+/// An average answers in the type of what it averaged, and the sum on the
+/// way there does not fit in it: eight i32s near the top of the type add
+/// up past it, though their average is an i32 like any of them. So the
+/// sum is kept in the widest of its kind and narrowed once, as the
+/// quotient is taken, which is where it is an average again and in range
+/// again. Substrait says the same in its own words, giving every integral
+/// average an intermediate of `i64` and `avg:fp32` one of `fp64`.
+///
+/// Nullability carries over, because the sum of no values is still NULL.
+/// A boolean, a date and a timestamp have no average: they are a truth
+/// and two points in time rather than quantities to add up, and Substrait
+/// declares an average of none of them.
+std::optional<Type> averageSumType(Type fieldType);
 
 } // namespace mlir::meld
 

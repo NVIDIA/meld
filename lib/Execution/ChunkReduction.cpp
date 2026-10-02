@@ -301,12 +301,21 @@ combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int colu
 
 /// Divides one column of totals by the counts beside them, which is the
 /// last step of an average.
-template <typename ArrowType>
+///
+/// `SumArrowType` is the wider type the totals were added up in and
+/// `ArrowType` the narrower one the average answers in. Taking the
+/// quotient in the wider and narrowing it is what makes the average of
+/// values that overflowed their own type come out in that type anyway,
+/// and nothing is lost by the narrowing: an average of values of a type
+/// lies between the least and the greatest of them, so it is a value that
+/// type can hold.
+template <typename SumArrowType, typename ArrowType>
 arrow::Result<std::shared_ptr<arrow::Array>> averageColumn(const arrow::Array &sums,
                                                            const arrow::Int64Array &counts,
                                                            const arrow::Field &field) {
+  using SumCType = typename SumArrowType::c_type;
   using CType = typename ArrowType::c_type;
-  const auto &totals = static_cast<const arrow::NumericArray<ArrowType> &>(sums);
+  const auto &totals = static_cast<const arrow::NumericArray<SumArrowType> &>(sums);
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
                         allocateColumn(field, totals.length()));
@@ -321,7 +330,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> averageColumn(const arrow::Array &s
     // average of floating-point values is not truncated to an integer by
     // the count alone.
     data->GetMutableValues<CType>(1)[row] =
-        totals.Value(row) / static_cast<CType>(counts.Value(row));
+        static_cast<CType>(totals.Value(row) / static_cast<SumCType>(counts.Value(row)));
     if (field.nullable())
       arrow::bit_util::SetBit(data->buffers[0]->mutable_data(), row);
   }
@@ -337,16 +346,24 @@ arrow::Result<std::shared_ptr<arrow::Array>> mlir::meld::averageOf(const arrow::
   // plan wrote, and it is asked for in exactly one type.
   const auto &counted = static_cast<const arrow::Int64Array &>(counts);
 
-  // An average answers in the type of the values it averaged, and a unit
-  // refuses to keep its running sum in fewer than the 64 bits an average
-  // is defined over, so these two widths are the only ones that reach
-  // here. A timestamp is 64 bits as well and falls through: what the
-  // average of one is supposed to mean is for the plan to say first.
+  // `field` is the column the average answers in, which is narrower than
+  // the totals beside it were added up in: every integral average adds up
+  // in an i64 and every floating-point one in an fp64. The two types have
+  // to be paired here exactly as `averageSumType` paired them, because
+  // the totals are read as the one and written as the other.
   switch (field.type()->id()) {
+  case arrow::Type::INT8:
+    return averageColumn<arrow::Int64Type, arrow::Int8Type>(sums, counted, field);
+  case arrow::Type::INT16:
+    return averageColumn<arrow::Int64Type, arrow::Int16Type>(sums, counted, field);
+  case arrow::Type::INT32:
+    return averageColumn<arrow::Int64Type, arrow::Int32Type>(sums, counted, field);
   case arrow::Type::INT64:
-    return averageColumn<arrow::Int64Type>(sums, counted, field);
+    return averageColumn<arrow::Int64Type, arrow::Int64Type>(sums, counted, field);
+  case arrow::Type::FLOAT:
+    return averageColumn<arrow::DoubleType, arrow::FloatType>(sums, counted, field);
   case arrow::Type::DOUBLE:
-    return averageColumn<arrow::DoubleType>(sums, counted, field);
+    return averageColumn<arrow::DoubleType, arrow::DoubleType>(sums, counted, field);
   default:
     return arrow::Status::NotImplemented("no average of ", field.type()->ToString());
   }

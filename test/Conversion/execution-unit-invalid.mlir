@@ -183,29 +183,53 @@ meld.plan version "0.99.0" {
 
 // -----
 
-// An average is defined over a running sum wider than the average
-// answers in: Substrait's `avg:i32` adds into an i64 and narrows when it
-// divides. A unit adds into the column the average answers from, so it
-// can serve `avg:i64` and `avg:fp64`, where that column is already the
-// width the definition asks for, and would have to wrap an i32 round to
-// pretend to serve this one. Refused instead: a wrong sum is a wrong
-// average, and it would be wrong silently.
+// An average adds its values up in a wider type than it answers in,
+// because values near the top of a type add up past it long before their
+// average leaves it. A date has no such wider type, and the reason is not
+// that one is missing: a date is a point in time rather than a quantity,
+// so there is nothing for a sum of dates to mean and no average to take.
+// Substrait declares an average of each integer width and of each float
+// and of nothing else.
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
-  meld.function @avg in @arithmetic "avg:i32"
+  meld.function @avg in @arithmetic "avg:date"
 
   meld.root names ["mean"] {
-    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
+    %t = meld.named_table ["t"] columns ["d"] : !meld.relation<!meld.date>
     %summary = meld.aggregate %t keys {
-    ^bb0(%x: i32):
+    ^bb0(%d: !meld.date):
       meld.yield
     } measures {
-    ^bb0(%x: i32):
-      // expected-error @+1 {{no lowering for an average answering in fewer than 64 bits}}
-      %mean = meld.measure all @avg(%x) : (i32) -> !meld.nullable<i32>
-      meld.yield %mean : !meld.nullable<i32>
-    } : !meld.relation<!meld.nullable<i32>>
-    meld.yield %summary : !meld.relation<!meld.nullable<i32>>
+    ^bb0(%d: !meld.date):
+      // expected-error @+1 {{no lowering for an average of '!meld.nullable<!meld.date>'}}
+      %mean = meld.measure all @avg(%d) : (!meld.date) -> !meld.nullable<!meld.date>
+      meld.yield %mean : !meld.nullable<!meld.date>
+    } : !meld.relation<!meld.nullable<!meld.date>>
+    meld.yield %summary : !meld.relation<!meld.nullable<!meld.date>>
+  }
+}
+
+// -----
+
+// A boolean is the one integer with no average, for the same reason: it
+// is a truth rather than a quantity, and nothing Meld can add up answers
+// in one.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @avg in @arithmetic "avg:bool"
+
+  meld.root names ["mean"] {
+    %t = meld.named_table ["t"] columns ["b"] : !meld.relation<i1>
+    %summary = meld.aggregate %t keys {
+    ^bb0(%b: i1):
+      meld.yield
+    } measures {
+    ^bb0(%b: i1):
+      // expected-error @+1 {{no lowering for an average of '!meld.nullable<i1>'}}
+      %mean = meld.measure all @avg(%b) : (i1) -> !meld.nullable<i1>
+      meld.yield %mean : !meld.nullable<i1>
+    } : !meld.relation<!meld.nullable<i1>>
+    meld.yield %summary : !meld.relation<!meld.nullable<i1>>
   }
 }
 

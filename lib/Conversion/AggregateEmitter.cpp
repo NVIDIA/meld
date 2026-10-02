@@ -92,28 +92,26 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       return measureOp.emitError()
              << "no lowering for '" << name << "' answering in a type other than its argument's";
 
-    // Substrait defines an average over a wider running sum than the
-    // average answers in — `STRUCT<i64,i64>` for every integer width,
-    // `STRUCT<fp64,i64>` for fp32 — and narrows only when it takes the
-    // quotient. A unit keeps the sum in the type the average answers in,
-    // which is that same intermediate for `avg:i64` and `avg:fp64` and a
-    // narrower one for the rest: an i8 average of enough rows would wrap
-    // round, and an fp32 one would lose more than the rounding the
-    // definition allows. Answering those means folding into a column
-    // wider than the plan asked for and narrowing it as the quotient is
-    // taken, which is not something a unit does yet, so they are refused
-    // rather than answered approximately.
-    if (fold->averages && accumulator.payload.getIntOrFloatBitWidth() < 64)
-      return measureOp.emitError()
-             << "no lowering for an average answering in fewer than 64 bits: its running sum "
-                "would be narrower than the intermediate an average is defined over";
+    // An average answers in the type of its values and adds them up in a
+    // wider one, so the column it folds into is not the column it
+    // answers from. Everything below is about the column, which is why
+    // the widening comes before it and the checks above, which are about
+    // what the plan asked for, come before the widening.
+    Type columnType = fieldType;
+    if (fold->averages) {
+      std::optional<Type> sumType = averageSumType(fieldType);
+      if (!sumType)
+        return measureOp.emitError() << "no lowering for an average of " << fieldType;
+      columnType = *sumType;
+      accumulator.payload = context_.payloadType(columnType);
+    }
 
     // A group keeps its running total in the output column and the flag
     // saying whether it has seen a row in that column's validity bit, so
     // a measure that needs the flag needs a column with one. That is not
     // only where to put it: a group every row of which was NULL has no
     // total, and a column admitting no NULL cannot answer with one.
-    if (grouped() && accumulator.tracksSeen() && !isa<NullableType>(fieldType))
+    if (grouped() && accumulator.tracksSeen() && !isa<NullableType>(columnType))
       return measureOp.emitError()
              << "no lowering for a grouped '" << name << "' answering in a type admitting no NULL";
 
@@ -132,7 +130,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
                                    << "' answering in fewer than 32 bits";
 
     Value argument = accumulator.hasArgument ? measureOp.getArguments().front() : Value();
-    addColumn(accumulator, fieldType, argument);
+    addColumn(accumulator, columnType, argument);
     if (!fold->averages)
       continue;
 
@@ -323,9 +321,28 @@ FailureOr<SmallVector<FieldValue>> AggregateEmitter::measureArguments(ArrayRef<F
 
   // A column at a time rather than a measure at a time, because the two
   // part ways at an average: its sum and its count fold the one value.
-  return llvm::map_to_vector(columnArguments_, [&](Value argument) {
-    return argument ? expressions_.lookup(argument) : FieldValue{};
-  });
+  SmallVector<FieldValue> arguments;
+  arguments.reserve(columnArguments_.size());
+  for (auto [accumulator, argument] : llvm::zip_equal(accumulators_, columnArguments_))
+    arguments.push_back(argument ? widenToColumn(accumulator, expressions_.lookup(argument))
+                                 : FieldValue{});
+  return arguments;
+}
+
+FieldValue AggregateEmitter::widenToColumn(const Accumulator &accumulator, FieldValue value) {
+  // A count folds no value of its own, so it has none to widen: all it
+  // asks of its argument is whether the row was NULL.
+  if (accumulator.kind == AggregateKind::Count || value.payload.getType() == accumulator.payload)
+    return value;
+
+  // Widening and nothing else: an average is the only measure whose
+  // column is not the type it answers in, and it adds up what it answers
+  // in, so the type can only have grown.
+  value.payload =
+      isa<FloatType>(accumulator.payload)
+          ? builder_.create<arith::ExtFOp>(loc_, accumulator.payload, value.payload).getResult()
+          : builder_.create<arith::ExtSIOp>(loc_, accumulator.payload, value.payload).getResult();
+  return value;
 }
 
 FailureOr<SmallVector<Value>> AggregateEmitter::updateAccumulators(ArrayRef<FieldValue> row,

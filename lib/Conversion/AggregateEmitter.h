@@ -41,7 +41,8 @@ namespace mlir::meld {
 struct Accumulator {
   AggregateKind kind;
   /// The type the running value is held in, which is the measure's own
-  /// result type: Substrait's `sum:fp64` answers in fp64.
+  /// result type: Substrait's `sum:fp64` answers in fp64. An average is
+  /// the exception, holding its sum in the wider type the sum needs.
   Type payload;
   /// Whether the measure is over a value at all. `count()` is not, and
   /// counts rows.
@@ -73,8 +74,8 @@ public:
 
   /// The types of the columns the unit writes: the aggregation's keys, and
   /// then one per accumulator. These are the aggregation's own field types
-  /// wherever a measure is one column, which is every measure but an
-  /// average.
+  /// wherever a measure is one column it answers in, which is every
+  /// measure but an average.
   ArrayRef<Type> unitFieldTypes() const { return unitFieldTypes_; }
 
   /// Whether the aggregation groups, which is what puts a hash table in
@@ -127,6 +128,11 @@ private:
   /// measures region — null for a count of rows, which is over nothing at
   /// all.
   void addColumn(const Accumulator &accumulator, Type fieldType, Value argument);
+
+  /// `value` in the type its column folds in, which is wider than the
+  /// value's own only where an average is adding up values that would
+  /// overflow the type it answers in.
+  FieldValue widenToColumn(const Accumulator &accumulator, FieldValue value);
 
   EmitContext &context_;
   RowExpressionEmitter &expressions_;

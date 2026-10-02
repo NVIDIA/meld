@@ -110,6 +110,31 @@
 // MEAN-NEXT: 2,
 // MEAN-NEXT: 2
 
+// An average whose sum does not fit the type it answers in, which on a
+// card is the atomic's business: the slot a lane folds into is as wide as
+// the sum needs, not as wide as the answer, so the atomic is a 64-bit one
+// either way. A narrow average is in fact easier here than a narrow sum
+// would be, because the widening takes the fold above the 32 bits a card
+// does them in.
+//
+// RUN: meld-run %S/group-by-average-narrow.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-wide.csv \
+// RUN:   | FileCheck %s --check-prefix=NARROW
+// RUN: meld-run %S/group-by-average-narrow.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-wide.csv \
+// RUN:   | FileCheck %s --check-prefix=NARROW
+// RUN: meld-run %S/group-by-average-narrow.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-wide.csv \
+// RUN:   | FileCheck %s --check-prefix=NARROW
+
+// NARROW:      mean_partkey:
+// NARROW:      2000000000,
+// NARROW-NEXT: 1500000000
+
+// NARROW:      mean_discount:
+// NARROW:      2e+38,
+// NARROW-NEXT: 3e+38
+
 // The least and the greatest, folded with the same one atomic as a sum. A
 // group that met no value at all still answers NULL, because what says so
 // is the measure's validity bit and no lane ever set it.

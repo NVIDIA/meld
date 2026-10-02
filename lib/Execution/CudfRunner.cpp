@@ -34,6 +34,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/unary.hpp>
 
 #include <algorithm>
 #include <memory>
@@ -443,10 +444,22 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
     return measureOp.emitError() << "cuDF has no reduction for the aggregate function '" << name
                                  << "'";
 
-  std::unique_ptr<cudf::scalar> reduced = cudf::reduce(column, *aggregation, resultType);
+  // cuDF's mean answers in a floating-point type whatever it averaged, so
+  // an average into a narrower type is reduced in an fp64 and narrowed
+  // after. That is the last step a unit's average takes too, and for the
+  // same reason: the quotient has to be arrived at in a type wide enough
+  // to hold it before it is put in the type the plan asked for.
+  cudf::data_type reductionType = resultType;
+  if (name == "avg")
+    reductionType = cudf::data_type(cudf::type_id::FLOAT64);
+
+  std::unique_ptr<cudf::scalar> reduced = cudf::reduce(column, *aggregation, reductionType);
   // A reduction over no values answers with a scalar that is not valid,
   // which is a NULL: a sum of nothing is not zero.
-  return cudf::make_column_from_scalar(*reduced, 1);
+  std::unique_ptr<cudf::column> answer = cudf::make_column_from_scalar(*reduced, 1);
+  if (reductionType == resultType)
+    return answer;
+  return cudf::cast(answer->view(), resultType);
 }
 
 /// Reduces `table`, the rows that reached the aggregate, to the one row it

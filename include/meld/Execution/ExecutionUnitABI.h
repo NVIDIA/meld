@@ -156,9 +156,15 @@ inline std::optional<AggregateKind> aggregateKindOf(std::string_view name) {
 /// afterwards. An average is the one that cannot — the average of two
 /// chunks' averages is not the average of their rows, in whatever order
 /// they are folded — so a unit is asked for the two totals an average is
-/// the quotient of instead: the sum of the values, in the column the
-/// average would have answered from, and the count of them in a 64-bit
-/// column written directly after it.
+/// the quotient of instead: the sum of the values, and the count of them
+/// in a 64-bit column written directly after it.
+///
+/// The sum does not go in the column the average would have answered
+/// from, because it does not fit there: values near the top of their type
+/// add up past it long before their average leaves it. It goes in a
+/// column of the wider type `averageSumType` gives, and the quotient
+/// narrows back to the answer's own. That is the whole of the layout both
+/// ends have to agree on, and both ends ask that one function for it.
 ///
 /// Neither the unit nor the folding knows that pair was ever an average.
 /// The sum folds as a sum and the count as a count, which is the whole of

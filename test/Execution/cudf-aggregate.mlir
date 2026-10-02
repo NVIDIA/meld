@@ -54,6 +54,21 @@
 // MEAN: mean_price:
 // MEAN: 23591.308
 
+// An average into a narrower type than its values add up in. cuDF's mean
+// answers in a floating-point type whatever it averaged, so this is the
+// one reduction the runner narrows after the fact — arriving at the same
+// answer as a unit does by the same two steps, a quotient taken wide and
+// then put in the type the plan asked for.
+//
+// RUN: meld-run %S/average-narrow.mlir --target cudf \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-wide.csv \
+// RUN:   | FileCheck %s --check-prefix=NARROW
+
+// NARROW: mean_partkey:
+// NARROW: 1800000000
+// NARROW: mean_discount:
+// NARROW: 2.3999999e+38
+
 // A reduction over nothing answers with a scalar that is not valid, which
 // is the NULL a sum of no rows should be; a count of no rows is still a
 // number, and it is zero.

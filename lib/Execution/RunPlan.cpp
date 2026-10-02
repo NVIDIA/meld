@@ -281,17 +281,25 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
     if (!fold)
       return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
 
+    Type fieldType = measureOp.getResult().getType();
     auto column = static_cast<unsigned>(unit.fieldTypes.size());
     unit.aggregation.measures.push_back(fold->kind);
-    unit.fieldTypes.push_back(measureOp.getResult().getType());
     unit.columns.push_back({column, std::nullopt});
-    if (!fold->averages)
+    if (!fold->averages) {
+      unit.fieldTypes.push_back(fieldType);
       continue;
+    }
 
-    // The column just added holds the sum, and the one after it the count
-    // of the values that went into it. Both fold as themselves, which is
-    // what lets the chunks be folded at all; what makes them an average
-    // is the division, and that happens where the answer is assembled.
+    // The column just added holds the sum, in the wider type a sum of
+    // these values needs, and the one after it the count of the values
+    // that went into it. Both fold as themselves, which is what lets the
+    // chunks be folded at all; what makes them an average is the division
+    // by the one and the narrowing back to the other, and that happens
+    // where the answer is assembled.
+    std::optional<Type> sumType = averageSumType(fieldType);
+    if (!sumType)
+      return measureOp.emitError() << "no combining for an average of " << fieldType;
+    unit.fieldTypes.push_back(*sumType);
     unit.aggregation.measures.push_back(AggregateKind::Count);
     unit.fieldTypes.push_back(IntegerType::get(aggregateOp.getContext(), 64));
     unit.columns.back().counts = column + 1;

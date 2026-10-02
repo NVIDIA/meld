@@ -54,6 +54,28 @@ bool mlir::meld::isFieldType(Type type) {
   return isScalarType(type);
 }
 
+std::optional<Type> mlir::meld::averageSumType(Type fieldType) {
+  auto nullableType = dyn_cast<NullableType>(fieldType);
+  Type valueType = nullableType ? nullableType.getValueType() : fieldType;
+
+  Type sumType;
+  if (auto intType = dyn_cast<IntegerType>(valueType)) {
+    // A boolean is the one integer that is not a number, so it is the one
+    // there is nothing to add up.
+    if (intType.getWidth() == 1)
+      return std::nullopt;
+    sumType = IntegerType::get(fieldType.getContext(), 64);
+  } else if (isa<Float32Type, Float64Type>(valueType)) {
+    sumType = Float64Type::get(fieldType.getContext());
+  } else {
+    return std::nullopt;
+  }
+
+  if (!nullableType)
+    return sumType;
+  return NullableType::get(fieldType.getContext(), sumType);
+}
+
 //===----------------------------------------------------------------------===//
 // NullableType
 //===----------------------------------------------------------------------===//
