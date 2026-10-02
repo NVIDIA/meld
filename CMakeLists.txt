@@ -189,3 +189,21 @@ add_subdirectory(include/meld)
 add_subdirectory(lib)
 add_subdirectory(tools)
 add_subdirectory(test)
+
+#===-----------------------------------------------------------------------===#
+# Applications
+#===-----------------------------------------------------------------------===#
+#
+# Programs built on Meld rather than part of it, each with its own
+# dependencies. Nothing above this line knows they exist: they are last so
+# that they may use anything Meld exports, and optional so that a build
+# that does not want their dependencies does not go looking for them.
+#
+# The directory being gone is not an error, so that deleting it is a way to
+# be rid of them and this is the whole of what Meld says about them.
+
+option(MELD_BUILD_APPS "Build the applications that ship beside Meld" ON)
+
+if(MELD_BUILD_APPS AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/apps/CMakeLists.txt)
+  add_subdirectory(apps)
+endif()
