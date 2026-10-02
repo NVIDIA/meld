@@ -24,6 +24,13 @@ endif()
 find_package(Arrow REQUIRED CONFIG)
 message(STATUS "Using ArrowConfig.cmake in ${Arrow_DIR}")
 
+# Arrow's compute kernels are a library of their own beside it, out of the
+# same installation. They are the engineered primitives DESIGN.md §7.5 says
+# to call rather than synthesize, and the sort behind ORDER BY is the first
+# of them Meld asks for.
+find_package(ArrowCompute REQUIRED CONFIG)
+message(STATUS "Using ArrowComputeConfig.cmake in ${ArrowCompute_DIR}")
+
 find_package(MLIR REQUIRED CONFIG)
 message(STATUS "Using MLIRConfig.cmake in ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in ${LLVM_DIR}")

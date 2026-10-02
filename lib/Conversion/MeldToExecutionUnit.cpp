@@ -32,6 +32,15 @@
 // answer drops is still a column a row is folded into, and one it repeats
 // has two places to be.
 //
+// A sort at the top of a root is not lowered here either, and for the
+// reason a unit exists at all: it streams one row at a time and holds
+// only the one, where putting rows in order is a question about all of
+// them — and its chunks are independent, so no chunk could say where its
+// rows go among another's. A fetch above a sort is the same answer, since
+// which rows the first ones are is not settled until the last of them has
+// been ordered. Both are a pass over the columns the chunks left behind,
+// done where the answer is assembled.
+//
 // An average is the one measure a unit is not asked for as written. It
 // does not fold into itself — the average of two chunks' averages is not
 // the average of their rows — so what a unit folds is the sum and the
@@ -230,10 +239,15 @@ func::FuncOp UnitEmitter::claimOutputRowFunc() {
 //===----------------------------------------------------------------------===//
 
 FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) {
-  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
   SmallVector<Operation *> pipeline;
 
-  Value relation = yieldOp.getValues().front();
+  // The ordering a root ends in is not part of its unit: putting rows in
+  // order needs them all at once, and a unit sees one row at a time and
+  // one chunk at a time. So a unit computes the rows under the ordering,
+  // and the runtime orders what every chunk left behind — which is also
+  // why the unit's output type is the ordering's, the two being the same
+  // relation: neither a sort nor a fetch touches a field.
+  Value relation = rootOrderingOf(rootOp).rows;
   while (Operation *definingOp = relation.getDefiningOp()) {
     if (isa<NamedTableOp>(definingOp)) {
       pipeline.push_back(definingOp);

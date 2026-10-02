@@ -1,4 +1,5 @@
 set(MELD_EXECUTION_SOURCES
+  AnswerOrdering.cpp
   ArrowTable.cpp
   ChunkReduction.cpp
   CompilationPipeline.cpp
@@ -53,6 +54,7 @@ add_mlir_library(MLIRMeldExecution
   MLIRSCFToControlFlow
   MLIRTransforms
   Arrow::arrow_shared
+  ArrowCompute::arrow_compute_shared
   )
 
 if(MELD_ENABLE_NVPTX)

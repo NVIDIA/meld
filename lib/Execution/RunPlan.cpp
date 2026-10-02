@@ -10,6 +10,7 @@
 
 #include "meld/Config.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
+#include "meld/Execution/AnswerOrdering.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/ChunkReduction.h"
 #include "meld/Execution/CpuChunkExecutor.h"
@@ -372,6 +373,11 @@ struct RootShape {
   /// What the root's chunks leave behind for the runtime to fold
   /// together, or nothing much when the root does not aggregate.
   Aggregation aggregation;
+
+  /// The order the root's rows are answered in and the window of them it
+  /// answers with, applied to the answer once every chunk is in. Empty
+  /// where the root asks for neither.
+  Ordering ordering;
 };
 
 FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, StringRef tableName) {
@@ -387,8 +393,20 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, String
   if (failed(unit))
     return failure();
 
-  RootShape shape{
-      std::string(tableName), *answerSchema, *answerSchema, {}, std::move(unit->aggregation)};
+  // The ordering sits above everything else the root does, so its keys are
+  // columns of the answer and not of what any unit writes, and it is read
+  // here for the same reason the rest of this is: the plan is gone once it
+  // has been compiled.
+  FailureOr<Ordering> ordering = orderingOf(rootOrderingOf(rootOp).stages);
+  if (failed(ordering))
+    return failure();
+
+  RootShape shape{std::string(tableName),
+                  *answerSchema,
+                  *answerSchema,
+                  {},
+                  std::move(unit->aggregation),
+                  std::move(*ordering)};
 
   // Nothing to read differently when the unit's columns are already the
   // answer's: every root that does not aggregate, and an aggregating one
@@ -506,6 +524,16 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
         arrow::Table::FromRecordBatches(shape.answerSchema, *results);
     if (!result.ok())
       return emitError(loc) << "could not assemble the result: " << result.status().message();
+
+    // Last of all, and over the answer's own columns: the rows have to be
+    // every row the root answers with before any of them can be put in
+    // order or counted off, and they are not that until the chunks have
+    // been folded and the columns read.
+    if (!shape.ordering.empty()) {
+      result = applyOrdering(*result, shape.ordering);
+      if (!result.ok())
+        return emitError(loc) << "could not order the result: " << result.status().message();
+    }
 
     outputs.push_back(*result);
   }
