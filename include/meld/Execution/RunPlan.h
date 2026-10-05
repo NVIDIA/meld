@@ -47,13 +47,18 @@ struct RunOptions {
   /// Where the execution units run.
   Target target = Target::Cpu;
 
-  /// How many of a table's chunks run at once. The chunks are independent,
-  /// so this is where the parallelism is on the CPU; on a GPU the threads
-  /// within one chunk's launch are.
+  /// How many calls of a unit a table is run in on the CPU, each over a
+  /// share of the table's fragments. The calls are independent, so this is
+  /// where the parallelism is there; on a GPU the threads within one
+  /// launch are, and every fragment a card is given goes over in one call.
   unsigned threads = 1;
 
-  /// The most rows a chunk may have, splitting the ones the table arrived
-  /// with. Zero takes them as they are.
+  /// The most rows a fragment may have, splitting the ones the table
+  /// arrived with. Zero takes them as they are.
+  ///
+  /// It no longer says how many calls of a unit there are: the fragments a
+  /// call is to read go over to it together, so cutting a table finer is
+  /// only about how its rows are reached.
   int64_t chunkRows = 0;
 
   /// The launch shape for the GPU target. Zero picks one from the number of
@@ -69,9 +74,11 @@ struct RunOptions {
 /// `inputs` is what `planInputs` read off this same module, which the caller
 /// has already needed in order to produce `tables` at all.
 ///
-/// Each of an input table's chunks is one call of the compiled unit, which
-/// is where the parallelism is: the chunks of a table are independent. What
-/// runs them, and how many at once, `options` says.
+/// An input table is read in fragments, and the fragments are dealt out
+/// among the calls of the compiled unit that are to read them: a share
+/// apiece to the CPU threads, or everything a card is to read in the one
+/// launch. The calls are independent, which is where the parallelism is.
+/// What runs them, and how many at once, `options` says.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runPlan(ModuleOp module, const PlanInputs &inputs,
         const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables, const RunOptions &options);

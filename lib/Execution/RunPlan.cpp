@@ -22,6 +22,7 @@
 
 #include "mlir/IR/Diagnostics.h"
 
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
@@ -58,31 +59,108 @@ NamedTableOp scanOf(RootOp rootOp) {
   return found;
 }
 
-/// The chunks of `table`, each of at most `cap` rows, or as the table has
-/// them when `cap` is zero.
-arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunksOf(const arrow::Table &table,
-                                                                         int64_t cap) {
-  std::vector<std::shared_ptr<arrow::RecordBatch>> chunks;
+/// One record batch of an input table, and where it came from.
+///
+/// A table is rarely one batch: it may be backed by a file apiece, or cut
+/// into batches to be read. The origin is what says which of those a
+/// fragment belongs to, and it is what decides where the fragment runs —
+/// today the name the table was bound by, so a table's fragments share
+/// one, and the path of the file once a table may be bound to several.
+struct Fragment {
+  std::shared_ptr<arrow::RecordBatch> rows;
+  StringRef origin;
+};
+
+/// The fragments of `table`, each of at most `cap` rows, or as the table
+/// has them when `cap` is zero, all of them from `origin`.
+///
+/// Cutting a table finer no longer costs a launch, because the fragments a
+/// device is given go over to it together, so this is only about how the
+/// rows are reached.
+arrow::Result<std::vector<Fragment>> fragmentsOf(const arrow::Table &table, StringRef origin,
+                                                 int64_t cap) {
+  std::vector<Fragment> fragments;
   arrow::TableBatchReader reader(table);
   if (cap > 0)
     reader.set_chunksize(cap);
   while (true) {
-    std::shared_ptr<arrow::RecordBatch> chunk;
-    ARROW_RETURN_NOT_OK(reader.ReadNext(&chunk));
-    if (!chunk)
+    std::shared_ptr<arrow::RecordBatch> rows;
+    ARROW_RETURN_NOT_OK(reader.ReadNext(&rows));
+    if (!rows)
       break;
-    chunks.push_back(std::move(chunk));
+    fragments.push_back(Fragment{std::move(rows), origin});
   }
-  return chunks;
+  return fragments;
 }
 
-/// One root's execution unit and what it takes to run it over a chunk.
+/// The fragments of one call of a unit, and the rows they hold between
+/// them. One launch on a GPU, one thread's work on the CPU.
+struct Launch {
+  SmallVector<std::shared_ptr<arrow::RecordBatch>> fragments;
+
+  void add(const Fragment &fragment) { fragments.push_back(fragment.rows); }
+
+  int64_t rows() const {
+    int64_t total = 0;
+    for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments)
+      total += fragment->num_rows();
+    return total;
+  }
+};
+
+/// Which fragments are run together, and so how many calls of a unit there
+/// are and what each of them sees.
+///
+/// On a GPU a fragment's origin decides, and nothing else: the fragments
+/// of one origin always land on the same device, so what a device is given
+/// does not shift from one run to the next, and everything a device is
+/// given goes in one launch. That is where the launches come from — one
+/// per device with anything to do — and it is why a single-GPU machine
+/// runs a table in a single launch, with one set of buffers and one group
+/// table rather than a partial answer per record batch to fold afterwards.
+///
+/// On the CPU a call is a thread, because that is where the parallelism
+/// is: nothing is shared between calls, so the fragments are dealt out in
+/// contiguous shares and each thread reads its own. Fewer, larger calls
+/// than there are fragments, which is also fewer rows of running totals
+/// left for the folding.
+std::vector<Launch> launchesOf(ArrayRef<Fragment> fragments, Target target, unsigned devices,
+                               unsigned threads) {
+  if (fragments.empty())
+    return {};
+
+  if (target != Target::Cpu) {
+    // Hashing the origin rather than counting the fragments off is what
+    // ties a file to a device: the same file is read by the same card
+    // whichever fragments it turns out to hold, and whatever else is being
+    // read beside it.
+    unsigned deviceCount = std::max(1u, devices);
+    std::vector<Launch> launches(deviceCount);
+    for (const Fragment &fragment : fragments)
+      launches[llvm::hash_value(fragment.origin) % deviceCount].add(fragment);
+    llvm::erase_if(launches, [](const Launch &launch) { return launch.fragments.empty(); });
+    return launches;
+  }
+
+  unsigned workers = std::max(1u, std::min<unsigned>(threads, fragments.size()));
+  std::vector<Launch> launches(workers);
+  for (auto [index, fragment] : llvm::enumerate(fragments)) {
+    // Contiguous shares, the first few a fragment longer where the
+    // fragments do not divide evenly among the threads.
+    size_t worker = index * workers / fragments.size();
+    launches[worker].add(fragment);
+  }
+  llvm::erase_if(launches, [](const Launch &launch) { return launch.fragments.empty(); });
+  return launches;
+}
+
+/// One root's execution unit and what it takes to run it over a launch.
 /// Where it runs is the whole of what the two targets disagree about:
-/// chunking, combining running totals and assembling the answer are the
-/// same work either way, and are done once, above this.
+/// splitting the input, combining running totals and assembling the answer
+/// are the same work either way, and are done once, above this.
 struct CompiledUnit {
   /// What the unit leaves behind in its output buffers, which is not
-  /// something the chunk itself says.
+  /// something the fragments themselves say.
   Aggregation aggregation;
 
   /// The machine code of the unit, when it runs on this machine.
@@ -97,86 +175,96 @@ struct CompiledUnit {
 #endif
 };
 
-/// The room one chunk's output buffers are given: enough rows for
+/// The room one launch's output buffers are given: enough rows for
 /// whatever a unit may write there, running `rows` rows over `lanes`
 /// lanes.
 ///
 /// A lane that aggregates leaves one row and a lane with no rows leaves
 /// none, so there are as many rows as the smaller of the two. Anything
-/// else passes rows through at most, since nothing widens a chunk. A unit
+/// else passes rows through at most, since nothing widens a launch. A unit
 /// that groups reads its buffers as one hash table shared by every lane
 /// instead, and its room is the table's slots rather than a row per lane.
+///
+/// `rows` is every row of every fragment the launch covers, which is what
+/// one set of buffers across them means: the rows go on landing after one
+/// another, and a group met in two fragments is one group of one table.
 int64_t outputCapacity(const Aggregation &aggregation, int64_t rows, int64_t lanes) {
   int64_t capacity = aggregation.groups()     ? groupTableCapacity(rows)
                      : aggregation.aggregates ? std::min(lanes, rows)
                                               : rows;
   // Never nothing: an aggregating unit leaves a row behind whether it saw
-  // one or not, so a chunk of no rows is still written to.
+  // one or not, so a launch of no rows is still written to.
   return std::max<int64_t>(capacity, 1);
 }
 
-/// Runs a unit over one chunk on this machine and returns the rows it
-/// produced.
-///
-/// The chunk goes over as the one fragment of the call, which is all a
-/// caller here has to give it. What a call may cover is several.
+/// Runs a unit over one launch's fragments on this machine and returns the
+/// rows it produced.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runChunkOnCpu(const CompiledUnit &unit, const std::shared_ptr<arrow::RecordBatch> &chunk,
-              const std::shared_ptr<arrow::Schema> &outputSchema) {
+runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
+               const std::shared_ptr<arrow::Schema> &outputSchema) {
   GroupShape groups{static_cast<int32_t>(unit.aggregation.keys)};
-  // One thread runs the whole of a chunk, so it is the one lane there is.
-  int64_t capacity = outputCapacity(unit.aggregation, chunk->num_rows(), /*lanes=*/1);
+  // One thread runs the whole of a launch, so it is the one lane there is.
+  int64_t capacity = outputCapacity(unit.aggregation, launch.rows(), /*lanes=*/1);
 
-  ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared, CpuLaunchExecutor::prepareInputAndOutput(
-                                                        chunk, outputSchema, capacity, groups));
+  ARROW_ASSIGN_OR_RAISE(
+      CpuLaunchExecutor prepared,
+      CpuLaunchExecutor::prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
   return prepared.run(unit.code);
 }
 
 #if MELD_ENABLE_CUDA
-/// Runs a unit over one chunk on the card it was loaded onto and returns
-/// the rows it produced. The chunk going over to the card and its answer
-/// coming back is the whole of what this does that the host does not.
+/// Runs a unit over one launch's fragments on the card it was loaded onto
+/// and returns the rows it produced. The fragments going over to the card
+/// and their answer coming back is the whole of what this does that the
+/// host does not.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runChunkOnGpu(const CompiledUnit &unit, const std::shared_ptr<arrow::RecordBatch> &chunk,
-              const std::shared_ptr<arrow::Schema> &outputSchema) {
+runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
+               const std::shared_ptr<arrow::Schema> &outputSchema) {
   GroupShape groups{static_cast<int32_t>(unit.aggregation.keys)};
-  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(chunk->num_rows());
-  int64_t capacity = outputCapacity(unit.aggregation, chunk->num_rows(), shape.lanes());
+  // Enough lanes for the rows of every fragment, because one launch runs
+  // all of them.
+  int64_t rows = launch.rows();
+  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(rows);
+  int64_t capacity = outputCapacity(unit.aggregation, rows, shape.lanes());
 
-  ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
-                        unit.device->prepareInputAndOutput(chunk, outputSchema, capacity, groups));
+  ARROW_ASSIGN_OR_RAISE(
+      CudaLaunchExecutor prepared,
+      unit.device->prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
   return prepared.run(unit.kernel, shape);
 }
 #endif
 
-/// Runs `unit` over every chunk, `threads` of them at once. The chunks
-/// are independent, so on the CPU this is the whole of the parallelism:
-/// nothing is shared, and each call writes only its own output buffers.
-/// A unit on the GPU is given one thread, because its parallelism is
-/// within a chunk rather than across them.
+/// Runs `unit` over every launch, all of them at once. The launches are
+/// independent — nothing is shared, and each writes only its own output
+/// buffers — which is what lets them run side by side at all, and it is
+/// how the launches were decided: a thread's share of the fragments on the
+/// CPU, a device's on a GPU.
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
-dispatchChunks(const CompiledUnit &unit, ArrayRef<std::shared_ptr<arrow::RecordBatch>> chunks,
-               const std::shared_ptr<arrow::Schema> &outputSchema, unsigned threads) {
-  unsigned workers = std::max(1u, std::min<unsigned>(threads, chunks.size()));
-  llvm::DefaultThreadPool pool(llvm::hardware_concurrency(workers));
+dispatchLaunches(const CompiledUnit &unit, ArrayRef<Launch> launches,
+                 const std::shared_ptr<arrow::Schema> &outputSchema) {
+  llvm::DefaultThreadPool pool(llvm::hardware_concurrency(std::max<unsigned>(launches.size(), 1)));
 
-  using ChunkResult = arrow::Result<std::shared_ptr<arrow::RecordBatch>>;
-  std::vector<std::shared_future<ChunkResult>> pending;
-  pending.reserve(chunks.size());
-  for (const std::shared_ptr<arrow::RecordBatch> &chunk : chunks) {
-    pending.push_back(pool.async([&, chunk]() -> ChunkResult {
+  using LaunchResult = arrow::Result<std::shared_ptr<arrow::RecordBatch>>;
+  std::vector<std::shared_future<LaunchResult>> pending;
+  pending.reserve(launches.size());
+  // By index, because what the task reads has to outlive the loop that
+  // started it, and the launches themselves do: they are the caller's,
+  // and every task is waited for below before this returns.
+  for (size_t index = 0; index < launches.size(); ++index) {
+    pending.push_back(pool.async([&, index]() -> LaunchResult {
+      const Launch &launch = launches[index];
 #if MELD_ENABLE_CUDA
       if (unit.device)
-        return runChunkOnGpu(unit, chunk, outputSchema);
+        return runLaunchOnGpu(unit, launch, outputSchema);
 #endif
-      return runChunkOnCpu(unit, chunk, outputSchema);
+      return runLaunchOnCpu(unit, launch, outputSchema);
     }));
   }
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> results;
-  results.reserve(chunks.size());
-  for (std::shared_future<ChunkResult> &task : pending) {
-    ChunkResult result = task.get();
+  results.reserve(launches.size());
+  for (std::shared_future<LaunchResult> &task : pending) {
+    LaunchResult result = task.get();
     if (!result.ok())
       return result.status();
     results.push_back(*result);
@@ -227,7 +315,7 @@ struct SourceColumn {
 
   /// The column holding the count those values are to be divided by, or
   /// none when they are the answer as they stand. An average arrives as
-  /// a sum and a count, because that is the only shape of it the chunks
+  /// a sum and a count, because that is the only shape of it the launches
   /// can fold, and this is where the two become the one column the plan
   /// asked for.
   std::optional<unsigned> counts;
@@ -297,7 +385,7 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
     // The column just added holds the sum, in the wider type a sum of
     // these values needs, and the one after it the count of the values
     // that went into it. Both fold as themselves, which is what lets the
-    // chunks be folded at all; what makes them an average is the division
+    // launches be folded at all; what makes them an average is the division
     // by the one and the narrowing back to the other, and that happens
     // where the answer is assembled.
     std::optional<Type> sumType = averageSumType(fieldType);
@@ -329,26 +417,26 @@ SmallVector<std::string> unitColumnNames(ArrayRef<StringRef> answerNames,
   return names;
 }
 
-/// `chunk` read as the answer under `schema`: `columns` says which of the
+/// `rows` read as the answer under `schema`: `columns` says which of the
 /// unit's columns each of the answer's comes from, and which of them are
 /// quotients. Nothing moves but the pointers to the columns, bar an
 /// average, which is the one column that has to be worked out here.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-readAnswer(const arrow::RecordBatch &chunk, ArrayRef<SourceColumn> columns,
+readAnswer(const arrow::RecordBatch &rows, ArrayRef<SourceColumn> columns,
            const std::shared_ptr<arrow::Schema> &schema) {
   arrow::ArrayVector chosen;
   chosen.reserve(columns.size());
   for (auto [answer, column] : llvm::enumerate(columns)) {
     if (!column.counts) {
-      chosen.push_back(chunk.column(column.column));
+      chosen.push_back(rows.column(column.column));
       continue;
     }
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> averaged,
-                          averageOf(*chunk.column(column.column), *chunk.column(*column.counts),
+                          averageOf(*rows.column(column.column), *rows.column(*column.counts),
                                     *schema->field(answer)));
     chosen.push_back(std::move(averaged));
   }
-  return arrow::RecordBatch::Make(schema, chunk.num_rows(), std::move(chosen));
+  return arrow::RecordBatch::Make(schema, rows.num_rows(), std::move(chosen));
 }
 
 // What each root produces has to be read off the plan before compiling,
@@ -357,7 +445,7 @@ readAnswer(const arrow::RecordBatch &chunk, ArrayRef<SourceColumn> columns,
 struct RootShape {
   std::string tableName;
 
-  /// The columns the compiled unit writes, and so the ones a chunk's
+  /// The columns the compiled unit writes, and so the ones a launch's
   /// running totals are combined in. They are the root's own, except
   /// where an aggregation stands under it: a unit writes the keys and
   /// the measures themselves, in the one order the group table and the
@@ -373,12 +461,12 @@ struct RootShape {
   std::shared_ptr<arrow::Schema> answerSchema;
   SmallVector<SourceColumn> answerColumns;
 
-  /// What the root's chunks leave behind for the runtime to fold
+  /// What the root's launches leave behind for the runtime to fold
   /// together, or nothing much when the root does not aggregate.
   Aggregation aggregation;
 
   /// The order the root's rows are answered in and the window of them it
-  /// answers with, applied to the answer once every chunk is in. Empty
+  /// answers with, applied to the answer once every launch is in. Empty
   /// where the root asks for neither.
   Ordering ordering;
 };
@@ -456,8 +544,6 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
                 ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
                 const RunOptions &options) {
   Location loc = module.getLoc();
-  // A GPU's lanes are its parallelism, so its chunks go one at a time.
-  unsigned chunkThreads = options.target == Target::Cpu ? options.threads : 1;
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
     FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation);
@@ -468,26 +554,33 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
     if (table == tables.end())
       return emitError(loc) << "no table bound to '" << shape.tableName << "'";
 
-    // The chunks of a table are independent, so they are the unit of
-    // parallelism: each produces its own output chunk, and the results
-    // concatenate without any row moving twice.
-    arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> chunks =
-        chunksOf(*table->second, options.chunkRows);
-    if (!chunks.ok())
+    arrow::Result<std::vector<Fragment>> fragments =
+        fragmentsOf(*table->second, shape.tableName, options.chunkRows);
+    if (!fragments.ok())
       return emitError(loc) << "could not read '" << shape.tableName
-                            << "' in chunks: " << chunks.status().message();
+                            << "' in fragments: " << fragments.status().message();
+
+    // The launches are independent, so they are the unit of parallelism:
+    // each produces its own output rows, and the results concatenate
+    // without any row moving twice. How many there are is where the two
+    // targets part — a thread's share of the fragments on the CPU, a
+    // device's on a GPU, whose parallelism is within a launch rather than
+    // across them.
+    std::vector<Launch> launches = launchesOf(*fragments, options.target,
+                                              /*devices=*/1, options.threads);
 
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
-        dispatchChunks(*unit, *chunks, shape.unitOutputSchema, chunkThreads);
+        dispatchLaunches(*unit, launches, shape.unitOutputSchema);
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
     if (shape.aggregation.aggregates) {
-      // Each chunk left rows of running totals behind, which is what kept
-      // them independent: one row per group it met, and a chunk that
+      // Each launch left rows of running totals behind, which is what kept
+      // them independent: one row per group it met, and a launch that
       // groups by nothing meets the one group. Folding the rows a group
-      // was left by different chunks is the rest of the aggregate, and
-      // small enough to do here.
+      // was left by different launches is the rest of the aggregate, and
+      // small enough to do here — and there is nothing left of it at all
+      // where one launch saw every fragment.
       arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
           combinePartials(*results, shape.aggregation, shape.unitOutputSchema);
       if (!combined.ok())
@@ -497,25 +590,25 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
       results = std::vector<std::shared_ptr<arrow::RecordBatch>>{*combined};
     }
 
-    // A chunk every row of which was filtered out contributes nothing, and
-    // an empty chunk in the result is only noise.
-    llvm::erase_if(*results, [](const std::shared_ptr<arrow::RecordBatch> &chunk) {
-      return chunk->num_rows() == 0;
+    // A launch every row of which was filtered out contributes nothing, and
+    // an empty batch in the result is only noise.
+    llvm::erase_if(*results, [](const std::shared_ptr<arrow::RecordBatch> &rows) {
+      return rows->num_rows() == 0;
     });
 
     // Where the root asked for its columns in an order of its own, or for
     // an average, this is the whole of what that costs. It is left until
     // here because a measure is not what it will answer with until the
-    // chunks have been folded together — least of all an average, which
+    // launches have been folded together — least of all an average, which
     // is not even the column it will answer from — and a key is not where
     // it will answer from.
     if (!shape.answerColumns.empty()) {
-      for (std::shared_ptr<arrow::RecordBatch> &chunk : *results) {
+      for (std::shared_ptr<arrow::RecordBatch> &rows : *results) {
         arrow::Result<std::shared_ptr<arrow::RecordBatch>> read =
-            readAnswer(*chunk, shape.answerColumns, shape.answerSchema);
+            readAnswer(*rows, shape.answerColumns, shape.answerSchema);
         if (!read.ok())
           return emitError(loc) << "could not assemble the result: " << read.status().message();
-        chunk = *read;
+        rows = *read;
       }
     }
 
@@ -526,7 +619,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
 
     // Last of all, and over the answer's own columns: the rows have to be
     // every row the root answers with before any of them can be put in
-    // order or counted off, and they are not that until the chunks have
+    // order or counted off, and they are not that until the launches have
     // been folded and the columns read.
     if (!shape.ordering.empty()) {
       result = applyOrdering(*result, shape.ordering);
