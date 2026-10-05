@@ -1,4 +1,4 @@
-//===- CpuChunkExecutor.cpp - Running compiled units on a CPU --*- C++ -*-===//
+//===- CpuLaunchExecutor.cpp - Running compiled units on a CPU -*- C++ -*-===//
 //
 // Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "meld/Execution/CpuChunkExecutor.h"
+#include "meld/Execution/CpuLaunchExecutor.h"
 
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Runtime/GroupTable.h"
@@ -69,7 +69,7 @@ SmallVector<void *> flatten(ArrayRef<ColumnBuffers> columns) {
 
 } // namespace
 
-struct CpuChunkExecutor::State {
+struct CpuLaunchExecutor::State {
   std::shared_ptr<arrow::Schema> outputSchema;
   int64_t rows = 0;
 
@@ -97,18 +97,18 @@ struct CpuChunkExecutor::State {
   std::shared_ptr<arrow::Buffer> claims;
 };
 
-CpuChunkExecutor::CpuChunkExecutor(std::unique_ptr<State> state) : state(std::move(state)) {}
+CpuLaunchExecutor::CpuLaunchExecutor(std::unique_ptr<State> state) : state(std::move(state)) {}
 
-CpuChunkExecutor::CpuChunkExecutor(CpuChunkExecutor &&) noexcept = default;
+CpuLaunchExecutor::CpuLaunchExecutor(CpuLaunchExecutor &&) noexcept = default;
 
-CpuChunkExecutor &CpuChunkExecutor::operator=(CpuChunkExecutor &&) noexcept = default;
+CpuLaunchExecutor &CpuLaunchExecutor::operator=(CpuLaunchExecutor &&) noexcept = default;
 
-CpuChunkExecutor::~CpuChunkExecutor() = default;
+CpuLaunchExecutor::~CpuLaunchExecutor() = default;
 
-arrow::Result<CpuChunkExecutor>
-CpuChunkExecutor::prepareInputAndOutput(const arrow::RecordBatch &chunk,
-                                        const std::shared_ptr<arrow::Schema> &outputSchema,
-                                        int64_t outputCapacity, GroupShape groups) {
+arrow::Result<CpuLaunchExecutor>
+CpuLaunchExecutor::prepareInputAndOutput(const arrow::RecordBatch &chunk,
+                                         const std::shared_ptr<arrow::Schema> &outputSchema,
+                                         int64_t outputCapacity, GroupShape groups) {
   auto prepared = std::make_unique<State>();
   prepared->outputSchema = outputSchema;
   prepared->rows = chunk.num_rows();
@@ -157,10 +157,10 @@ CpuChunkExecutor::prepareInputAndOutput(const arrow::RecordBatch &chunk,
     prepared->outputPointers.push_back(&prepared->groupTable);
   }
 
-  return CpuChunkExecutor(std::move(prepared));
+  return CpuLaunchExecutor(std::move(prepared));
 }
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> CpuChunkExecutor::run(ExecutionUnitFn code) {
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> CpuLaunchExecutor::run(ExecutionUnitFn code) {
   int64_t written = 0;
   code(/*start=*/0, /*stride=*/1, state->rows, state->inputPointers.data(),
        state->outputPointers.data(), &written);

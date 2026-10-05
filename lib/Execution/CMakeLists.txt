@@ -3,7 +3,7 @@ set(MELD_EXECUTION_SOURCES
   ArrowTable.cpp
   ChunkReduction.cpp
   CompilationPipeline.cpp
-  CpuChunkExecutor.cpp
+  CpuLaunchExecutor.cpp
   JitEngine.cpp
   RunPlan.cpp
   Target.cpp)

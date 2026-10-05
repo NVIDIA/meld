@@ -13,7 +13,7 @@
 #include "meld/Execution/AnswerOrdering.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/ChunkReduction.h"
-#include "meld/Execution/CpuChunkExecutor.h"
+#include "meld/Execution/CpuLaunchExecutor.h"
 #include "meld/Execution/CudaDevice.h"
 #include "meld/Execution/CudfRunner.h"
 #include "meld/Execution/ExecutionUnitABI.h"
@@ -124,8 +124,8 @@ runChunkOnCpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
   // One thread runs the whole of a chunk, so it is the one lane there is.
   int64_t capacity = outputCapacity(unit.aggregation, chunk.num_rows(), /*lanes=*/1);
 
-  ARROW_ASSIGN_OR_RAISE(CpuChunkExecutor prepared, CpuChunkExecutor::prepareInputAndOutput(
-                                                       chunk, outputSchema, capacity, groups));
+  ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared, CpuLaunchExecutor::prepareInputAndOutput(
+                                                        chunk, outputSchema, capacity, groups));
   return prepared.run(unit.code);
 }
 
@@ -140,7 +140,7 @@ runChunkOnGpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
   GpuLaunchShape shape = unit.gpuLaunchShape.resolve(chunk.num_rows());
   int64_t capacity = outputCapacity(unit.aggregation, chunk.num_rows(), shape.lanes());
 
-  ARROW_ASSIGN_OR_RAISE(CudaChunkExecutor prepared,
+  ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
                         unit.device->prepareInputAndOutput(chunk, outputSchema, capacity, groups));
   return prepared.run(unit.kernel, shape);
 }

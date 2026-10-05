@@ -456,7 +456,7 @@ struct CudaDevice::State {
   std::string uuid;
 };
 
-struct CudaChunkExecutor::State {
+struct CudaLaunchExecutor::State {
   /// The card the buffers are on, which is also where the kernel that
   /// reads them is loaded. A chunk is prepared and run within one run of
   /// a plan, and the plan holds the device for all of it.
@@ -550,13 +550,13 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
   return arrow::Status::OK();
 }
 
-arrow::Result<CudaChunkExecutor>
+arrow::Result<CudaLaunchExecutor>
 CudaDevice::prepareInputAndOutput(const arrow::RecordBatch &chunk,
                                   const std::shared_ptr<arrow::Schema> &outputSchema,
                                   int64_t outputCapacity, GroupShape groups) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
-  auto prepared = std::make_unique<CudaChunkExecutor::State>();
+  auto prepared = std::make_unique<CudaLaunchExecutor::State>();
   prepared->device = this;
   prepared->outputSchema = outputSchema;
   prepared->rows = chunk.num_rows();
@@ -572,23 +572,23 @@ CudaDevice::prepareInputAndOutput(const arrow::RecordBatch &chunk,
                                                               groups, outputCapacity));
   }
 
-  return CudaChunkExecutor(std::move(prepared));
+  return CudaLaunchExecutor(std::move(prepared));
 }
 
 //===----------------------------------------------------------------------===//
-// CudaChunkExecutor
+// CudaLaunchExecutor
 //===----------------------------------------------------------------------===//
 
-CudaChunkExecutor::CudaChunkExecutor(std::unique_ptr<State> state) : state(std::move(state)) {}
+CudaLaunchExecutor::CudaLaunchExecutor(std::unique_ptr<State> state) : state(std::move(state)) {}
 
-CudaChunkExecutor::CudaChunkExecutor(CudaChunkExecutor &&) noexcept = default;
+CudaLaunchExecutor::CudaLaunchExecutor(CudaLaunchExecutor &&) noexcept = default;
 
-CudaChunkExecutor &CudaChunkExecutor::operator=(CudaChunkExecutor &&) noexcept = default;
+CudaLaunchExecutor &CudaLaunchExecutor::operator=(CudaLaunchExecutor &&) noexcept = default;
 
-CudaChunkExecutor::~CudaChunkExecutor() = default;
+CudaLaunchExecutor::~CudaLaunchExecutor() = default;
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaChunkExecutor::run(StringRef kernel,
-                                                                          GpuLaunchShape shape) {
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaLaunchExecutor::run(StringRef kernel,
+                                                                           GpuLaunchShape shape) {
   const CudaDevice::State &card = *state->device->state;
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(card.context), "use a context");
 

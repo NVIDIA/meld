@@ -58,13 +58,13 @@ struct GpuLaunchShape {
 /// Getting a chunk onto the card is a copy in and reading its answer back
 /// a copy out, because Arrow's buffers are the host's. A backend that
 /// keeps columns on the GPU between operations is what cuDF is for.
-class CudaChunkExecutor {
+class CudaLaunchExecutor {
 public:
-  ~CudaChunkExecutor();
-  CudaChunkExecutor(CudaChunkExecutor &&) noexcept;
-  CudaChunkExecutor &operator=(CudaChunkExecutor &&) noexcept;
-  CudaChunkExecutor(const CudaChunkExecutor &) = delete;
-  CudaChunkExecutor &operator=(const CudaChunkExecutor &) = delete;
+  ~CudaLaunchExecutor();
+  CudaLaunchExecutor(CudaLaunchExecutor &&) noexcept;
+  CudaLaunchExecutor &operator=(CudaLaunchExecutor &&) noexcept;
+  CudaLaunchExecutor(const CudaLaunchExecutor &) = delete;
+  CudaLaunchExecutor &operator=(const CudaLaunchExecutor &) = delete;
 
   /// Runs the kernel named `kernel` over these buffers, spread over the
   /// card as `shape` says, and returns the rows it produced.
@@ -78,7 +78,7 @@ public:
 private:
   friend class CudaDevice;
   struct State;
-  explicit CudaChunkExecutor(std::unique_ptr<State> state);
+  explicit CudaLaunchExecutor(std::unique_ptr<State> state);
 
   std::unique_ptr<State> state;
 };
@@ -108,16 +108,16 @@ public:
   /// group table over that room when the unit groups — in which case the
   /// room is the table's slots rather than rows of the answer.
   ///
-  /// What runs over the buffers is `CudaChunkExecutor::run`. The two are
+  /// What runs over the buffers is `CudaLaunchExecutor::run`. The two are
   /// separate because they are different work: this moves a chunk's worth
   /// of memory, and that launches a kernel.
-  arrow::Result<CudaChunkExecutor>
+  arrow::Result<CudaLaunchExecutor>
   prepareInputAndOutput(const arrow::RecordBatch &chunk,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {});
 
 private:
-  friend class CudaChunkExecutor;
+  friend class CudaLaunchExecutor;
   struct State;
   explicit CudaDevice(std::unique_ptr<State> state);
 
