@@ -100,7 +100,7 @@ std::optional<KeyCodec> keyCodecOf(const arrow::DataType &type) {
 /// partial belongs to, and what the groups are.
 struct Groups {
   /// One entry per partial, holding a group number per row of it.
-  std::vector<std::vector<int64_t>> chunkGroupRows;
+  std::vector<std::vector<int64_t>> partialGroupRows;
 
   /// The keys of each group, in the order the groups are to be answered
   /// in. Empty when the aggregation groups by nothing, which is one group
@@ -122,8 +122,8 @@ struct Groups {
 /// to. A chunk answered for every group it met, so two chunks that met
 /// the same group each left a row for it, and the rows of a group are
 /// what is folded together below.
-arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
-                                        unsigned keyColumns, const arrow::Schema &schema) {
+arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
+                                          unsigned keyColumns, const arrow::Schema &schema) {
   Groups groups;
 
   // Grouping by nothing is one group, and it is a group even when no row
@@ -131,7 +131,7 @@ arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBa
   // which is still an answer and still a row.
   if (keyColumns == 0) {
     for (const std::shared_ptr<arrow::RecordBatch> &partial : partials)
-      groups.chunkGroupRows.emplace_back(partial->num_rows(), 0);
+      groups.partialGroupRows.emplace_back(partial->num_rows(), 0);
     return groups;
   }
 
@@ -170,7 +170,7 @@ arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBa
       }
       rows[row] = byKey.try_emplace(key, static_cast<int64_t>(byKey.size())).first->second;
     }
-    groups.chunkGroupRows.push_back(std::move(rows));
+    groups.partialGroupRows.push_back(std::move(rows));
   }
 
   // The numbers handed out above are in the order the groups turned up,
@@ -183,7 +183,7 @@ arrow::Result<Groups> reduceChunkGroups(ArrayRef<std::shared_ptr<arrow::RecordBa
     answerOf[met] = next;
     groups.keys[next++] = key;
   }
-  for (std::vector<int64_t> &rows : groups.chunkGroupRows)
+  for (std::vector<int64_t> &rows : groups.partialGroupRows)
     for (int64_t &group : rows)
       group = answerOf[group];
 
@@ -234,7 +234,7 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
   // a group at a time in no order, which a bitmap pays for in masking and
   // in a read before every write.
   std::vector<char> seen(groups.count, 0);
-  for (auto [partial, rows] : llvm::zip_equal(partials, groups.chunkGroupRows)) {
+  for (auto [partial, rows] : llvm::zip_equal(partials, groups.partialGroupRows)) {
     const auto &values =
         static_cast<const arrow::NumericArray<ArrowType> &>(*partial->column(column));
     for (int64_t row = 0; row < values.length(); ++row) {
@@ -337,7 +337,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 mlir::meld::combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
                             const Aggregation &aggregation,
                             const std::shared_ptr<arrow::Schema> &schema) {
-  ARROW_ASSIGN_OR_RAISE(Groups groups, reduceChunkGroups(partials, aggregation.keys, *schema));
+  ARROW_ASSIGN_OR_RAISE(Groups groups, reducePartialGroups(partials, aggregation.keys, *schema));
 
   arrow::ArrayVector columns;
   columns.reserve(aggregation.keys + aggregation.measures.size());
