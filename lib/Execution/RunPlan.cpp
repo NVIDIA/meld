@@ -401,12 +401,8 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, String
   if (failed(ordering))
     return failure();
 
-  RootShape shape{std::string(tableName),
-                  *answerSchema,
-                  *answerSchema,
-                  {},
-                  std::move(unit->aggregation),
-                  std::move(*ordering)};
+  RootShape shape{std::string(tableName),       *answerSchema,       *answerSchema, {},
+                  std::move(unit->aggregation), std::move(*ordering)};
 
   // Nothing to read differently when the unit's columns are already the
   // answer's: every root that does not aggregate, and an aggregating one
