@@ -76,8 +76,19 @@ public:
   /// Room for `bytes` on the device, holding whatever was there before.
   static arrow::Result<DeviceBuffer> allocate(int64_t bytes) {
     DeviceBuffer buffer;
-    MELD_CUDA_RETURN_NOT_OK(cuMemAlloc(&buffer.pointer, reservedFor(bytes)), "reserve memory");
-    return buffer;
+    int64_t reserved = reservedFor(bytes);
+    CUresult allocated = cuMemAlloc(&buffer.pointer, reserved);
+    if (allocated == CUDA_SUCCESS)
+      return buffer;
+
+    // The driver does not say how much was free, and an extra round trip
+    // costs nothing on an error path.
+    size_t free = 0;
+    size_t total = 0;
+    if (allocated != CUDA_ERROR_OUT_OF_MEMORY || cuMemGetInfo(&free, &total) != CUDA_SUCCESS)
+      return check(allocated, "reserve memory");
+    return arrow::Status::OutOfMemory("could not reserve ", reserved, " bytes on the GPU: ", free,
+                                      " of ", total, " bytes are free");
   }
 
   /// A device buffer holding a copy of `bytes` of host memory.
