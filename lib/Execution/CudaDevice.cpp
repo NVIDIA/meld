@@ -251,6 +251,16 @@ inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments) {
   return copied;
 }
 
+/// The bytes `rows` rows of `type` occupy in a values buffer, laid out as
+/// Arrow lays one out: one element per row, except a boolean column,
+/// which is a bitmap.
+int64_t valuesBytesFor(const arrow::DataType &type, int64_t rows) {
+  if (type.id() == arrow::Type::BOOL)
+    return arrow::bit_util::BytesForBits(rows);
+  const auto &fixedWidth = static_cast<const arrow::FixedWidthType &>(type);
+  return arrow::bit_util::BytesForBits(static_cast<int64_t>(fixedWidth.bit_width()) * rows);
+}
+
 /// Reserves room for `capacity` rows of `schema` on the device and on the
 /// host.
 arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_t capacity) {
@@ -260,9 +270,8 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
     if (field->type()->id() == arrow::Type::BOOL) {
       ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateEmptyBitmap(capacity));
     } else {
-      const auto &fixedWidth = static_cast<const arrow::FixedWidthType &>(*field->type());
-      ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateBuffer(arrow::bit_util::BytesForBits(
-                                        static_cast<int64_t>(fixedWidth.bit_width()) * capacity)));
+      ARROW_ASSIGN_OR_RAISE(values,
+                            arrow::AllocateBuffer(valuesBytesFor(*field->type(), capacity)));
     }
     std::shared_ptr<arrow::Buffer> validity;
     if (field->nullable()) {
@@ -378,18 +387,43 @@ arrow::Result<int64_t> launch(CUfunction function, const DeviceFragments &inputs
   return written;
 }
 
-/// Copies the results back. All of every buffer comes back rather than
-/// the rows a launch reports, because a table's groups are scattered over
-/// its slots and which ones hold a group is not known until they are here.
-arrow::Status outputsToHost(LaunchOutputs &outputs) {
+/// Copies the results back: the first `rows` rows of every column, or all
+/// of every buffer when `rows` is nothing.
+///
+/// A unit that does not group claims its output rows from index zero
+/// upwards, so the rows it reports are a prefix of each buffer and the
+/// rest of the reservation holds nothing that will be read. The rest is
+/// most of it — the reservation is a row per lane where the unit
+/// aggregates, and the lanes that met a row are few once a filter has
+/// been through — so the prefix is what comes back.
+///
+/// A table's groups are scattered over its slots instead, and which ones
+/// hold a group is not known until the claims are here, so a unit that
+/// groups has all of its buffers copied.
+arrow::Status outputsToHost(LaunchOutputs &outputs, std::optional<int64_t> effectivelyWrittenRows) {
   for (auto [data, device] : llvm::zip_equal(outputs.host, outputs.device.columns)) {
-    MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(data->buffers[1]->mutable_data(), device.values.get(),
-                                         data->buffers[1]->size()),
-                            "read back a column");
-    if (device.hasValidity) {
-      MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(data->buffers[0]->mutable_data(), device.validity.get(),
-                                           data->buffers[0]->size()),
-                              "read back a column's validity");
+    arrow::Buffer &values = *data->buffers[1];
+    int64_t valueBytes = effectivelyWrittenRows
+                             ? valuesBytesFor(*data->type, *effectivelyWrittenRows)
+                             : values.size();
+    if (valueBytes > 0) {
+      MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(values.mutable_data(), device.values.get(), valueBytes),
+                              "read back a column");
+    }
+    if (!device.hasValidity)
+      continue;
+
+    // The bits past the rows a unit reported are left as they arrived,
+    // which is cleared, because the rows they belong to were never
+    // claimed and so were never written.
+    arrow::Buffer &validity = *data->buffers[0];
+    int64_t validityBytes = effectivelyWrittenRows
+                                ? arrow::bit_util::BytesForBits(*effectivelyWrittenRows)
+                                : validity.size();
+    if (validityBytes > 0) {
+      MELD_CUDA_RETURN_NOT_OK(
+          cuMemcpyDtoH(validity.mutable_data(), device.validity.get(), validityBytes),
+          "read back a column's validity");
     }
   }
   return arrow::Status::OK();
@@ -681,7 +715,14 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaLaunchExecutor::run(Strin
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          state->capacity);
 
-  ARROW_RETURN_NOT_OK(outputsToHost(state->outputs));
+  // A unit that groups says nothing about how many rows it wrote, and
+  // where they are is what the claims answer once they are back here, so
+  // there is no prefix to copy and all of its buffers come over. The
+  // check above is what makes the prefix fit for every other unit.
+  std::optional<int64_t> effectivelyWrittenRows;
+  if (!state->groups.groups())
+    effectivelyWrittenRows = written;
+  ARROW_RETURN_NOT_OK(outputsToHost(state->outputs, effectivelyWrittenRows));
 
   // A unit that groups leaves each group where its keys hashed to and says
   // nothing about how many it met: the table is what answers that, and
