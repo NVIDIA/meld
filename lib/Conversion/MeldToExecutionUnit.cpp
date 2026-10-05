@@ -14,10 +14,19 @@
 // the runtime when it groups: the table it builds is the same for every
 // plan, so the unit only says what a row's keys and measures came to.
 //
+// That loop sits inside a second one, over the fragments the unit was
+// handed, because an input table is rarely one record batch and a unit is
+// given all the ones a device is to read rather than one at a time. Only
+// the columns and the row count change from one fragment to the next, so
+// the two loops carry the same state and the inner one is what it would
+// have been over a single batch: where the next output row goes, or the
+// running totals so far, passed from the end of one fragment to the start
+// of the next.
+//
 // A projection above the aggregation is not a stage of that loop and is not
 // lowered here at all. By the time it runs there are no rows left to run it
 // over, and what it reads are not the measures but the running totals of
-// one chunk, which the answer's measures are only the sum of. What such a
+// one call, which the answer's measures are only the sum of. What such a
 // projection may still do is choose which of the keys and measures the
 // answer's columns are, in the order it asks for them: the unit writes the
 // keys and the measures, and the choice is made where the answer is
@@ -35,14 +44,14 @@
 // A sort at the top of a root is not lowered here either, and for the
 // reason a unit exists at all: it streams one row at a time and holds
 // only the one, where putting rows in order is a question about all of
-// them — and its chunks are independent, so no chunk could say where its
+// them — and its calls are independent, so no call could say where its
 // rows go among another's. A fetch above a sort is the same answer, since
 // which rows the first ones are is not settled until the last of them has
-// been ordered. Both are a pass over the columns the chunks left behind,
+// been ordered. Both are a pass over the columns the calls left behind,
 // done where the answer is assembled.
 //
 // An average is the one measure a unit is not asked for as written. It
-// does not fold into itself — the average of two chunks' averages is not
+// does not fold into itself — the average of two calls' averages is not
 // the average of their rows — so what a unit folds is the sum and the
 // count it is the quotient of, in two columns rather than one, and the
 // division is left to the answer along with the choice above. That is the
@@ -118,16 +127,24 @@ public:
   LogicalResult emitRoot(RootOp rootOp, ValueRange arguments);
 
 private:
-  /// The rows this thread is to run, given the `start` and `stride` the
-  /// unit was called with.
+  /// The rows this thread is to run of a fragment, given the `start` and
+  /// `stride` the unit was called with.
   ///
   /// A CPU thread is told both outright. A GPU lane is told where in the
   /// grid it is instead, and the two compose rather than one replacing the
   /// other: the lane runs the rows `start + lane`, stepping by `stride`
   /// times the number of lanes. Calling a kernel with 0 and 1, which is
   /// what the runtime does, hands each lane its own rows.
+  ///
+  /// Neither depends on which fragment is being read, so this is asked
+  /// once and the answer serves every one of them.
   std::pair<Value, Value> threadRows(Value start, Value stride);
   func::FuncOp threadRowsFunc();
+
+  /// How many rows the `fragment`th of them holds, read from the counts
+  /// the unit was handed. Nothing about a fragment's buffers says how far
+  /// they run, so this is the only thing that does.
+  Value fragmentRows(Value inputRows, Value fragment);
 
   /// The index of the output row this thread may write, and a claim on it.
   ///
@@ -214,6 +231,14 @@ func::FuncOp UnitEmitter::threadRowsFunc() {
       });
 }
 
+Value UnitEmitter::fragmentRows(Value inputRows, Value fragment) {
+  Type i64 = builder_.getI64Type();
+  Value count =
+      builder_.create<LLVM::GEPOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()), i64,
+                                   inputRows, ValueRange{context_.asOffset(fragment)});
+  return builder_.create<LLVM::LoadOp>(loc_, i64, count);
+}
+
 Value UnitEmitter::claimOutputRow() {
   return builder_.create<func::CallOp>(loc_, claimOutputRowFunc(), ValueRange{outputRowsPointer_})
       .getResult(0);
@@ -243,10 +268,10 @@ FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) 
 
   // The ordering a root ends in is not part of its unit: putting rows in
   // order needs them all at once, and a unit sees one row at a time and
-  // one chunk at a time. So a unit computes the rows under the ordering,
-  // and the runtime orders what every chunk left behind — which is also
-  // why the unit's output type is the ordering's, the two being the same
-  // relation: neither a sort nor a fetch touches a field.
+  // only the fragments it was handed. So a unit computes the rows under
+  // the ordering, and the runtime orders what every call left behind —
+  // which is also why the unit's output type is the ordering's, the two
+  // being the same relation: neither a sort nor a fetch touches a field.
   Value relation = rootOrderingOf(rootOp).rows;
   while (Operation *definingOp = relation.getDefiningOp()) {
     if (isa<NamedTableOp>(definingOp)) {
@@ -351,7 +376,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
 
 void UnitEmitter::storeAggregate(ValueRange carried) {
   // Every GPU lane arrives at running totals of its own and leaves them as
-  // a row, exactly as every CPU chunk does. The runtime folds all of those
+  // a row, exactly as every CPU call does. The runtime folds all of those
   // rows into the one the plan asked for, however many threads left them.
   Value row = context_.onGpu() ? claimOutputRow() : context_.constantIndex(0);
   unsigned position = 0;
@@ -389,50 +414,92 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   outputFieldTypes_ = llvm::to_vector(aggregateOp_ ? aggregates_.unitFieldTypes()
                                                    : rootOp.getRelationType().getFieldTypes());
 
-  Value start = arguments[0], stride = arguments[1], numRows = arguments[2];
-  Value inputTable = arguments[3];
-  outputTable_ = arguments[4];
-  outputRowsPointer_ = arguments[5];
+  Value start = arguments[0], stride = arguments[1], numFragments = arguments[2];
+  Value inputs = arguments[3];
+  Value inputRows = arguments[4];
+  outputTable_ = arguments[5];
+  outputRowsPointer_ = arguments[6];
 
   // A grouped aggregation keeps its running totals in a table it builds in
   // the output buffers, which has to be laid out before any row claims a
-  // slot in it.
+  // slot in it. Once, above the fragments, so that a group met in two of
+  // them is one group of one table.
   if (aggregates_.grouped())
     groups_.prepare(outputTable_, outputFieldTypes_);
 
-  auto [firstRow, rowStride] = threadRows(start, stride);
   Type index = builder_.getIndexType();
+  auto [firstRow, rowStride] = threadRows(start, stride);
   Value lower = builder_.create<arith::IndexCastOp>(loc_, index, firstRow);
-  Value upper = builder_.create<arith::IndexCastOp>(loc_, index, numRows);
   Value step = builder_.create<arith::IndexCastOp>(loc_, index, rowStride);
 
-  // What the loop carries is the running totals, or where the next row
+  // What the loops carry is the running totals, or where the next row
   // goes, or nothing at all: nothing on a GPU, because a lane claims each
   // row as it writes it, and nothing when the aggregation groups, because
   // the table is where the totals are. Either way a filter that drops a
   // row passes the state on untouched.
+  //
+  // Both loops carry it: a fragment picks up where the one before it left
+  // off, so rows keep landing after the rows before them and running
+  // totals keep adding up.
   SmallVector<Value> initial;
   if (aggregateOp_ && !aggregates_.grouped())
     initial = aggregates_.initialAccumulators();
   else if (!aggregateOp_ && !context_.onGpu())
     initial = SmallVector<Value>{context_.constantIndex(0)};
 
-  auto forOp = builder_.create<scf::ForOp>(loc_, lower, upper, step, initial);
+  // Whether a lane ran any row at all decides whether it writes its
+  // totals, and the row count that answers it is now loop-local. So the
+  // answer leaves the loop as carried state instead: one flag past the
+  // totals, true if any fragment gave the lane a row.
+  bool tracksRows = aggregateOp_ && !aggregates_.grouped() && context_.onGpu();
+  if (tracksRows)
+    initial.push_back(context_.constantFalse());
+
+  Value fragmentCount = builder_.create<arith::IndexCastOp>(loc_, index, numFragments);
+  auto fragmentLoop = builder_.create<scf::ForOp>(loc_, context_.constantIndex(0), fragmentCount,
+                                                  context_.constantIndex(1), initial);
   {
     OpBuilder::InsertionGuard guard(builder_);
-    builder_.setInsertionPointToStart(forOp.getBody());
-    Value row = forOp.getInductionVar();
+    builder_.setInsertionPointToStart(fragmentLoop.getBody());
+    Value fragment = fragmentLoop.getInductionVar();
 
-    SmallVector<FieldValue> scanned;
-    for (auto [column, fieldType] : llvm::enumerate(inputFieldTypes))
-      scanned.push_back(columns_.loadField(inputTable, column, fieldType, row));
+    // A fragment is its own columns and its own row count, and nothing
+    // else about it differs: the row loop is unchanged.
+    Value inputTable = columns_.loadBufferPointer(inputs, fragment);
+    Value upper =
+        builder_.create<arith::IndexCastOp>(loc_, index, fragmentRows(inputRows, fragment));
 
-    FailureOr<SmallVector<Value>> advanced =
-        emitStage(*pipeline, 1, scanned, forOp.getRegionIterArgs());
-    if (failed(advanced))
-      return failure();
-    context_.yieldState(*advanced);
+    ValueRange carried = fragmentLoop.getRegionIterArgs();
+    Value metRows = tracksRows ? carried.back() : Value();
+    if (tracksRows)
+      carried = carried.drop_back();
+
+    auto rowLoop = builder_.create<scf::ForOp>(loc_, lower, upper, step, carried);
+    {
+      OpBuilder::InsertionGuard rowGuard(builder_);
+      builder_.setInsertionPointToStart(rowLoop.getBody());
+      Value row = rowLoop.getInductionVar();
+
+      SmallVector<FieldValue> scanned;
+      for (auto [column, fieldType] : llvm::enumerate(inputFieldTypes))
+        scanned.push_back(columns_.loadField(inputTable, column, fieldType, row));
+
+      FailureOr<SmallVector<Value>> advanced =
+          emitStage(*pipeline, 1, scanned, rowLoop.getRegionIterArgs());
+      if (failed(advanced))
+        return failure();
+      context_.yieldState(*advanced);
+    }
+
+    SmallVector<Value> advanced(rowLoop.getResults());
+    if (tracksRows) {
+      Value hasRows = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::slt, lower, upper);
+      advanced.push_back(builder_.create<arith::OrIOp>(loc_, metRows, hasRows));
+    }
+    context_.yieldState(advanced);
   }
+
+  ValueRange results = fragmentLoop.getResults();
 
   if (aggregateOp_) {
     // A unit that groups leaves its table as it stands, and says nothing
@@ -440,13 +507,15 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     // the front of the columns is one pass over the whole table that has
     // to happen exactly once per run of the unit, which is not what the
     // body of a unit is: a kernel's every lane runs it, and a CPU thread
-    // runs it once per chunk. So the runtime is called around the unit
+    // runs it once per call. So the runtime is called around the unit
     // rather than from inside it.
     if (aggregates_.grouped())
       return success();
 
+    // The totals are of every fragment, so they are written where the
+    // fragments are done with rather than at the end of any one of them.
     if (!context_.onGpu()) {
-      storeAggregate(forOp.getResults());
+      storeAggregate(results);
       return success();
     }
 
@@ -456,11 +525,10 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     // sound because the empty running value is the identity of every
     // combination: a sum of nothing adds nothing, a count of nothing
     // counts nothing.
-    Value hasRows = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::slt, lower, upper);
-    auto ifOp = builder_.create<scf::IfOp>(loc_, hasRows);
+    auto ifOp = builder_.create<scf::IfOp>(loc_, results.back());
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    storeAggregate(forOp.getResults());
+    storeAggregate(results.drop_back());
     return success();
   }
 
@@ -468,8 +536,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   if (context_.onGpu())
     return success();
 
-  Value written =
-      builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), forOp.getResult(0));
+  Value written = builder_.create<arith::IndexCastOp>(loc_, builder_.getI64Type(), results.front());
   builder_.create<LLVM::StoreOp>(loc_, written, outputRowsPointer_);
   return success();
 }
@@ -502,7 +569,7 @@ struct ConvertMeldToExecutionUnitPass
   Option<UnitTarget> target{
       *this, "target", llvm::cl::desc("The machine the units are to run on"),
       llvm::cl::init(UnitTarget::Cpu),
-      llvm::cl::values(clEnumValN(UnitTarget::Cpu, "cpu", "One thread per chunk"),
+      llvm::cl::values(clEnumValN(UnitTarget::Cpu, "cpu", "One thread per call"),
                        clEnumValN(UnitTarget::Gpu, "gpu", "One GPU lane per stride"))};
 
   void runOnOperation() final;
@@ -514,7 +581,8 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
   Type i64 = builder.getI64Type();
   Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
-  FunctionType signature = builder.getFunctionType({i64, i64, i64, pointer, pointer, pointer}, {});
+  FunctionType signature =
+      builder.getFunctionType({i64, i64, i64, pointer, pointer, pointer, pointer}, {});
 
   unsigned unitIndex = 0;
   for (PlanOp planOp : llvm::to_vector(module.getOps<PlanOp>())) {

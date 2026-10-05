@@ -117,12 +117,15 @@ int64_t outputCapacity(const Aggregation &aggregation, int64_t rows, int64_t lan
 
 /// Runs a unit over one chunk on this machine and returns the rows it
 /// produced.
+///
+/// The chunk goes over as the one fragment of the call, which is all a
+/// caller here has to give it. What a call may cover is several.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runChunkOnCpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
+runChunkOnCpu(const CompiledUnit &unit, const std::shared_ptr<arrow::RecordBatch> &chunk,
               const std::shared_ptr<arrow::Schema> &outputSchema) {
   GroupShape groups{static_cast<int32_t>(unit.aggregation.keys)};
   // One thread runs the whole of a chunk, so it is the one lane there is.
-  int64_t capacity = outputCapacity(unit.aggregation, chunk.num_rows(), /*lanes=*/1);
+  int64_t capacity = outputCapacity(unit.aggregation, chunk->num_rows(), /*lanes=*/1);
 
   ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared, CpuLaunchExecutor::prepareInputAndOutput(
                                                         chunk, outputSchema, capacity, groups));
@@ -134,11 +137,11 @@ runChunkOnCpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
 /// the rows it produced. The chunk going over to the card and its answer
 /// coming back is the whole of what this does that the host does not.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runChunkOnGpu(const CompiledUnit &unit, const arrow::RecordBatch &chunk,
+runChunkOnGpu(const CompiledUnit &unit, const std::shared_ptr<arrow::RecordBatch> &chunk,
               const std::shared_ptr<arrow::Schema> &outputSchema) {
   GroupShape groups{static_cast<int32_t>(unit.aggregation.keys)};
-  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(chunk.num_rows());
-  int64_t capacity = outputCapacity(unit.aggregation, chunk.num_rows(), shape.lanes());
+  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(chunk->num_rows());
+  int64_t capacity = outputCapacity(unit.aggregation, chunk->num_rows(), shape.lanes());
 
   ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
                         unit.device->prepareInputAndOutput(chunk, outputSchema, capacity, groups));
@@ -164,9 +167,9 @@ dispatchChunks(const CompiledUnit &unit, ArrayRef<std::shared_ptr<arrow::RecordB
     pending.push_back(pool.async([&, chunk]() -> ChunkResult {
 #if MELD_ENABLE_CUDA
       if (unit.device)
-        return runChunkOnGpu(unit, *chunk, outputSchema);
+        return runChunkOnGpu(unit, chunk, outputSchema);
 #endif
-      return runChunkOnCpu(unit, *chunk, outputSchema);
+      return runChunkOnCpu(unit, chunk, outputSchema);
     }));
   }
 

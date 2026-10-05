@@ -3,12 +3,13 @@
 // An average is lowered as the two running totals it is the quotient of,
 // and the quotient itself is not lowered at all.
 //
-// It has to be. A unit sees one chunk, and an average does not fold into
-// itself: the average of two chunks' averages is not the average of their
-// rows, whatever is done with them afterwards. A sum and a count do fold,
-// so those are what the unit keeps, and the one division happens where
-// the answer is assembled — by which time every chunk is in and there is
-// one row per group to divide rather than a row per row.
+// It has to be. A unit sees only the fragments it was handed, and an
+// average does not fold into itself: the average of two calls' averages is
+// not the average of their rows, whatever is done with them afterwards. A
+// sum and a count do fold, so those are what the unit keeps, and the one
+// division happens where the answer is assembled — by which time every
+// call is in and there is one row per group to divide rather than a row per
+// row.
 //
 // So the plan's one measure is two of the unit's columns, and the unit
 // below is the one `execution-unit-group-by.mlir` compiles to, though the
@@ -16,8 +17,8 @@
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: i64, %{{[^:]*}}: i64, %{{[^:]*}}: i64,
-// CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
 // CHECK-DAG: %[[FIRST:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[SECOND:.*]] = arith.constant 1 : index
@@ -42,7 +43,9 @@
 // CHECK: call @meld_pack_words_f64_i64(%[[IDENTITIES]],
 
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
-// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i8(%[[IN]], %[[FIRST]],
+// CHECK: %[[COLUMNS:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.ptr
+// CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i8(%[[COLUMNS]], %[[FIRST]],
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]],
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 

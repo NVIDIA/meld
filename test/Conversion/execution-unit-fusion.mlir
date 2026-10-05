@@ -2,11 +2,16 @@
 
 // TPC-H Q6's shape, without its date predicates: two filters and a
 // projection over one scan. The point of the check is that there is one
-// loop and one store, and that the multiplication happens inside the
-// filters rather than on rows they drop.
+// loop over rows and one store, and that the multiplication happens inside
+// the filters rather than on rows they drop.
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-COUNT-1: scf.for
+
+// Two loops and no more: the fragments the call was handed, and the rows of
+// whichever one it has reached. Both filters and the projection are stages
+// of that inner loop rather than passes of their own, which is the whole of
+// what fusing them means.
+// CHECK-COUNT-2: scf.for
 // CHECK-NOT: scf.for
 
 // CHECK: scf.if

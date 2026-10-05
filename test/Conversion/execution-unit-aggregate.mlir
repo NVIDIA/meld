@@ -1,8 +1,9 @@
 // RUN: meld-opt %s --meld-to-execution-unit | FileCheck %s
 
 // An aggregating root compiles to one function, like any other. It runs
-// over a chunk and leaves one row of running totals behind, which keeps the
-// chunks independent; the runtime folds those rows together.
+// over the fragments it was handed and leaves one row of running totals
+// behind for all of them, which keeps the calls independent; the runtime
+// folds whatever rows the calls left together.
 
 // The fold is a function of its own, named for the aggregate and the type
 // it runs in. What it takes is the state the loop carries — a running
@@ -20,21 +21,33 @@
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
 // The running value and the flag saying whether a row has been seen are
-// what the loop carries, in place of a row to write next. What the loop
-// does with a row is read it, come to whether it counts, and call.
-// CHECK: scf.for %{{[^ ]*}} = %{{[^ ]*}} to %{{[^ ]*}} step %{{[^ ]*}}
-// CHECK-SAME: iter_args(%[[RUNNING:[^ ]*]] = %{{[^,]*}},
-// CHECK-SAME: %[[SO_FAR:[^ ]*]] = %{{[^)]*}}) -> (f64, i1)
+// what the loops carry, in place of a row to write next. Both of them do,
+// and the outer hands the inner what it has: a fragment goes on adding to
+// the total the fragments before it arrived at, which is what makes one row
+// of running totals the answer for all of them.
+// CHECK: %[[ACROSS:.*]]:2 = scf.for %{{[^ ]*}} = %{{[^ ]*}} to %{{[^ ]*}} step %{{[^ ]*}}
+// CHECK-SAME: iter_args(%[[TOTAL_SO_FAR:[^ ]*]] = %{{[^,]*}},
+// CHECK-SAME: %[[ANY_SO_FAR:[^ ]*]] = %{{[^)]*}}) -> (f64, i1)
+
+// What the inner loop does with a row is read it, come to whether it
+// counts, and call.
+// CHECK: %[[WITHIN:.*]]:2 = scf.for %{{[^ ]*}} = %{{[^ ]*}} to %{{[^ ]*}} step %{{[^ ]*}}
+// CHECK-SAME: iter_args(%[[RUNNING:[^ ]*]] = %[[TOTAL_SO_FAR]],
+// CHECK-SAME: %[[SEEN:[^ ]*]] = %[[ANY_SO_FAR]]) -> (f64, i1)
 // CHECK: %[[READ:.*]]:2 = func.call @meld_load_field_nullable_f64
 // CHECK: %[[NOT_NULL:.*]] = arith.xori %[[READ]]#1, %{{.*}} : i1
-// CHECK: %[[FOLDED:.*]]:2 = func.call @meld_fold_sum_f64(%[[RUNNING]], %[[SO_FAR]], %[[READ]]#0, %[[NOT_NULL]])
+// CHECK: %[[FOLDED:.*]]:2 = func.call @meld_fold_sum_f64(%[[RUNNING]], %[[SEEN]], %[[READ]]#0, %[[NOT_NULL]])
 // CHECK: scf.yield %[[FOLDED]]#0, %[[FOLDED]]#1
+// CHECK: scf.yield %[[WITHIN]]#0, %[[WITHIN]]#1
 
-// One row comes out, whatever the chunk held. A constant's name carries its
-// value, so `%c1_i64` is how the row count being one is read off.
+// One row comes out, however many fragments there were and whatever they
+// held, and it is written once they are all done with. A constant's name
+// carries its value, so `%c1_i64` is how the row count being one is read
+// off.
+// CHECK: call @meld_store_field_nullable_f64(%{{.*}}, %{{.*}}, %{{.*}}, %[[ACROSS]]#0,
 // CHECK: llvm.store %c1_i64{{[0-9_]*}}, %[[WRITTEN]] : i64, !llvm.ptr
 
 // And that is the whole of it: no second unit to combine the rows.

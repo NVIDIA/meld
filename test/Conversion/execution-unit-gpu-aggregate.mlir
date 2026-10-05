@@ -1,9 +1,9 @@
 // RUN: meld-opt %s --meld-to-execution-unit=target=gpu | FileCheck %s
 
-// A GPU lane accumulates over its own rows and leaves the totals as a row,
-// exactly as a CPU chunk does. What lets chunks run at once is what lets
-// lanes run at once: the runtime folds the rows they leave, however many
-// threads left them.
+// A GPU lane accumulates over its own rows of every fragment and leaves the
+// totals as a row, exactly as a CPU thread does. What lets calls run at once
+// is what lets lanes run at once: the runtime folds the rows they leave,
+// however many threads left them.
 
 // A lane's validity bit shares a byte with seven rows other lanes may be
 // writing, so setting it is one atomic step on the word around it rather
@@ -18,20 +18,44 @@
 // CHECK: nvvm.read.ptx.sreg.tid.x
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%{{.*}}: i64, %{{.*}}: i64, %{{.*}}: i64,
-// CHECK-SAME: %{{.*}}: !llvm.ptr, %{{.*}}: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: (%{{[^:]*}}: i64, %{{[^:]*}}: i64, %[[FRAGMENTS:[^:]*]]: i64,
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
-// CHECK: call @meld_thread_rows
+// CHECK: %[[RANGE:.*]]:2 = call @meld_thread_rows
+// CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[RANGE]]#0
+// CHECK-DAG: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENTS]]
 
-// The running totals are the loop's, one lane's worth: a sum and whether it
-// has seen a row, which is how a sum of nothing stays NULL.
-// CHECK: %[[TOTALS:.*]]:2 = scf.for
-// CHECK-SAME: iter_args({{.*}}) -> (i64, i1)
+// A lane's running totals are three values over the fragments: the sum,
+// whether a value has reached it, and whether the lane had any row to run
+// at all. The third is new to the fragment loop and the reason it exists.
+// Whether this lane has rows is a question of the fragment, not of the
+// call — a grid wide enough for one may overshoot the next — so no single
+// comparison answers it and the loop has to carry the answer.
+// CHECK: %[[TOTALS:.*]]:3 = scf.for %{{[^ ]*}} = %{{[^ ]*}} to %[[COUNT]] step %{{[^ ]*}}
+// CHECK-SAME: iter_args({{[^)]*}}) -> (i64, i1, i1)
 
-// One row per lane, at the index the lane claimed. Claiming it is also how
-// it is counted, so nothing stores the count.
+// The inner loop carries the two the fold needs and nothing more.
+// CHECK: %[[UPPER:.*]] = arith.index_cast %{{.*}} : i64 to index
+// CHECK: %[[WITHIN:.*]]:2 = scf.for %{{[^ ]*}} = %[[LOWER]] to %[[UPPER]] step %{{[^ ]*}}
+// CHECK-SAME: iter_args({{[^)]*}}) -> (i64, i1)
+// CHECK: func.call @meld_fold_sum_i64
+// CHECK: scf.yield
+
+// This fragment had a row for the lane if the rows it walked were not
+// empty, and the lane had one if any fragment gave it one.
+// CHECK: %[[HERE:.*]] = arith.cmpi slt, %[[LOWER]], %[[UPPER]] : index
+// CHECK: %[[EVER:.*]] = arith.ori %{{.*}}, %[[HERE]] : i1
+// CHECK: scf.yield %[[WITHIN]]#0, %[[WITHIN]]#1, %[[EVER]]
+
+// A lane that ran no row in any fragment writes nothing, so a grid wider
+// than the rows does not leave rows of the identity behind for the runtime
+// to fold in. The lanes that did run write one row each, at the index each
+// claimed. Claiming it is also how it is counted, so nothing stores the
+// count.
+// CHECK: scf.if %[[TOTALS]]#2 {
 // CHECK: func.call @meld_claim_row(%[[WRITTEN]])
+// CHECK: func.call @meld_store_field_nullable_i64(%{{.*}}, %{{.*}}, %{{.*}}, %[[TOTALS]]#0,
 // CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]
 
 // And that is the whole of it: no second unit to combine the rows.

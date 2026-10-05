@@ -2,13 +2,16 @@
 
 // An ordered root compiles to the unit it would have without the order. A
 // sort is a pipeline breaker: it needs every row before it can place any
-// one of them, and a unit sees one chunk. So the ordering is left for the
-// runtime, which has the whole answer to order, and what the unit is asked
-// for is the rows — the same loop, the same filter, the same store as the
-// plan beneath the sort compiles to on its own.
+// one of them, and a unit sees only the fragments it was handed. So the
+// ordering is left for the runtime, which has the whole answer to order,
+// and what the unit is asked for is the rows — the same loops, the same
+// filter, the same store as the plan beneath the sort compiles to on its
+// own.
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-COUNT-1: scf.for
+
+// The fragments and the rows of one of them, and nothing the sort added.
+// CHECK-COUNT-2: scf.for
 // CHECK-NOT: scf.for
 
 // CHECK: scf.if

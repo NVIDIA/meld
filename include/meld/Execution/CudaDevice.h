@@ -26,6 +26,7 @@
 
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <arrow/result.h>
@@ -51,12 +52,12 @@ struct GpuLaunchShape {
   int64_t lanes() const { return static_cast<int64_t>(blockSize) * gridSize; }
 };
 
-/// One chunk as a kernel sees it: its columns on the card, room there for
-/// the rows a unit may write, and the group table over that room when the
-/// unit groups.
+/// One launch as a kernel sees it: the columns of every fragment it covers
+/// on the card, room there for the rows a unit may write, and the group
+/// table over that room when the unit groups.
 ///
-/// Getting a chunk onto the card is a copy in and reading its answer back
-/// a copy out, because Arrow's buffers are the host's. A backend that
+/// Getting the fragments onto the card is a copy in and reading the answer
+/// back a copy out, because Arrow's buffers are the host's. A backend that
 /// keeps columns on the GPU between operations is what cuDF is for.
 class CudaLaunchExecutor {
 public:
@@ -103,16 +104,22 @@ public:
   /// `CudaDevice` of this process, is loaded rather than assembled afresh.
   arrow::Status load(const std::string &ptx);
 
-  /// Copies `chunk`'s columns onto the card and reserves room there for
-  /// the `outputCapacity` rows of `outputSchema` a unit may write, with a
-  /// group table over that room when the unit groups — in which case the
-  /// room is the table's slots rather than rows of the answer.
+  /// Copies the columns of every one of `fragments` onto the card and
+  /// reserves room there for the `outputCapacity` rows of `outputSchema` a
+  /// unit may write, with a group table over that room when the unit
+  /// groups — in which case the room is the table's slots rather than rows
+  /// of the answer.
+  ///
+  /// The room is one room and the table one table however many fragments
+  /// there are, which is what the fragments going over together is for:
+  /// one kernel reads all of them and leaves one answer behind, rather
+  /// than a launch and a partial answer apiece.
   ///
   /// What runs over the buffers is `CudaLaunchExecutor::run`. The two are
-  /// separate because they are different work: this moves a chunk's worth
+  /// separate because they are different work: this moves a launch's worth
   /// of memory, and that launches a kernel.
   arrow::Result<CudaLaunchExecutor>
-  prepareInputAndOutput(const arrow::RecordBatch &chunk,
+  prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {});
 

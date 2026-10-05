@@ -8,27 +8,30 @@
 // It has to be. Values near the top of a type add up past it long before
 // their average leaves it — three values of two billion do not fit an i32
 // between them, though each of them does and so does their average. A sum
-// kept in an i32 would wrap, and wrap once per chunk, and no division
+// kept in an i32 would wrap, and wrap once per call, and no division
 // afterwards could recover it. Substrait says the same in its own words,
 // giving every integral average an intermediate of `i64`.
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: i64, %{{[^:]*}}: i64, %{{[^:]*}}: i64,
-// CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
 // CHECK-DAG: %[[FIRST:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[SECOND:.*]] = arith.constant 1 : index
 
 // Two running values and a flag between them, all i64: the sum, whether
-// the sum has seen a row, and the count. The i32 the plan asked for
-// appears nowhere in the state.
+// the sum has seen a row, and the count. Both loops carry them, the
+// fragments and the rows of one. The i32 the plan asked for appears nowhere
+// in the state.
+// CHECK: scf.for {{.*}}iter_args({{[^)]*}}) -> (i64, i1, i64)
+// CHECK: %[[COLUMNS:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.ptr
 // CHECK: scf.for {{.*}}iter_args({{[^)]*}}) -> (i64, i1, i64)
 
 // The column is read in the type it is stored in and widened once, on the
 // way into the fold. Nothing narrows it back here: that waits for the
 // division.
-// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i32(%[[IN]], %[[FIRST]],
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i32(%[[COLUMNS]], %[[FIRST]],
 // CHECK: %[[WIDE:.*]] = arith.extsi %[[VALUE]] : i32 to i64
 // CHECK: func.call @meld_fold_sum_i64(%{{.*}}, %{{.*}}, %[[WIDE]],
 // CHECK: func.call @meld_fold_count_i64(

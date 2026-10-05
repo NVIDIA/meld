@@ -1,8 +1,11 @@
 // RUN: meld-opt %s --meld-to-execution-unit | FileCheck %s
 
-// A root becomes one function over rows. `start` and `stride` are what let
-// the same body serve a CPU thread and a GPU lane, and they go straight into
-// the loop bounds.
+// A root becomes one function over rows, run over every fragment of the
+// input the call was handed. `start` and `stride` are what let the same body
+// serve a CPU thread and a GPU lane, and they go straight into the bounds of
+// the loop over a fragment's rows; the loop around that one walks the
+// fragments, and only a fragment's columns and its row count change from one
+// turn of it to the next.
 
 // A column that admits no NULL is a load and nothing more: no validity
 // pointer is read, and there is no second result to carry a flag in, so
@@ -23,20 +26,37 @@
 // CHECK: return %[[VALUE]]
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%[[START:.*]]: i64, %[[STRIDE:.*]]: i64, %[[ROWS:.*]]: i64,
-// CHECK-SAME: %[[IN:.*]]: !llvm.ptr, %[[OUT:.*]]: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:.*]]: !llvm.ptr)
+// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64, %[[FRAGMENTS:[^:]*]]: i64,
+// CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[IN_ROWS:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
+// Which rows a thread runs is the same question in every fragment, so it is
+// answered once, above the loop that walks them.
 // CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[START]]
-// CHECK-DAG: %[[UPPER:.*]] = arith.index_cast %[[ROWS]]
 // CHECK-DAG: %[[STEP:.*]] = arith.index_cast %[[STRIDE]]
+// CHECK-DAG: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENTS]]
 
-// The loop carries the output row to write next, which is also the count of
-// rows written once the loop is done.
-// CHECK: %[[COUNT:.*]] = scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]]
-// CHECK-SAME: step %[[STEP]] iter_args(%[[POS:.*]] = %{{.*}}) -> (index)
+// Both loops carry the output row to write next, which is also the count of
+// rows written once they are done: a fragment goes on writing where the one
+// before it stopped, which is what makes the fragments one run of the unit
+// rather than several.
+// CHECK: %[[TOTAL:.*]] = scf.for %[[FRAGMENT:.*]] = %{{.*}} to %[[COUNT]]
+// CHECK-SAME: step %{{.*}} iter_args(%[[CARRIED:.*]] = %{{.*}}) -> (index)
 
-// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[IN]], %{{.*}}, %[[ROW]])
+// A fragment is its own columns and its own row count, and nothing else
+// about it differs.
+// CHECK: %[[COLUMNS_SLOT:.*]] = llvm.getelementptr %[[IN]]
+// CHECK-SAME: -> !llvm.ptr, !llvm.ptr
+// CHECK: %[[COLUMNS:.*]] = llvm.load %[[COLUMNS_SLOT]] : !llvm.ptr -> !llvm.ptr
+// CHECK: %[[ROWS_SLOT:.*]] = llvm.getelementptr %[[IN_ROWS]]
+// CHECK-SAME: -> !llvm.ptr, i64
+// CHECK: %[[ROWS:.*]] = llvm.load %[[ROWS_SLOT]] : !llvm.ptr -> i64
+// CHECK: %[[UPPER:.*]] = arith.index_cast %[[ROWS]] : i64 to index
+
+// CHECK: %[[WROTE:.*]] = scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]]
+// CHECK-SAME: step %[[STEP]] iter_args(%[[POS:.*]] = %[[CARRIED]]) -> (index)
+
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[COLUMNS]], %{{.*}}, %[[ROW]])
 
 // Nothing filters, so the row is stored where the loop says, with no
 // condition around it.
@@ -45,8 +65,10 @@
 // CHECK: %[[NEXT:.*]] = arith.addi %[[POS]], %{{.*}}
 // CHECK: scf.yield %[[NEXT]]
 
-// CHECK: %[[TOTAL:.*]] = arith.index_cast %[[COUNT]] : index to i64
-// CHECK: llvm.store %[[TOTAL]], %[[WRITTEN]]
+// CHECK: scf.yield %[[WROTE]]
+
+// CHECK: %[[WRITTEN_ROWS:.*]] = arith.index_cast %[[TOTAL]] : index to i64
+// CHECK: llvm.store %[[WRITTEN_ROWS]], %[[WRITTEN]]
 
 meld.plan version "0.99.0" {
   meld.root names ["x"] {

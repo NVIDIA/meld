@@ -22,6 +22,10 @@
 
 #include "meld/Execution/ExecutionUnitABI.h"
 
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/ArrayRef.h"
+
 #include <arrow/result.h>
 #include <arrow/type_fwd.h>
 
@@ -29,9 +33,9 @@
 
 namespace mlir::meld {
 
-/// One chunk as a unit on this machine sees it: the chunk's own columns,
-/// room for the rows the unit may write, and the group table over that
-/// room when the unit groups.
+/// One launch as a unit on this machine sees it: the columns of every
+/// fragment the launch covers, room for the rows the unit may write, and
+/// the group table over that room when the unit groups.
 class CpuLaunchExecutor {
 public:
   ~CpuLaunchExecutor();
@@ -40,16 +44,21 @@ public:
   CpuLaunchExecutor(const CpuLaunchExecutor &) = delete;
   CpuLaunchExecutor &operator=(const CpuLaunchExecutor &) = delete;
 
-  /// `chunk`'s columns as a unit reads them and room for the
-  /// `outputCapacity` rows of `outputSchema` it may write, with a group
-  /// table over that room when the unit groups — in which case the room
-  /// is the table's slots rather than rows of the answer.
+  /// The columns of each of `fragments` as a unit reads them and room for
+  /// the `outputCapacity` rows of `outputSchema` it may write, with a
+  /// group table over that room when the unit groups — in which case the
+  /// room is the table's slots rather than rows of the answer.
+  ///
+  /// The room is one room and the table one table, however many fragments
+  /// there are: a unit reads them one after another and writes what it
+  /// makes of all of them in the same place, which is the whole of why
+  /// they are handed over together.
   ///
   /// Nothing is copied that does not have to be: a unit reads the buffers
   /// Arrow already has, bar the rare array that does not start at row
   /// zero.
   static arrow::Result<CpuLaunchExecutor>
-  prepareInputAndOutput(const arrow::RecordBatch &chunk,
+  prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {});
 

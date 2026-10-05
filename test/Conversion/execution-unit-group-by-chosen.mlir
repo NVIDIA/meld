@@ -7,17 +7,17 @@
 // does not answer with the count at all.
 //
 // It has to be. A unit does not work out what a measure comes to — it
-// leaves the running totals of its own chunk, which the answer's
+// leaves the running totals of its own call, which the answer's
 // measures are only the fold of — so there is nothing for a projection
-// to read until every chunk is in, by which time there are no rows to
+// to read until every call is in, by which time there are no rows to
 // run it over. What a choice can still say is which column goes where,
 // and saying it moves no value, so whoever assembles the answer says it
 // by reading the columns in the order asked for.
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: i64, %{{[^:]*}}: i64, %{{[^:]*}}: i64,
-// CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
 // CHECK-DAG: %[[FIRST:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[SECOND:.*]] = arith.constant 1 : index
@@ -35,7 +35,9 @@
 // CHECK: %[[TABLE:.*]] = llvm.load %[[AT_TABLE]]
 
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
-// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(%[[IN]], %[[FIRST]],
+// CHECK: %[[COLUMNS:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.ptr
+// CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(%[[COLUMNS]], %[[FIRST]],
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]],
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 

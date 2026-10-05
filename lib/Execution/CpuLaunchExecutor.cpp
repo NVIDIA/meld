@@ -1,4 +1,4 @@
-//===- CpuLaunchExecutor.cpp - Running compiled units on a CPU -*- C++ -*-===//
+//===- CpuLaunchExecutor.cpp - Running compiled units on a CPU --*- C++ -*-===//
 //
 // Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -71,7 +71,6 @@ SmallVector<void *> flatten(ArrayRef<ColumnBuffers> columns) {
 
 struct CpuLaunchExecutor::State {
   std::shared_ptr<arrow::Schema> outputSchema;
-  int64_t rows = 0;
 
   /// The rows there is room for, which is the table's slots when the unit
   /// groups.
@@ -84,9 +83,15 @@ struct CpuLaunchExecutor::State {
   std::vector<std::shared_ptr<arrow::Array>> inputArrays;
   std::vector<std::shared_ptr<arrow::ArrayData>> outputData;
 
-  /// What a unit is handed: two pointers per column, and the group table
-  /// after the output columns when the unit groups.
+  /// What a unit is handed: a fragment at a time, two pointers per column
+  /// of it and the rows those columns run to, and then the output columns
+  /// with the group table after them when the unit groups.
+  ///
+  /// A fragment's own pointers are held where nothing moves them, because
+  /// `inputPointers` points into them.
+  std::vector<SmallVector<void *>> fragmentColumns;
   SmallVector<void *> inputPointers;
+  SmallVector<int64_t> inputRows;
   SmallVector<void *> outputPointers;
 
   /// The table over the output buffers, its columns, and the slots it is
@@ -106,22 +111,29 @@ CpuLaunchExecutor &CpuLaunchExecutor::operator=(CpuLaunchExecutor &&) noexcept =
 CpuLaunchExecutor::~CpuLaunchExecutor() = default;
 
 arrow::Result<CpuLaunchExecutor>
-CpuLaunchExecutor::prepareInputAndOutput(const arrow::RecordBatch &chunk,
+CpuLaunchExecutor::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                                          const std::shared_ptr<arrow::Schema> &outputSchema,
                                          int64_t outputCapacity, GroupShape groups) {
   auto prepared = std::make_unique<State>();
   prepared->outputSchema = outputSchema;
-  prepared->rows = chunk.num_rows();
   prepared->capacity = outputCapacity;
   prepared->groups = groups;
 
-  SmallVector<ColumnBuffers> inputs;
-  for (int column = 0; column < chunk.num_columns(); ++column) {
-    prepared->inputArrays.push_back(chunk.column(column));
-    ARROW_ASSIGN_OR_RAISE(ColumnBuffers buffers, inputBuffers(prepared->inputArrays.back()));
-    inputs.push_back(buffers);
+  prepared->fragmentColumns.reserve(fragments.size());
+  for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
+    SmallVector<ColumnBuffers> inputs;
+    for (int column = 0; column < fragment->num_columns(); ++column) {
+      prepared->inputArrays.push_back(fragment->column(column));
+      ARROW_ASSIGN_OR_RAISE(ColumnBuffers buffers, inputBuffers(prepared->inputArrays.back()));
+      inputs.push_back(buffers);
+    }
+    prepared->fragmentColumns.push_back(flatten(inputs));
+    prepared->inputRows.push_back(fragment->num_rows());
   }
-  prepared->inputPointers = flatten(inputs);
+  // Taken after the last fragment is in, because growing the vector of them
+  // would move the arrays these point at.
+  for (SmallVector<void *> &columns : prepared->fragmentColumns)
+    prepared->inputPointers.push_back(columns.data());
 
   SmallVector<ColumnBuffers> outputs;
   for (const std::shared_ptr<arrow::Field> &field : outputSchema->fields()) {
@@ -147,7 +159,7 @@ CpuLaunchExecutor::prepareInputAndOutput(const arrow::RecordBatch &chunk,
   prepared->outputPointers = flatten(outputs);
 
   // What the columns cannot say about the table follows them, exactly as
-  // on a card. Which slots are taken is a bitmap, because a chunk has its
+  // on a card. Which slots are taken is a bitmap, because a launch has its
   // table to itself: it arrives cleared, which is an empty table.
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->claims, arrow::AllocateEmptyBitmap(outputCapacity));
@@ -162,13 +174,14 @@ CpuLaunchExecutor::prepareInputAndOutput(const arrow::RecordBatch &chunk,
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> CpuLaunchExecutor::run(ExecutionUnitFn code) {
   int64_t written = 0;
-  code(/*start=*/0, /*stride=*/1, state->rows, state->inputPointers.data(),
-       state->outputPointers.data(), &written);
+  code(/*start=*/0, /*stride=*/1, static_cast<int64_t>(state->inputRows.size()),
+       state->inputPointers.data(), state->inputRows.data(), state->outputPointers.data(),
+       &written);
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          state->capacity);
 
-  // A table is sparse by construction and the rows a chunk answers with
+  // A table is sparse by construction and the rows a launch answers with
   // have to be next to each other, so the groups are squeezed down to the
   // front of the columns. It is the same call for either target — a
   // launch's table is compacted on the host too, once it is back — and

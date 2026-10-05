@@ -30,22 +30,31 @@
 // CHECK: return %[[FIRST]], %[[STEP64]]
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%[[START:.*]]: i64, %[[STRIDE:.*]]: i64, %[[ROWS:.*]]: i64,
-// CHECK-SAME: %[[IN:.*]]: !llvm.ptr, %[[OUT:.*]]: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:.*]]: !llvm.ptr)
+// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64, %[[FRAGMENTS:[^:]*]]: i64,
+// CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[IN_ROWS:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
-// What the unit was told, as the lane running it has to read it.
+// What the unit was told, as the lane running it has to read it. Asked once,
+// above the fragments: where in the grid a lane is does not depend on which
+// of them it is reading.
 // CHECK: %[[RANGE:.*]]:2 = call @meld_thread_rows(%[[START]], %[[STRIDE]])
 
 // CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[RANGE]]#0
-// CHECK-DAG: %[[UPPER:.*]] = arith.index_cast %[[ROWS]]
 // CHECK-DAG: %[[STEP:.*]] = arith.index_cast %[[RANGE]]#1
+// CHECK-DAG: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENTS]]
 
-// The loop carries nothing: every lane shares the output, so there is no
-// running position for one of them to hold.
+// Neither loop carries anything: every lane shares the output, so there is
+// no running position for one of them to hold, and nothing for a fragment
+// to pass on to the next.
+// CHECK: scf.for %[[FRAGMENT:.*]] = %{{.*}} to %[[COUNT]] step %{{.*}} {
+
+// Every lane walks every fragment, reading its own rows of each.
+// CHECK: %[[COLUMNS:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.ptr
+// CHECK: %[[ROWS:.*]] = llvm.load %{{.*}} : !llvm.ptr -> i64
+// CHECK: %[[UPPER:.*]] = arith.index_cast %[[ROWS]] : i64 to index
 // CHECK: scf.for %[[ROW:.*]] = %[[LOWER]] to %[[UPPER]] step %[[STEP]] {
 
-// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[IN]], %{{.*}}, %[[ROW]])
+// CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[COLUMNS]], %{{.*}}, %[[ROW]])
 
 // The lane claims the row it is about to write.
 // CHECK: %[[POS:.*]] = func.call @meld_claim_row(%[[WRITTEN]])

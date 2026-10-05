@@ -53,8 +53,8 @@
 // CHECK: llvm.store %[[COUNT]], %[[AT_COUNT]] : i64, !llvm.ptr
 
 // CHECK-LABEL: func.func @meld_unit_0(
-// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[OUT:[^:]*]]: !llvm.ptr,
-// CHECK-SAME: %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
 
 // A constant is made once at the top of the unit and used from wherever it
 // is wanted, so one zero i64 serves both as what a new group's count starts
@@ -82,13 +82,17 @@
 // CHECK: %[[IDENTITIES:.*]] = llvm.alloca %[[TWO_I64]] x i64
 // CHECK: call @meld_pack_words_f64_i64(%[[IDENTITIES]], %[[ZERO_SUM]], %[[ZERO_I64]])
 
-// The loop carries nothing, unlike the one a global aggregation compiles
-// to: what has been worked out so far is in the table.
+// Neither loop carries anything, unlike the ones a global aggregation
+// compiles to: what has been worked out so far is in the table. The table
+// was found above both of them, so a key met in two fragments is one group
+// of one table rather than a group of each.
+// CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[COLUMNS:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.ptr
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
 
 // All the row's keys leave in is the one call, and what comes back is the
 // mask the runtime is handed beside them.
-// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(
+// CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(%[[COLUMNS]],
 // CHECK: %[[NULLS:.*]] = func.call @meld_pack_words_i64(%[[KEYS]], %[[KEY]])
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index

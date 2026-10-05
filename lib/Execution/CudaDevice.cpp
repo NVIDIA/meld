@@ -54,7 +54,7 @@ arrow::Status check(CUresult result, const char *what) {
 
 #define MELD_CUDA_RETURN_NOT_OK(expression, what) ARROW_RETURN_NOT_OK(check((expression), (what)))
 
-/// A device allocation, freed when it goes out of scope. A chunk's worth
+/// A device allocation, freed when it goes out of scope. A launch's worth
 /// of these are made and dropped per launch, which is the price of Arrow
 /// buffers living on the host.
 class DeviceBuffer {
@@ -124,6 +124,17 @@ struct DeviceColumn {
 /// is handed to reach them. A column with no validity bitmap contributes a
 /// null pointer, which is how a unit reads "nothing here is NULL".
 struct DeviceTable {
+  DeviceTable() = default;
+  DeviceTable(const DeviceTable &) = delete;
+  DeviceTable &operator=(const DeviceTable &) = delete;
+
+  /// Moving one is stealing its allocations, which cannot fail. Said
+  /// outright because a launch holds a table per fragment in a vector, and
+  /// a vector that cannot be sure a move is safe copies instead — which a
+  /// device allocation does not allow.
+  DeviceTable(DeviceTable &&) noexcept = default;
+  DeviceTable &operator=(DeviceTable &&) noexcept = default;
+
   std::vector<DeviceColumn> columns;
   llvm::SmallVector<CUdeviceptr> pointers;
 
@@ -145,13 +156,36 @@ struct LaunchOutputs {
   std::vector<std::shared_ptr<arrow::ArrayData>> host;
 };
 
-/// Copies a chunk's columns to the device.
-arrow::Result<DeviceTable> inputsToDevice(const arrow::RecordBatch &chunk) {
+/// Every fragment of a launch as it sits on the device, and the two arrays
+/// a unit reads them through: one pointer per fragment to that fragment's
+/// columns, and one row count per fragment beside it.
+///
+/// A unit is handed the fragments together rather than one at a time
+/// because the alternative is a launch each: a kernel to start, a set of
+/// buffers to reserve and a row of running totals to fold afterwards, for
+/// every record batch of a table, however few devices there were to spread
+/// them over.
+struct DeviceFragments {
+  /// Each fragment's columns, held because the launch reads them.
+  std::vector<DeviceTable> tables;
+
+  /// Each fragment's array of column pointers, on the device: a unit
+  /// reaches a column through two loads, so the array has to be where the
+  /// second of them can read it.
+  std::vector<DeviceBuffer> columnTables;
+
+  DeviceBuffer inputs;
+  DeviceBuffer inputRows;
+  int64_t count = 0;
+};
+
+/// Copies one fragment's columns to the device.
+arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment) {
   DeviceTable inputs;
-  for (int column = 0; column < chunk.num_columns(); ++column) {
+  for (int column = 0; column < fragment.num_columns(); ++column) {
     // Arrow's own offset is not passed on, so an array that does not start
     // at row zero is compacted first, exactly as on the CPU.
-    std::shared_ptr<arrow::Array> array = chunk.column(column);
+    std::shared_ptr<arrow::Array> array = fragment.column(column);
     if (array->offset() != 0) {
       ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
     }
@@ -174,6 +208,36 @@ arrow::Result<DeviceTable> inputsToDevice(const arrow::RecordBatch &chunk) {
     inputs.add(std::move(copied));
   }
   return inputs;
+}
+
+/// Copies every fragment of a launch to the device, along with the two
+/// arrays that say where each one's columns are and how far they run.
+arrow::Result<DeviceFragments>
+inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments) {
+  DeviceFragments copied;
+  copied.count = static_cast<int64_t>(fragments.size());
+
+  llvm::SmallVector<CUdeviceptr> columnTablePointers;
+  llvm::SmallVector<int64_t> rows;
+  for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
+    ARROW_ASSIGN_OR_RAISE(DeviceTable table, fragmentToDevice(*fragment));
+    ARROW_ASSIGN_OR_RAISE(DeviceBuffer columnTable,
+                          DeviceBuffer::copyOf(table.pointers.data(), table.pointerBytes()));
+
+    columnTablePointers.push_back(columnTable.get());
+    rows.push_back(fragment->num_rows());
+    copied.tables.push_back(std::move(table));
+    copied.columnTables.push_back(std::move(columnTable));
+  }
+
+  ARROW_ASSIGN_OR_RAISE(
+      copied.inputs,
+      DeviceBuffer::copyOf(columnTablePointers.data(),
+                           static_cast<int64_t>(columnTablePointers.size() * sizeof(CUdeviceptr))));
+  ARROW_ASSIGN_OR_RAISE(
+      copied.inputRows,
+      DeviceBuffer::copyOf(rows.data(), static_cast<int64_t>(rows.size() * sizeof(int64_t))));
+  return copied;
 }
 
 /// Reserves room for `capacity` rows of `schema` on the device and on the
@@ -262,15 +326,14 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
   return table;
 }
 
-/// Runs `function` over `rows` rows of `inputs` and answers how many rows
-/// it wrote into `outputs`.
-arrow::Result<int64_t> launch(CUfunction function, int64_t rows, const DeviceTable &inputs,
+/// Runs `function` over every fragment of `inputs` and answers how many
+/// rows it wrote into `outputs`.
+arrow::Result<int64_t> launch(CUfunction function, const DeviceFragments &inputs,
                               const DeviceTable &outputs, GpuLaunchShape shape) {
-  // The tables themselves are arrays of pointers, and a unit reads them
-  // the same way it reads anything else, so they have to be on the device
-  // too.
-  ARROW_ASSIGN_OR_RAISE(DeviceBuffer inputTable,
-                        DeviceBuffer::copyOf(inputs.pointers.data(), inputs.pointerBytes()));
+  // The output table is an array of pointers, and a unit reads it the same
+  // way it reads anything else, so it has to be on the device too. The
+  // input side is already there: its arrays were built as the fragments
+  // were copied over.
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer outputTable,
                         DeviceBuffer::copyOf(outputs.pointers.data(), outputs.pointerBytes()));
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer writtenRows, DeviceBuffer::zeroed(sizeof(int64_t)));
@@ -279,11 +342,18 @@ arrow::Result<int64_t> launch(CUfunction function, int64_t rows, const DeviceTab
   // told is the whole range: start at nothing, step by one lane.
   int64_t start = 0;
   int64_t stride = 1;
-  CUdeviceptr inputTablePointer = inputTable.get();
+  int64_t fragments = inputs.count;
+  CUdeviceptr inputTablePointer = inputs.inputs.get();
+  CUdeviceptr inputRowsPointer = inputs.inputRows.get();
   CUdeviceptr outputTablePointer = outputTable.get();
   CUdeviceptr writtenRowsPointer = writtenRows.get();
-  void *arguments[] = {
-      &start, &stride, &rows, &inputTablePointer, &outputTablePointer, &writtenRowsPointer};
+  void *arguments[] = {&start,
+                       &stride,
+                       &fragments,
+                       &inputTablePointer,
+                       &inputRowsPointer,
+                       &outputTablePointer,
+                       &writtenRowsPointer};
 
   MELD_CUDA_RETURN_NOT_OK(cuLaunchKernel(function, shape.gridSize, 1, 1, shape.blockSize, 1, 1,
                                          /*sharedMemBytes=*/0, /*stream=*/nullptr, arguments,
@@ -437,8 +507,8 @@ GpuLaunchShape GpuLaunchShape::resolve(int64_t rows) const {
 //===----------------------------------------------------------------------===//
 // State
 //
-// What a card and a chunk on it hold. Both are here, ahead of either's
-// methods, because each knows the other: a chunk is prepared by a device,
+// What a card and a launch on it hold. Both are here, ahead of either's
+// methods, because each knows the other: a launch is prepared by a device,
 // and running it reaches for the module that device loaded.
 //===----------------------------------------------------------------------===//
 
@@ -458,19 +528,18 @@ struct CudaDevice::State {
 
 struct CudaLaunchExecutor::State {
   /// The card the buffers are on, which is also where the kernel that
-  /// reads them is loaded. A chunk is prepared and run within one run of
+  /// reads them is loaded. A launch is prepared and run within one run of
   /// a plan, and the plan holds the device for all of it.
   CudaDevice *device = nullptr;
 
   std::shared_ptr<arrow::Schema> outputSchema;
-  int64_t rows = 0;
 
   /// The rows there is room for, which is the table's slots when the unit
   /// groups.
   int64_t capacity = 0;
   GroupShape groups;
 
-  DeviceTable inputs;
+  DeviceFragments inputs;
   LaunchOutputs outputs;
 
   /// The table over the output buffers, when the unit groups.
@@ -551,7 +620,7 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
 }
 
 arrow::Result<CudaLaunchExecutor>
-CudaDevice::prepareInputAndOutput(const arrow::RecordBatch &chunk,
+CudaDevice::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                                   const std::shared_ptr<arrow::Schema> &outputSchema,
                                   int64_t outputCapacity, GroupShape groups) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
@@ -559,13 +628,12 @@ CudaDevice::prepareInputAndOutput(const arrow::RecordBatch &chunk,
   auto prepared = std::make_unique<CudaLaunchExecutor::State>();
   prepared->device = this;
   prepared->outputSchema = outputSchema;
-  prepared->rows = chunk.num_rows();
   prepared->capacity = outputCapacity;
   prepared->groups = groups;
 
-  // The chunk holds both sides of the copy until its answer has been read
-  // back, which is what keeps the device memory a launch works over.
-  ARROW_ASSIGN_OR_RAISE(prepared->inputs, inputsToDevice(chunk));
+  // The launch holds both sides of the copy until its answer has been read
+  // back, which is what keeps the device memory it works over.
+  ARROW_ASSIGN_OR_RAISE(prepared->inputs, inputsToDevice(fragments));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->table, groupTableToDevice(*outputSchema, prepared->outputs,
@@ -597,7 +665,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaLaunchExecutor::run(Strin
                           "find a compiled unit");
 
   ARROW_ASSIGN_OR_RAISE(int64_t written,
-                        launch(function, state->rows, state->inputs, state->outputs.device, shape));
+                        launch(function, state->inputs, state->outputs.device, shape));
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          state->capacity);

@@ -26,36 +26,51 @@ namespace mlir::meld {
 /// An execution unit is one compiled function, fusing everything between two
 /// points where rows have to be written out. It is called as
 ///
-///     void unit(int64_t start, int64_t stride, int64_t numRows,
-///               void **inputs, void **outputs, int64_t *outputRows);
+///     void unit(int64_t start, int64_t stride,
+///               int64_t numFragments, void **inputs, const int64_t *inputRows,
+///               void **outputs, int64_t *outputRows);
 ///
-/// and runs the rows `start`, `start + stride`, ... below `numRows`.
+/// and runs, in every one of the `numFragments` fragments it is handed, the
+/// rows `start`, `start + stride`, ... below that fragment's row count.
 ///
 /// `start` and `stride` are what make one body serve both targets: a CPU
 /// thread passes its own index and the number of threads, a GPU lane passes
 /// the thread index and the grid stride. Meld generates the loop once.
 ///
-/// `inputs` and `outputs` are flat arrays of pointers, two per column, in
-/// the order the columns appear:
+/// A fragment is one record batch of an input table, and a unit is handed
+/// several because a table is rarely one: it may be backed by a file
+/// apiece, or cut into batches to be read. They go over together so that a
+/// call is not per batch — on a GPU that would be a kernel launch, a set of
+/// buffers and a row of running totals for each — and they share the output
+/// buffers and the group table of the call that reads them.
+///
+/// `inputs` has one pointer per fragment, and each points at that
+/// fragment's own columns. Those, and `outputs`, are flat arrays of
+/// pointers, two per column, in the order the columns appear:
 ///
 ///   - `[2 * i]` is the column's values buffer, laid out as Arrow lays it
 ///     out: one element per row, except a boolean column, which is a bitmap;
 ///   - `[2 * i + 1]` is the column's validity bitmap, or null when the
 ///     column's type admits no NULL.
 ///
+/// `inputRows` has one row count per fragment, in the same order, because
+/// nothing about a fragment's buffers says how far they run.
+///
 /// Arrow's array offset is not part of this: the runtime hands over buffers
 /// that start at row zero, copying the rare sliced array rather than making
 /// every generated load pay for one.
 ///
 /// A unit writes its rows from index zero of each output buffer and stores
-/// how many it wrote through `outputRows`. Output buffers hold room for
-/// `numRows` rows, which is what a unit produces when nothing filters, and
-/// they arrive zeroed so that a bitmap only ever has bits set into it.
+/// how many it wrote through `outputRows`. Output buffers hold room for as
+/// many rows as the fragments hold between them, which is what a unit
+/// produces when nothing filters, and they arrive zeroed so that a bitmap
+/// only ever has bits set into it.
 ///
 /// A unit that groups is given more room than that and uses it as a hash
 /// table, which is what `groupTableCapacity` below is about.
 struct ExecutionUnitABI {
-  /// The number of pointers a column contributes to `inputs` or `outputs`.
+  /// The number of pointers a column contributes to a fragment's columns
+  /// or to `outputs`.
   static constexpr int64_t pointersPerColumn = 2;
 
   /// The offset of a column's values buffer within those pointers.
@@ -69,8 +84,8 @@ struct ExecutionUnitABI {
   static constexpr int64_t groupTablePointerOffset = 0;
 };
 
-/// The room a grouped unit's output buffers are given over `numRows` rows:
-/// twice the rows, rounded up to a power of two.
+/// The room a grouped unit's output buffers are given over the `numRows`
+/// rows it is handed: twice the rows, rounded up to a power of two.
 ///
 /// A grouped aggregation has to keep one running total per group, and it
 /// keeps them where those totals are going anyway — in the output buffers
@@ -88,11 +103,16 @@ struct ExecutionUnitABI {
 /// and how many there are. The unit passes it back unread, because
 /// everything done with it is done in the runtime.
 ///
-/// Twice the rows is what makes the rest of it hold: a chunk cannot have
-/// more groups than rows, so the table is at most half full, a probe
-/// always finds a free slot, and the unit neither grows the table nor
-/// rehashes. Sizing it from how many groups there turn out to be is what a
-/// cardinality estimate would buy, and waits for there to be one.
+/// Twice the rows is what makes the rest of it hold: a call cannot meet
+/// more groups than it has rows, so the table is at most half full, a
+/// probe always finds a free slot, and the unit neither grows the table
+/// nor rehashes. Sizing it from how many groups there turn out to be is
+/// what a cardinality estimate would buy, and waits for there to be one.
+///
+/// The rows are every row of every fragment the call was handed, which is
+/// what one table across them costs: a table sized for a single fragment
+/// would be a table per fragment, and the groups of each left to be
+/// folded into the groups of the rest.
 ///
 /// TODO(asuhan): use a count distinct sketch (for example HyperLogLog) and
 ///               also allow retries with exponential backoff.
@@ -112,18 +132,19 @@ struct GroupShape {
 };
 
 /// The type of a compiled execution unit, as the runtime calls it.
-using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numRows, void **inputs,
-                                 void **outputs, int64_t *outputRows);
+using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numFragments, void **inputs,
+                                 const int64_t *inputRows, void **outputs, int64_t *outputRows);
 
 /// The name the lowering gives the function it generates for a root.
 inline constexpr const char *executionUnitPrefix = "meld_unit_";
 
 /// The aggregate functions a unit knows how to accumulate.
 ///
-/// A unit sees one chunk, so an aggregating one can only leave one row of
-/// running totals behind, which is what keeps the chunks independent. The
-/// runtime folds those rows into the one row the plan asked for, so both
-/// ends have to read a measure the same way; this is where they agree on it.
+/// A call sees only the fragments it was handed, so an aggregating one can
+/// only leave one row of running totals behind, which is what keeps the
+/// calls independent of each other. The runtime folds those rows into the
+/// one row the plan asked for, so both ends have to read a measure the
+/// same way; this is where they agree on it.
 enum class AggregateKind { Sum, Count, Min, Max };
 
 /// The name a Substrait function key is known by, with the signature it
@@ -152,9 +173,9 @@ inline std::optional<AggregateKind> aggregateKindOf(std::string_view name) {
 ///
 /// Almost every aggregate is a single running total that folds into
 /// itself: a sum of sums is a sum, a least of leasts is the least, so a
-/// chunk can answer for its own rows and the chunks can be folded
+/// call can answer for the rows it was handed and the calls can be folded
 /// afterwards. An average is the one that cannot — the average of two
-/// chunks' averages is not the average of their rows, in whatever order
+/// calls' averages is not the average of their rows, in whatever order
 /// they are folded — so a unit is asked for the two totals an average is
 /// the quotient of instead: the sum of the values, and the count of them
 /// in a 64-bit column written directly after it.
@@ -168,7 +189,7 @@ inline std::optional<AggregateKind> aggregateKindOf(std::string_view name) {
 ///
 /// Neither the unit nor the folding knows that pair was ever an average.
 /// The sum folds as a sum and the count as a count, which is the whole of
-/// why the chunks still combine, and the division waits until both are
+/// why the calls still combine, and the division waits until both are
 /// final — one pass over the groups where the answer is assembled, rather
 /// than anything a row pays for.
 struct MeasureFold {
