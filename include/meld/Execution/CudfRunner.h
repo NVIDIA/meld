@@ -42,7 +42,7 @@ namespace mlir::meld {
 /// table per root.
 ///
 /// Unlike the compiling backends this does not consume the module, and it
-/// takes each input table whole rather than in chunks: cuDF is given
+/// takes each input table whole rather than in fragments: cuDF is given
 /// columns and finds its own parallelism within them, so splitting them up
 /// first would only get in its way.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>

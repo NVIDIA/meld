@@ -21,9 +21,9 @@
 // narrowed once the quotient is taken, and an average that was never in
 // range of its own type until that last step comes out right.
 //
-// Every RUN line is run chunked as well, where it matters twice over: a
-// chunk leaves its own partial sum behind, and the runtime folds those,
-// so a sum narrow enough to wrap would wrap in each chunk separately.
+// Every RUN line is run chunked as well, where it matters twice over: each
+// call of the unit leaves its own partial sum behind, and the runtime folds
+// those, so a sum narrow enough to wrap would wrap in each call separately.
 
 // CHECK: mean_partkey: int32
 // CHECK: mean_discount: float

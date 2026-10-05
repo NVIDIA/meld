@@ -146,7 +146,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
     // An average is the sum just added and a count of the values that
     // went into it, which the answer divides one by the other once every
-    // chunk is in. The unit folds the two side by side and says nothing
+    // call is in. The unit folds the two side by side and says nothing
     // about their being a pair.
     Accumulator counted;
     counted.kind = AggregateKind::Count;

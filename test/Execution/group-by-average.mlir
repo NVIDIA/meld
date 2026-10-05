@@ -6,15 +6,15 @@
 // RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s
 
 // An average per group, which is where keeping the sum and the count
-// rather than the average earns its keep twice over: the groups a chunk
-// met are folded with the groups another chunk met, and a group the two
-// of them both met is folded from both. An average folds from neither.
+// rather than the average earns its keep twice over: the groups one call
+// of the unit met are folded with the groups another met, and a group the
+// two of them both met is folded from both. An average folds from neither.
 //
 // The group table holds three columns for the two measures the plan
 // names: the key, the average's sum, the average's count, and the count
 // the plan asked for. Only the key and the last of those are columns the
 // plan would recognise; the division turns the middle two into the one it
-// asked for, after the last chunk is in.
+// asked for, after the last call is in.
 //
 // The same ten rows as `group-by.mlir`, grouped the same way, by flag and
 // status.

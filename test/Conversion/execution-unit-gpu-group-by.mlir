@@ -1,7 +1,7 @@
 // RUN: meld-opt %s --meld-to-execution-unit=target=gpu | FileCheck %s
 
 // One table in memory every lane of a launch can reach, which is the same
-// table a CPU chunk builds and the same runtime call that finds a row's
+// table a CPU thread builds and the same runtime call that finds a row's
 // slot in it. What differs is the fold: a lane folding a row into a group
 // is a lane another may be halfway through folding into, so a measure is
 // folded with a single atomic on the slot rather than read, folded and

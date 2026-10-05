@@ -58,8 +58,8 @@ AggregateAnswer aggregateAnswerOf(RootOp rootOp);
 /// of what putting rows in order needs, so a `meld.sort` is not a stage of
 /// one. Neither is a `meld.fetch` above a sort: which rows the first ones
 /// are is not settled until the last of them has been ordered. Both are
-/// work over the rows a unit has already written, done once the chunks are
-/// in, and this is how a backend tells them from the pipeline below.
+/// work over the rows a unit has already written, done once every call of
+/// it is in, and this is how a backend tells them from the pipeline below.
 struct RootOrdering {
   /// The `meld.sort` and `meld.fetch` operations the root ends in,
   /// bottom-most first, which is the order they are applied in. Empty when

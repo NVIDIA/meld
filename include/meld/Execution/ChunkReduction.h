@@ -6,18 +6,26 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The rest of an aggregate, after the chunks have run. A chunk sees only
-// itself and leaves a row of running totals behind for every group it met,
-// which is what keeps the chunks independent; the rows a group was left by
-// different chunks are folded here into the one row the plan asked for.
+// The rest of an aggregate, after the units have run. A call of a unit
+// sees only the fragments it was handed and leaves a row of running totals
+// behind for every group it met, which is what keeps the calls
+// independent; the rows a group was left by different calls are folded
+// here into the one row the plan asked for.
+//
+// How much there is to fold is how many calls there were, and a unit being
+// handed every fragment of a table at once is what makes that few: a
+// single launch over the whole of a table leaves one row per group and
+// nothing to fold it with. What is left here is what the calls cannot
+// avoid — a thread apiece on the CPU, a card apiece on a machine with
+// several, a lane apiece where the aggregation does not group.
 //
 // It is also where an average becomes one: a unit is asked for the sum and
 // the count instead, because those are what fold, and the division waits
 // until the folding is done with them.
 //
-// This is the same work however the chunks were run and however many there
+// This is the same work however the calls were run and however many there
 // were, so it is here rather than beside either target: it is what makes
-// the answer the same whichever way the input was chunked.
+// the answer the same whichever way the input was split.
 //
 //===----------------------------------------------------------------------===//
 
@@ -42,21 +50,21 @@ namespace mlir::meld {
 struct Aggregation {
   bool aggregates = false;
 
-  /// How many of the columns a chunk is written in are grouping keys.
+  /// How many of the columns a call is written in are grouping keys.
   /// The measures are the columns after them. What the root answers with
   /// may be a choice among the two, which is made after this.
   unsigned keys = 0;
 
-  /// How the running totals the chunks leave behind combine, one per
+  /// How the running totals the calls leave behind combine, one per
   /// measure, in the order the measure columns appear.
   SmallVector<AggregateKind> measures;
 
   bool groups() const { return keys != 0; }
 };
 
-/// Folds the rows the chunks left behind into the one row each group is
+/// Folds the rows the calls left behind into the one row each group is
 /// owed, which is what makes the answer the same however the input was
-/// chunked. No rows at all is still an answer when there is nothing to
+/// split. No rows at all is still an answer when there is nothing to
 /// group by, and this is where it comes from: a total of nothing is NULL,
 /// a count of nothing is zero.
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
@@ -66,7 +74,7 @@ combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
 /// The average that the totals in `sums` and the counts in `counts` are
 /// of, one row at a time, as `field` holds it.
 ///
-/// This is all that is left of an average once the chunks are folded. An
+/// This is all that is left of an average once the calls are folded. An
 /// average does not fold into itself, so a unit was asked for the sum and
 /// the count instead, which do; the quotient is theirs to take, and it is
 /// taken once — a pass over the groups rather than over the rows.

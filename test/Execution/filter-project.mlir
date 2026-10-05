@@ -20,8 +20,8 @@
 // 0.07, so neither row reaches the multiplication.
 
 // The rows are checked one at a time and in order, but not as one run of
-// lines: chunking the input chunks the result, and where the chunk
-// boundaries fall is not part of the answer.
+// lines: each call of the unit answers with a piece of the result, and
+// where the boundaries between those pieces fall is not part of the answer.
 // CHECK: revenue: double
 // CHECK: 1077.273
 // CHECK: 510.548

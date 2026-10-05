@@ -93,14 +93,16 @@ cl::opt<bool> checkPlanner("check-planner",
                            cl::Hidden);
 
 cl::opt<unsigned> jobCount("jobs",
-                           cl::desc("How many of a table's chunks to run at once (0 for as "
+                           cl::desc("How many calls of a unit to run a table in on the cpu "
+                                    "target, each over a share of its fragments (0 for as "
                                     "many as the machine has cores)"),
                            cl::value_desc("n"), cl::init(0));
 
 cl::opt<int64_t>
     chunkRows("chunk-rows",
-              cl::desc("Split the input into chunks of at most this many rows, which "
-                       "is what runs in parallel (0 to take the chunks the input has)"),
+              cl::desc("Split the input into fragments of at most this many rows (0 to "
+                       "take the chunks the input has). A call reads every fragment it "
+                       "is given, so this does not decide how many calls there are"),
               cl::value_desc("n"), cl::init(0));
 
 cl::opt<Target> target(

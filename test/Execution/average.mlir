@@ -7,12 +7,12 @@
 // Averages among other measures, which is where a unit's columns stop
 // being the plan's one for one.
 //
-// An average is the one measure no chunk can answer for. It does not fold
-// into itself: were each chunk to answer with its own average, folding
-// those would need to know how many rows each stood for, and the answer
-// would come out differently for a different number of chunks. So a unit
-// is asked for the sum and the count instead, which do fold, and the
-// division happens once, after the last chunk is in.
+// An average is the one measure no call of a unit can answer for. It does
+// not fold into itself: were each call to answer with its own average,
+// folding those would need to know how many rows each stood for, and the
+// answer would come out differently for a different number of calls. So a
+// unit is asked for the sum and the count instead, which do fold, and the
+// division happens once, after the last call is in.
 //
 // That makes four measures into six columns, and not in four of the six
 // places either:

@@ -1,4 +1,4 @@
-//===- ChunkReduction.cpp - Folding what the chunks left behind -*- C++ -*-===//
+//===- ChunkReduction.cpp - Folding what the calls left behind --*- C++ -*-===//
 //
 // Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -96,7 +96,7 @@ std::optional<KeyCodec> keyCodecOf(const arrow::DataType &type) {
   }
 }
 
-/// The groups the chunks between them found: which one every row of every
+/// The groups the calls between them found: which one every row of every
 /// partial belongs to, and what the groups are.
 struct Groups {
   /// One entry per partial, holding a group number per row of it.
@@ -118,8 +118,8 @@ struct Groups {
   }
 };
 
-/// Gathers the rows the chunks left behind into the groups they belong
-/// to. A chunk answered for every group it met, so two chunks that met
+/// Gathers the rows the calls left behind into the groups they belong
+/// to. A call answered for every group it met, so two calls that met
 /// the same group each left a row for it, and the rows of a group are
 /// what is folded together below.
 arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials,
@@ -146,10 +146,10 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
   }
 
   // Ordered by the keys themselves, which is not an order anything asked
-  // for but is the same one however the input was chunked. Held the other
-  // way, by the order the chunks happened to meet the groups in, the
+  // for but is the same one however the input was split. Held the other
+  // way, by the order the calls happened to meet the groups in, the
   // answer would come out in a different order for a different number of
-  // chunks, and be the same answer only if nobody read the rows in order.
+  // calls, and be the same answer only if nobody read the rows in order.
   //
   // TODO(asuhan): replace this implementation with in-place reduction on
   //               the group buffers, it's too slow for high-cardinality.
@@ -160,9 +160,9 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
     for (int64_t row = 0; row < partial->num_rows(); ++row) {
       GroupKey key(keyColumns + maskWords);
       for (unsigned column = 0; column < keyColumns; ++column) {
-        // Beside a NULL is whatever the chunk's key column happened to
-        // hold, which is not the same thing in every chunk, so the group
-        // is told by the flag alone and the payload is put aside.
+        // Beside a NULL is whatever the partial's key column happened to
+        // hold, which is not the same thing in every one of them, so the
+        // group is told by the flag alone and the payload is put aside.
         if (partial->column(column)->IsNull(row))
           key[keyColumns + column / 64] |= uint64_t{1} << (column % 64);
         else
@@ -210,7 +210,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, uns
   return arrow::MakeArray(data);
 }
 
-/// Folds one column of the running totals the chunks left behind into the
+/// Folds one column of the running totals the calls left behind into the
 /// value each group answers with. Propagates NaN and negative zero.
 template <typename CType> CType compareNanPropagating(CType running, CType value, bool isMin) {
   if constexpr (std::is_floating_point_v<CType>) {
@@ -238,7 +238,7 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
     const auto &values =
         static_cast<const arrow::NumericArray<ArrowType> &>(*partial->column(column));
     for (int64_t row = 0; row < values.length(); ++row) {
-      // A chunk that saw no rows left a NULL behind, and a NULL is not a
+      // A call that saw no rows left a NULL behind, and a NULL is not a
       // value: it moves neither the running total nor the flag.
       if (values.IsNull(row))
         continue;

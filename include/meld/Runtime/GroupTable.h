@@ -23,14 +23,19 @@
 // total comes to — is arithmetic on a typed value, and the unit has that
 // value in a register already, so it does it there.
 //
+// A table spans every fragment the call that fills it was handed, which is
+// the point of a unit being handed several: a group met in two of them is
+// one group of one table, rather than a group of each with the two left to
+// be folded together afterwards.
+//
 // Whether a table is shared is the one thing the two kinds of machine
-// disagree about. A CPU thread has its table to itself — it runs one chunk
-// and writes only that chunk's buffers — so it takes a slot by setting a
-// bit of a bitmap, and pays nothing for company it does not have. Every
-// lane of a GPU launch reaches into the one table, so a slot there is taken
-// with a single atomic on a word of its own and its keys are published
-// behind a fence: until they are, a lane that finds the slot waits rather
-// than comparing against keys that have not landed.
+// disagree about. A CPU thread has its table to itself — it is the only
+// one reading its fragments, and it writes only its own buffers — so it
+// takes a slot by setting a bit of a bitmap, and pays nothing for company
+// it does not have. Every lane of a GPU launch reaches into the one table,
+// so a slot there is taken with a single atomic on a word of its own and
+// its keys are published behind a fence: until they are, a lane that finds
+// the slot waits rather than comparing against keys that have not landed.
 //
 //===----------------------------------------------------------------------===//
 
@@ -86,8 +91,8 @@ struct MeldGroupTable {
   /// bit pattern in a column is a value somebody might group by.
   ///
   /// How it says so is the one thing about a table that differs by side,
-  /// and it is why this is untyped. A table of its own is a bitmap, one
-  /// bit per slot. A table shared by a launch is an array of
+  /// and it is why this is untyped. A table one thread has to itself is a
+  /// bitmap, one bit per slot. A table shared by a launch is an array of
   /// `MeldSlotClaim`, one word per slot, because a slot there is taken
   /// with a single atomic and a word is the narrowest a card will compare
   /// and exchange. Either arrives cleared, which is an empty table.

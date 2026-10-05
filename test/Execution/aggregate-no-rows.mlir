@@ -8,7 +8,7 @@
 // a sum of zero and a sum of nothing are not the same answer. COUNT of no
 // rows is zero, and carries no flag.
 //
-// It holds for every chunk too, and for their combination: a NULL running
+// It holds for every call too, and for their combination: a NULL running
 // total contributes nothing to the total of totals. A table with no rows at
 // all leaves no running totals to combine, and still answers the same way.
 

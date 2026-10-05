@@ -23,10 +23,13 @@ What is there:
   projection, an aggregation, a sort and a fetch, and the expressions that go inside them —
   literals, function calls, casts, conditionals and measures;
 - a lowering that fuses a scan, its filters, its projections and an aggregation into one function
-  over rows, taking a start and a stride so that the same body serves a CPU thread and a GPU lane;
+  over rows, taking a start and a stride so that the same body serves a CPU thread and a GPU lane.
+  One call of it reads many fragments of an input table rather than one, so a table is a launch and
+  not a launch per record batch: the rows go on landing after one another and the running totals go
+  on adding up, which is what leaves nothing to reduce afterwards where one call saw everything;
 - a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
   answer, its key columns hold the group's keys and its measure columns the running totals, and
-  what a chunk answers with is the table with the free slots squeezed out. The loop says what a
+  what a call answers with is the table with the free slots squeezed out. The loop says what a
   row's keys came to and asks [lib/Runtime](./lib/Runtime) which slot they belong in, the code a
   compiled plan calls rather than carries: finding a slot does not depend on the plan, so it is not
   generated, while folding the row into it is arithmetic on a typed value and stays in the loop.
@@ -34,11 +37,12 @@ What is there:
   compiled to device PTX from that same source, and what differs there — taking a slot with an
   atomic instead of a bit — is the only thing inside it that does;
 - a JIT over MLIR's ORC-backed engine, and a runtime that hands the compiled code Arrow buffers
-  directly, runs a table's chunks in parallel and folds the running totals they leave behind — by
-  group, and ordered by the keys, so that how the input was chunked decides nothing about the
-  answer. Compiled code is kept by the text of the units it was compiled from, so a plan that
-  lowers to units already compiled in this process runs that code rather than compiling it again —
-  the machine code on a CPU, and on a GPU both the PTX and the image the driver assembles from it;
+  directly, deals a table's fragments out among the calls that are to read them, runs those in
+  parallel and folds the running totals they leave behind — by group, and ordered by the keys, so
+  that how the input was split decides nothing about the answer. Compiled code is kept by the text
+  of the units it was compiled from, so a plan that lowers to units already compiled in this
+  process runs that code rather than compiling it again — the machine code on a CPU, and on a GPU
+  both the PTX and the image the driver assembles from it;
 - ORDER BY, with every key's own ASC or DESC and NULLS FIRST or NULLS LAST, and LIMIT with its
   OFFSET. A sort needs every row before it can place one, so it is no part of a unit: the runtime
   reads the ordering off the plan and applies it to the assembled answer, with Arrow's compute
@@ -49,8 +53,11 @@ What is there:
 
 `--target` chooses, and the answer does not depend on the choice.
 
-- `cpu`, the default: Meld's own code on this machine's cores, one thread per chunk.
-- `gpu`: the same code compiled to PTX, one lane per stride. The loop body is the same; a CPU
+- `cpu`, the default: Meld's own code on this machine's cores, a thread to a share of the table's
+  fragments.
+- `gpu`: the same code compiled to PTX, one lane per stride, and every fragment a card is to read
+  in one launch of it — which fragments those are a card is told by hashing where each one came
+  from, so the same file is always read by the same card. The loop body is the same; a CPU
   thread is told which rows to run and a GPU lane works it out from where in the grid it is.
   `--gpu-block-size` and `--gpu-grid-size` shape the launch, and `--print-ptx` shows what was
   compiled without needing a GPU to look at it.
@@ -63,7 +70,7 @@ ORDER BY over those rows still answers the same on every target where it leaves 
 equal, which is what a sort can be asked to settle; where it does leave two equal, what decides
 which comes first is the order they arrived in, and that is the one thing a card does not fix. A
 grouped aggregation does answer in the same order, because the same keys hash to the same slots,
-but the table underneath is shared where the CPU's is not. A CPU thread has its chunk's table to
+but the table underneath is shared where the CPU's is not. A CPU thread has its own table to
 itself and pays nothing for company it does not have: it takes a slot by setting a bit, and folds a
 measure by reading it, folding and writing it back. Every lane of a launch reaches into the one
 table, so a slot there is taken with a single atomic and a measure folded with another. The runtime
@@ -86,9 +93,10 @@ build/bin/meld-run test/Execution/tpch-q6.mlir \
 
 A plan states the type of every column it reads, so an input file only has to supply values: CSV
 works as well as Arrow IPC, which keeps test fixtures readable. `--chunk-rows` splits the input
-into the chunks that run in parallel, and `--jobs` says how many run at once; neither changes the
-answer. `meld-opt --meld-to-execution-unit` prints the code a plan compiles to, and
-`--meld-to-execution-unit=target=gpu` the code it compiles to for a GPU.
+into fragments, and `--jobs` says how many calls of a unit the CPU target runs a table in, each
+over a share of them; neither changes the answer. `meld-opt --meld-to-execution-unit` prints the
+code a plan compiles to, and `--meld-to-execution-unit=target=gpu` the code it compiles to for a
+GPU.
 
 ## Building
 

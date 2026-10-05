@@ -91,7 +91,7 @@ public:
   /// A loop carries nothing only when a GPU lane is streaming rows out: it
   /// claims each output row as it writes it, so no position has to travel
   /// with the loop. A GPU lane that aggregates carries its running totals,
-  /// the same as a CPU chunk.
+  /// the same as a CPU thread.
   void yieldState(ValueRange state);
 
   /// A constant standing for `value`, made once per function and cached.

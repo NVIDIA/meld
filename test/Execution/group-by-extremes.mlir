@@ -58,9 +58,9 @@
 // group's quantities a NaN, which is the only group it changes.
 //
 // How the rows fall into chunks must not change the answer, and this is
-// the case that would let it: the fold a chunk does and the fold that
-// combines what chunks left are written twice, in two languages, and only
-// a NaN tells them apart.
+// the case that would let it: the fold a call of the unit does and the fold
+// that combines what the calls left are written twice, in two languages,
+// and only a NaN tells them apart.
 //
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
 // RUN:   | FileCheck %s --check-prefix=NAN

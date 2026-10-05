@@ -8,9 +8,9 @@
 // OFFSET and LIMIT with nothing ordering the rows, which is a question
 // about the order they arrived in. Here that is the order the file has
 // them, and it survives chunking: a row passes through a unit one for one,
-// so each chunk writes its rows in order and the chunks are answered in
-// order. A plan whose rows are filtered on a GPU has no such order to take
-// a window of, which is why nothing here runs there.
+// so each call writes the rows of its fragments in order and the calls are
+// answered in order. A plan whose rows are filtered on a GPU has no such
+// order to take a window of, which is why nothing here runs there.
 //
 // `lineitem.csv` as it stands, ten rows, quantity and price:
 //
@@ -21,9 +21,10 @@
 // are not there to be had — a count is the most a fetch keeps and not a
 // number of rows it promises.
 
-// A window keeps the chunks it took the rows from, so how many lists the
-// answer prints in is how the input was split. The checks below ask for the
-// rows and their order, which is what the plan asked about.
+// A window keeps the pieces it took the rows from, and a piece is what one
+// call of the unit answered with, so how many lists the answer prints in is
+// how many calls there were. The checks below ask for the rows and their
+// order, which is what the plan asked about.
 
 // CHECK: quantity: double
 // CHECK: price: double not null

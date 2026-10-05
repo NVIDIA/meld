@@ -138,7 +138,7 @@ meld.plan version "0.99.0" {
 
 // A projection above an aggregation may choose among its keys and
 // measures, and that is all. This one computes: neither the sum nor the
-// count a chunk left is the one the answer has, so there is nowhere in a
+// count a call left is the one the answer has, so there is nowhere in a
 // unit for the division to go. It belongs to a pass over the groups,
 // which the lowering does not have.
 //
@@ -263,8 +263,9 @@ meld.plan version "0.99.0" {
 // -----
 
 // HAVING is the same answer: a filter above an aggregation reads the
-// groups, and a unit has none to read — it has the running totals of one
-// chunk, which are not what any group came to until the chunks are in.
+// groups, and a unit has none to read — it has the running totals of the
+// fragments it was handed, which are not what any group came to until every
+// call is in.
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
   meld.function @sum in @arithmetic "sum:fp64"

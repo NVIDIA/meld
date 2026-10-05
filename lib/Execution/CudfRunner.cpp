@@ -502,9 +502,10 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
   else if (name == "max")
     aggregation = cudf::make_max_aggregation<cudf::reduce_aggregation>();
   // An average is a reduction here and nothing more. Meld's own units are
-  // asked for the sum and the count instead, because a unit sees one chunk
-  // and an average does not fold into itself; cuDF is handed the whole
-  // column at once, so there is nothing to fold and nothing to desugar.
+  // asked for the sum and the count instead, because a call of one sees
+  // only its own fragments and an average does not fold into itself; cuDF
+  // is handed the whole column at once, so there is nothing to fold and
+  // nothing to desugar.
   else if (name == "avg")
     aggregation = cudf::make_mean_aggregation<cudf::reduce_aggregation>();
   else
@@ -624,8 +625,8 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
                                   << outputSchema.status().message();
 
       // cuDF works on whole columns, so the table goes over whole. What
-      // Meld's own backends gain from chunking, cuDF finds inside its
-      // kernels instead.
+      // Meld's own backends gain from splitting a table into fragments,
+      // cuDF finds inside its kernels instead.
       arrow::Result<std::unique_ptr<cudf::table>> input = toCudf(*table->second);
       if (!input.ok())
         return emitError(loc) << input.status().message();

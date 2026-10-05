@@ -38,7 +38,7 @@
 
 // An average costs cuDF nothing extra either, and for the opposite reason
 // to everything else here: cuDF is handed the whole column at once, so
-// there are no chunks to fold and nothing an average has to be taken
+// there are no partials to fold and nothing an average has to be taken
 // apart into. It reduces to a mean directly, where Meld's own units are
 // asked for the sum and the count. Both arrive at the same quotient.
 //

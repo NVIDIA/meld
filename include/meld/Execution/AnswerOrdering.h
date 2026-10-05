@@ -11,9 +11,9 @@
 //
 // A sort is a pipeline breaker, and the reason is the unit itself. A unit
 // streams one row at a time and never holds two at once, which is the whole
-// of what comparing rows needs; worse, its chunks are independent, and no
-// chunk can say where its rows go among another's. So ordering waits until
-// every chunk is in and the answer's columns stand assembled, and is a pass
+// of what comparing rows needs; worse, its calls are independent, and no
+// call can say where its rows go among another's. So ordering waits until
+// every call is in and the answer's columns stand assembled, and is a pass
 // over those columns rather than over the rows.
 //
 // That is also what makes it cheap to say and cheap to do: ordering columns
@@ -94,10 +94,10 @@ FailureOr<Ordering> orderingOf(ArrayRef<Operation *> stages);
 ///
 /// The order is total up to rows no key tells apart, which keep the order
 /// they arrived in. That is more than SQL promises, and it is what makes
-/// an answer the same however the input was chunked — provided the rows
-/// arrived in the same order, which is the CPU target's chunks in order
-/// and is nothing at all on a GPU, where the lanes claim output rows as
-/// they finish.
+/// an answer the same however the input was split — provided the rows
+/// arrived in the same order, which is the CPU target's fragments in
+/// order and is nothing at all on a GPU, where the lanes claim output
+/// rows as they finish.
 arrow::Result<std::shared_ptr<arrow::Table>> applyOrdering(std::shared_ptr<arrow::Table> table,
                                                            const Ordering &ordering);
 

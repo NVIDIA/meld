@@ -107,9 +107,9 @@ MELD_RT void publishSlot(const MeldGroupTable &table, int64_t slot) {
 #else
 
 /// Takes the slot at `slot` if nothing holds it, and answers whether this
-/// thread now does. A chunk has its table to itself, so which slots are
-/// taken is a plain bitmap, read and written with no atomic anywhere near
-/// it: there is nobody to race with and nothing to publish to.
+/// thread now does. The thread has its table to itself, so which slots
+/// are taken is a plain bitmap, read and written with no atomic anywhere
+/// near it: there is nobody to race with and nothing to publish to.
 MELD_RT bool takeSlot(const MeldGroupTable &table, int64_t slot) {
   auto *claims = static_cast<uint8_t *>(table.claims);
   if (bitAt(claims, slot))
@@ -225,7 +225,7 @@ MELD_RT int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint6
                         const uint64_t *measures) {
   // Linear probing: from where the hash lands, walk on while the slots are
   // taken by other groups. The walk ends because the table has room for
-  // more slots than the chunk has rows, so some slot is always free.
+  // more slots than the call has rows, so some slot is always free.
   int64_t mask = table.slots - 1;
   for (int64_t slot = hashSlot(table, keys);; slot = (slot + 1) & mask) {
     // The slot was free and is now this thread's. Nothing else can be
