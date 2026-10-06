@@ -4,6 +4,7 @@ set(MELD_EXECUTION_SOURCES
   ChunkReduction.cpp
   CompilationPipeline.cpp
   CpuLaunchExecutor.cpp
+  FragmentCache.cpp
   JitEngine.cpp
   RunPlan.cpp
   Target.cpp)

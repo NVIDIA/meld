@@ -9,6 +9,7 @@
 #include "meld/Execution/CpuLaunchExecutor.h"
 
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/FragmentCache.h"
 #include "meld/Runtime/GroupTable.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -137,8 +138,11 @@ CpuLaunchExecutor::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordB
 
   SmallVector<ColumnBuffers> outputs;
   for (const std::shared_ptr<arrow::Field> &field : outputSchema->fields()) {
+    // Where this launch writes, which comes before anything a cache is
+    // keeping for a later query, so it takes that room if there is no
+    // other.
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
-                          allocateColumn(*field, outputCapacity));
+                          makingRoom([&] { return allocateColumn(*field, outputCapacity); }));
     outputs.push_back(outputBuffers(*data));
 
     if (groups.groups()) {
@@ -162,7 +166,8 @@ CpuLaunchExecutor::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordB
   // on a card. Which slots are taken is a bitmap, because a launch has its
   // table to itself: it arrives cleared, which is an empty table.
   if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(prepared->claims, arrow::AllocateEmptyBitmap(outputCapacity));
+    ARROW_ASSIGN_OR_RAISE(prepared->claims,
+                          makingRoom([&] { return arrow::AllocateEmptyBitmap(outputCapacity); }));
     prepared->groupTable = MeldGroupTable{
         prepared->groupColumns.data(), static_cast<int32_t>(prepared->groupColumns.size()),
         groups.keyColumns, prepared->claims->mutable_data(), outputCapacity};

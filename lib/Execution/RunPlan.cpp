@@ -17,6 +17,7 @@
 #include "meld/Execution/CudaDevice.h"
 #include "meld/Execution/CudfRunner.h"
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
 
@@ -57,40 +58,6 @@ NamedTableOp scanOf(RootOp rootOp) {
   NamedTableOp found;
   rootOp.walk([&](NamedTableOp scanOp) { found = scanOp; });
   return found;
-}
-
-/// One record batch of an input table, and where it came from.
-///
-/// A table is rarely one batch: it may be backed by a file apiece, or cut
-/// into batches to be read. The origin is what says which of those a
-/// fragment belongs to, and it is what decides where the fragment runs —
-/// today the name the table was bound by, so a table's fragments share
-/// one, and the path of the file once a table may be bound to several.
-struct Fragment {
-  std::shared_ptr<arrow::RecordBatch> rows;
-  StringRef origin;
-};
-
-/// The fragments of `table`, each of at most `cap` rows, or as the table
-/// has them when `cap` is zero, all of them from `origin`.
-///
-/// Cutting a table finer no longer costs a launch, because the fragments a
-/// device is given go over to it together, so this is only about how the
-/// rows are reached.
-arrow::Result<std::vector<Fragment>> fragmentsOf(const arrow::Table &table, StringRef origin,
-                                                 int64_t cap) {
-  std::vector<Fragment> fragments;
-  arrow::TableBatchReader reader(table);
-  if (cap > 0)
-    reader.set_chunksize(cap);
-  while (true) {
-    std::shared_ptr<arrow::RecordBatch> rows;
-    ARROW_RETURN_NOT_OK(reader.ReadNext(&rows));
-    if (!rows)
-      break;
-    fragments.push_back(Fragment{std::move(rows), origin});
-  }
-  return fragments;
 }
 
 /// The fragments of one call of a unit, and the rows they hold between
@@ -563,7 +530,8 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
     // columns of it, in different orders. The unit was compiled to read
     // the columns of this root in this root's order, so the table it is
     // given has to be that and nothing else. Nothing is copied to do it:
-    // the columns picked out are the bound table's own.
+    // the columns picked out are the bound table's own, which is also
+    // how the fragment caches recognise them across roots.
     arrow::Result<std::shared_ptr<arrow::Table>> read =
         selectColumns(*table->second, shape.inputSchema);
     if (!read.ok())
@@ -571,7 +539,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
                             << "': " << read.status().message();
 
     arrow::Result<std::vector<Fragment>> fragments =
-        fragmentsOf(**read, shape.tableName, options.chunkRows);
+        HostFragmentCache::fragmentsOf(**read, shape.tableName, options.chunkRows);
     if (!fragments.ok())
       return emitError(loc) << "could not read '" << shape.tableName
                             << "' in fragments: " << fragments.status().message();
@@ -744,6 +712,16 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   if (!isAvailable(options.target))
     return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
                                       << " target: " << unavailableBecause(options.target);
+
+  // Before anything is read, because what the caches may hold decides what
+  // this run has to copy.
+  if (options.hostFragmentCacheBytes)
+    HostFragmentCache::setBudget(*options.hostFragmentCacheBytes);
+#if MELD_ENABLE_CUDA
+  if (options.deviceFragmentCacheBytes)
+    DeviceFragmentCache::setBudget(*options.deviceFragmentCacheBytes);
+#endif
+
   // cuDF is not another way of compiling the plan but another thing to
   // run it, so it takes the plan as it stands and none of what follows
   // applies to it.

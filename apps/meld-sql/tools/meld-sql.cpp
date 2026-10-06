@@ -25,6 +25,7 @@
 
 #include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
 #include "meld/Execution/RunPlan.h"
@@ -118,6 +119,26 @@ cl::opt<unsigned> blockSize("gpu-block-size",
 cl::opt<unsigned> gridSize("gpu-grid-size",
                            cl::desc("Blocks per launch on the gpu target (0 to choose one)"),
                            cl::value_desc("n"), cl::init(0));
+
+cl::opt<int64_t>
+    fragmentCacheBytes("fragment-cache-bytes",
+                       cl::desc("Keep at most this many bytes of fragment columns in this "
+                                "machine's memory, for a later query to find rather than "
+                                "lay out again (-1 for a share of what the machine has, 0 "
+                                "to keep none)"),
+                       cl::value_desc("n"), cl::init(-1));
+
+cl::opt<int64_t>
+    gpuFragmentCacheBytes("gpu-fragment-cache-bytes",
+                          cl::desc("Keep at most this many bytes of fragment columns on each "
+                                   "GPU, for a later query to find rather than copy over "
+                                   "again (-1 for a share of what the card has free, 0 to "
+                                   "keep none)"),
+                          cl::value_desc("n"), cl::init(-1));
+
+cl::opt<bool> printFragmentCache("print-fragment-cache",
+                                 cl::desc("Report what the fragment caches were asked for and "
+                                          "are holding, after running"));
 
 /// The query to run: the one on the command line, or the contents of the
 /// file named, or what arrived on standard input.
@@ -213,6 +234,10 @@ Error run() {
   options.chunkRows = chunkRows;
   options.blockSize = blockSize;
   options.gridSize = gridSize;
+  if (fragmentCacheBytes >= 0)
+    options.hostFragmentCacheBytes = fragmentCacheBytes;
+  if (gpuFragmentCacheBytes >= 0)
+    options.deviceFragmentCacheBytes = gpuFragmentCacheBytes;
 
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
       runPlan(**module, *inputs, tables, options);
@@ -227,6 +252,10 @@ Error run() {
     if (arrow::Status status = writeTable(outputFilename, *output); !status.ok())
       return meldsql::fail("could not write " + outputFilename + ": " + status.message());
   }
+
+  // After the answer, because the answer is what was asked for.
+  if (printFragmentCache)
+    outs() << fragmentCacheReport();
   return Error::success();
 }
 

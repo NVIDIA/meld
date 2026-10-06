@@ -23,6 +23,7 @@
 #if MELD_ENABLE_CUDA
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/LruCache.h"
 
 #include "mlir/Support/LLVM.h"
 
@@ -52,13 +53,44 @@ struct GpuLaunchShape {
   int64_t lanes() const { return static_cast<int64_t>(blockSize) * gridSize; }
 };
 
+/// The fragment columns the machine's cards are holding.
+///
+/// A column a kernel reads has to be on the card, and Arrow's buffers are
+/// the host's, so getting it there is a copy over the bus. The copy is
+/// worth more than the launch that made it, since the next query to read
+/// that column finds it already there, so it is kept; this is the budget
+/// and the record of what keeping it comes to.
+///
+/// A cache per card, because an address is only an address on the card it
+/// was reserved on. It outlives any one `CudaDevice`, which lasts a run of
+/// a plan where the point of the cache is the run after; what that takes
+/// is a context held for as long as the memory is.
+class DeviceFragmentCache {
+public:
+  /// Holds at most `bytes` on each card from here on, dropping what does
+  /// not fit. The default is nine tenths of what a card has free when
+  /// Meld first opens it: a reservation that finds no room takes it back
+  /// from here a column at a time, so the figure is a ceiling on what is
+  /// kept and not room denied to a launch.
+  static void setBudget(int64_t bytes);
+
+  /// What every card is holding, added up.
+  static CacheStatistics statistics();
+
+  /// Lets go of every copy held, on every card. What a launch is reading
+  /// lives until the launch is done with it.
+  static void clear();
+};
+
 /// One launch as a kernel sees it: the columns of every fragment it covers
 /// on the card, room there for the rows a unit may write, and the group
 /// table over that room when the unit groups.
 ///
-/// Getting the fragments onto the card is a copy in and reading the answer
-/// back a copy out, because Arrow's buffers are the host's. A backend that
-/// keeps columns on the GPU between operations is what cuDF is for.
+/// The columns are the card's copies of Arrow's host buffers, taken from
+/// `DeviceFragmentCache` and copied over only where it has not got them.
+/// Reading the answer back is a copy out every time, because the answer is
+/// new. Keeping a whole pipeline's columns on the card rather than its
+/// inputs is what the cuDF backend is for.
 class CudaLaunchExecutor {
 public:
   ~CudaLaunchExecutor();

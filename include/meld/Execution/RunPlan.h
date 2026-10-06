@@ -19,6 +19,7 @@
 #include <arrow/type_fwd.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,18 @@ struct RunOptions {
   /// rows there are to get through.
   unsigned blockSize = 0;
   unsigned gridSize = 0;
+
+  /// How many bytes of fragment columns to keep in this machine's memory,
+  /// and how many on each card. Nothing leaves each cache the default it
+  /// picks for itself, a share of the memory it holds in; zero is a cache
+  /// that keeps nothing.
+  ///
+  /// The caches last as long as the process rather than as long as a run,
+  /// like the caches of compiled code, so this is a setting a run passes
+  /// on rather than one it owns: what a query says holds for the queries
+  /// after it too.
+  std::optional<int64_t> hostFragmentCacheBytes;
+  std::optional<int64_t> deviceFragmentCacheBytes;
 };
 
 /// Compiles the plans in `module` and runs them over `tables`, which are

@@ -54,9 +54,16 @@ arrow::Status check(CUresult result, const char *what) {
 
 #define MELD_CUDA_RETURN_NOT_OK(expression, what) ARROW_RETURN_NOT_OK(check((expression), (what)))
 
-/// A device allocation, freed when it goes out of scope. A launch's worth
-/// of these are made and dropped per launch, which is the price of Arrow
-/// buffers living on the host.
+/// Lets go of the column kept longest without being asked for by the card
+/// whose context is this thread's, passing over the ones a launch still
+/// holds, and says whether there was one. Defined below, with what the
+/// cards hold; declared here because a reservation that finds no room is
+/// the first thing that wants it.
+bool dropAResidentColumn();
+
+/// A device allocation, freed when it goes out of scope. The room a launch
+/// writes its answer into is made and dropped per launch; the columns it
+/// reads are the card's cache's, and outlast it.
 class DeviceBuffer {
 public:
   DeviceBuffer() = default;
@@ -74,10 +81,23 @@ public:
   }
 
   /// Room for `bytes` on the device, holding whatever was there before.
+  ///
+  /// A full card is not a card with nothing to spare: most of what fills
+  /// one is columns its cache is keeping against a query that may never
+  /// come, and this is the query that is here. So a reservation that
+  /// finds no room takes it, a column at a time, failing only once the
+  /// card is holding nothing it could give back.
+  ///
+  /// Which is not the same as holding nothing. A column a launch is
+  /// reading is not the cache's to give — dropping it frees no memory and
+  /// costs the next query the copy — so only the columns nothing is
+  /// reading count as room.
   static arrow::Result<DeviceBuffer> allocate(int64_t bytes) {
     DeviceBuffer buffer;
     int64_t reserved = reservedFor(bytes);
     CUresult allocated = cuMemAlloc(&buffer.pointer, reserved);
+    while (allocated == CUDA_ERROR_OUT_OF_MEMORY && dropAResidentColumn())
+      allocated = cuMemAlloc(&buffer.pointer, reserved);
     if (allocated == CUDA_SUCCESS)
       return buffer;
 
@@ -112,24 +132,157 @@ public:
 
   CUdeviceptr get() const { return pointer; }
 
-private:
-  /// Rounded up, and never nothing. A zero-length column is still a column
-  /// and a launch still wants a pointer for it; and a bitmap is written a
-  /// 32-bit word at a time, because that is the smallest a card will write
-  /// atomically, so the last few rows of one can reach past where their
-  /// bits end.
+  /// What `bytes` actually takes: rounded up, and never nothing. A
+  /// zero-length column is still a column and a launch still wants a
+  /// pointer for it; and a bitmap is written a 32-bit word at a time,
+  /// because that is the smallest a card will write atomically, so the
+  /// last few rows of one can reach past where their bits end.
+  ///
+  /// Said out here because a cache of these counts what was taken against
+  /// its budget rather than what was asked for.
   static int64_t reservedFor(int64_t bytes) { return (std::max<int64_t>(bytes, 1) + 7) / 8 * 8; }
 
+private:
   CUdeviceptr pointer = 0;
 };
 
-/// The buffers of one column as they sit on the device, kept alive for as
-/// long as the launch that reads them.
+/// The buffers of one column as they sit on the device.
+///
+/// Shared rather than owned outright, because an input column has two
+/// holders: the launch reading it, and the card's cache keeping it for the
+/// next one. Either may let go first, and the allocation goes when the
+/// last of them does.
 struct DeviceColumn {
-  DeviceBuffer values;
-  DeviceBuffer validity;
+  std::shared_ptr<DeviceBuffer> values;
+  std::shared_ptr<DeviceBuffer> validity;
   bool hasValidity = false;
 };
+
+struct HashHostBuffer {
+  size_t operator()(const std::shared_ptr<arrow::Buffer> &buffer) const {
+    return std::hash<const void *>()(buffer.get());
+  }
+};
+
+/// What one card is holding, by the host buffer each copy was made from.
+///
+/// The buffer is the key because it is the question: a column read again
+/// by a later query is the same buffer, and any other column is another
+/// one. It is held and not merely pointed at, since the address of a freed
+/// buffer is an address the next one may be given, and a cache that
+/// answered for that would answer with the wrong column. The price is
+/// that a column kept on the card keeps the bytes it was copied from
+/// alive too.
+///
+/// The context is retained here as well as by whatever `CudaDevice` is
+/// using the card, because the memory outlives that device: letting go of
+/// the last reference to a card's primary context frees everything
+/// reserved in it, which would leave this handing out freed addresses. It
+/// is released when the process shuts its statics down, while it can
+/// still talk to the driver.
+struct CardResidency {
+  CUdevice card = 0;
+  CUcontext context = nullptr;
+  LruCache<std::shared_ptr<arrow::Buffer>, DeviceBuffer, HashHostBuffer> columns;
+
+  CardResidency(CUdevice card, int64_t budget) : card(card), columns(budget) {}
+
+  ~CardResidency() {
+    if (!context)
+      return;
+    // The driver frees an allocation in the context it was made in, so
+    // that context has to be this thread's before any of this is dropped.
+    cuCtxSetCurrent(context);
+    columns.clear();
+    cuDevicePrimaryCtxRelease(card);
+  }
+};
+
+/// Every card's cache, and the budget to give one that has not been asked
+/// for anything yet.
+struct DeviceResidency {
+  std::mutex mutex;
+  llvm::StringMap<std::unique_ptr<CardResidency>> byCard;
+  std::optional<int64_t> budget;
+};
+
+llvm::ManagedStatic<DeviceResidency> residentColumns;
+
+/// The cache of the card `uuid` names, started if nothing has been asked
+/// of that card yet. The card's context has to be this thread's already,
+/// which is what the caller has just done.
+arrow::Result<CardResidency *> residencyOf(StringRef uuid, CUdevice card) {
+  std::lock_guard<std::mutex> held(residentColumns->mutex);
+  auto found = residentColumns->byCard.find(uuid);
+  if (found != residentColumns->byCard.end())
+    return found->second.get();
+
+  int64_t budget = 0;
+  if (residentColumns->budget) {
+    budget = *residentColumns->budget;
+  } else {
+    // Nearly all of what is free, because the figure is a ceiling and
+    // not a reservation: a launch that cannot get its buffers takes back
+    // whatever it needs of this, a column at a time. The last tenth is
+    // for everything that cannot ask — another process on the card, and
+    // the driver's own per-allocation overhead, which is in none of the
+    // sizes here.
+    size_t free = 0;
+    size_t total = 0;
+    MELD_CUDA_RETURN_NOT_OK(cuMemGetInfo(&free, &total), "ask a GPU what it has free");
+    budget = static_cast<int64_t>(free / 10 * 9);
+  }
+
+  auto started = std::make_unique<CardResidency>(card, budget);
+  MELD_CUDA_RETURN_NOT_OK(cuDevicePrimaryCtxRetain(&started->context, card),
+                          "keep a context for what a GPU holds");
+  return residentColumns->byCard.try_emplace(uuid, std::move(started)).first->second.get();
+}
+
+/// The card whose context is this thread's, or nothing when this thread is
+/// not on one. An allocation knows which context it is in rather than
+/// which card it is reserving on, which is the same thing said another
+/// way. Called with the registry's lock held.
+CardResidency *residencyHere() {
+  CUcontext current = nullptr;
+  if (cuCtxGetCurrent(&current) != CUDA_SUCCESS || !current)
+    return nullptr;
+  for (auto &card : residentColumns->byCard)
+    if (card.second->context == current)
+      return card.second.get();
+  return nullptr;
+}
+
+/// Runs `overCard` over what every card is holding, with that card's
+/// context made this thread's for the length of it and put back after.
+///
+/// The driver frees an allocation in the context it was reserved in, and
+/// what calls this is not a launch but whoever is setting a budget or
+/// clearing one, on a thread that may be busy with another card. Called
+/// with the registry's lock held.
+template <typename OverCard> void acrossCards(OverCard overCard) {
+  // Nothing to set a context for, and no driver to ask for one either,
+  // until Meld has opened a card.
+  if (residentColumns->byCard.empty())
+    return;
+
+  CUcontext previous = nullptr;
+  cuCtxGetCurrent(&previous);
+  auto restore = llvm::make_scope_exit([&] { cuCtxSetCurrent(previous); });
+
+  for (auto &card : residentColumns->byCard) {
+    cuCtxSetCurrent(card.second->context);
+    overCard(*card.second);
+  }
+}
+
+bool dropAResidentColumn() {
+  std::lock_guard<std::mutex> held(residentColumns->mutex);
+  CardResidency *card = residencyHere();
+  // The card's context is already this thread's, since it is what the
+  // reservation that wants the room was being made in.
+  return card && card->columns.dropOldest();
+}
 
 /// One table on the device: its columns, and the array of pointers a unit
 /// is handed to reach them. A column with no validity bitmap contributes a
@@ -139,10 +292,10 @@ struct DeviceTable {
   DeviceTable(const DeviceTable &) = delete;
   DeviceTable &operator=(const DeviceTable &) = delete;
 
-  /// Moving one is stealing its allocations, which cannot fail. Said
+  /// Moving one is taking over what it holds, which cannot fail. Said
   /// outright because a launch holds a table per fragment in a vector, and
-  /// a vector that cannot be sure a move is safe copies instead — which a
-  /// device allocation does not allow.
+  /// a vector that cannot be sure a move is safe copies instead — which
+  /// would hand two tables the one set of output buffers.
   DeviceTable(DeviceTable &&) noexcept = default;
   DeviceTable &operator=(DeviceTable &&) noexcept = default;
 
@@ -150,8 +303,8 @@ struct DeviceTable {
   llvm::SmallVector<CUdeviceptr> pointers;
 
   void add(DeviceColumn column) {
-    pointers.push_back(column.values.get());
-    pointers.push_back(column.hasValidity ? column.validity.get() : 0);
+    pointers.push_back(column.values->get());
+    pointers.push_back(column.hasValidity ? column.validity->get() : 0);
     columns.push_back(std::move(column));
   }
 
@@ -190,12 +343,26 @@ struct DeviceFragments {
   int64_t count = 0;
 };
 
-/// Copies one fragment's columns to the device.
-arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment) {
+/// The card's copy of `host`, taken from what it is already holding or
+/// made and left there.
+arrow::Result<std::shared_ptr<DeviceBuffer>>
+columnToDevice(CardResidency &card, const std::shared_ptr<arrow::Buffer> &host) {
+  return card.columns.lookupOrMake(host, [&]() -> arrow::Result<CacheEntry<DeviceBuffer>> {
+    ARROW_ASSIGN_OR_RAISE(DeviceBuffer copied, DeviceBuffer::copyOf(host->data(), host->size()));
+    return CacheEntry<DeviceBuffer>{std::make_shared<DeviceBuffer>(std::move(copied)),
+                                    DeviceBuffer::reservedFor(host->size())};
+  });
+}
+
+/// Puts one fragment's columns on the device, copying over whatever the
+/// card has not got.
+arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
+                                            CardResidency &card) {
   DeviceTable inputs;
   for (int column = 0; column < fragment.num_columns(); ++column) {
-    // Arrow's own offset is not passed on, so an array that does not start
-    // at row zero is compacted first, exactly as on the CPU.
+    // Arrow's own offset is not passed on. The fragments a launch is
+    // given have none, since the host cache lays out any that do; an
+    // array from anywhere else is compacted here, as on the CPU.
     std::shared_ptr<arrow::Array> array = fragment.column(column);
     if (array->offset() != 0) {
       ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
@@ -204,15 +371,17 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment) 
 
     DeviceColumn copied;
     if (data.buffers.size() > 1 && data.buffers[1]) {
-      ARROW_ASSIGN_OR_RAISE(copied.values,
-                            DeviceBuffer::copyOf(data.buffers[1]->data(), data.buffers[1]->size()));
+      ARROW_ASSIGN_OR_RAISE(copied.values, columnToDevice(card, data.buffers[1]));
     } else {
-      ARROW_ASSIGN_OR_RAISE(copied.values, DeviceBuffer::allocate(0));
+      // Nothing to copy and no buffer to find a copy by, so this one is
+      // the launch's own: a column of no values is still a column, and a
+      // launch still wants a pointer for it.
+      ARROW_ASSIGN_OR_RAISE(DeviceBuffer empty, DeviceBuffer::allocate(0));
+      copied.values = std::make_shared<DeviceBuffer>(std::move(empty));
     }
     // Arrow leaves the validity bitmap out when nothing is NULL.
     if (!data.buffers.empty() && data.buffers[0]) {
-      ARROW_ASSIGN_OR_RAISE(copied.validity,
-                            DeviceBuffer::copyOf(data.buffers[0]->data(), data.buffers[0]->size()));
+      ARROW_ASSIGN_OR_RAISE(copied.validity, columnToDevice(card, data.buffers[0]));
       copied.hasValidity = true;
     }
 
@@ -221,17 +390,17 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment) 
   return inputs;
 }
 
-/// Copies every fragment of a launch to the device, along with the two
+/// Puts every fragment of a launch on the device, along with the two
 /// arrays that say where each one's columns are and how far they run.
 arrow::Result<DeviceFragments>
-inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments) {
+inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, CardResidency &card) {
   DeviceFragments copied;
   copied.count = static_cast<int64_t>(fragments.size());
 
   llvm::SmallVector<CUdeviceptr> columnTablePointers;
   llvm::SmallVector<int64_t> rows;
   for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
-    ARROW_ASSIGN_OR_RAISE(DeviceTable table, fragmentToDevice(*fragment));
+    ARROW_ASSIGN_OR_RAISE(DeviceTable table, fragmentToDevice(*fragment, card));
     ARROW_ASSIGN_OR_RAISE(DeviceBuffer columnTable,
                           DeviceBuffer::copyOf(table.pointers.data(), table.pointerBytes()));
 
@@ -278,10 +447,14 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
       ARROW_ASSIGN_OR_RAISE(validity, arrow::AllocateEmptyBitmap(capacity));
     }
 
+    // The launch's own, and not the cache's: these are where an answer is
+    // written, and an answer is never one a card is already holding.
     DeviceColumn allocated;
-    ARROW_ASSIGN_OR_RAISE(allocated.values, DeviceBuffer::zeroed(values->size()));
+    ARROW_ASSIGN_OR_RAISE(DeviceBuffer room, DeviceBuffer::zeroed(values->size()));
+    allocated.values = std::make_shared<DeviceBuffer>(std::move(room));
     if (validity) {
-      ARROW_ASSIGN_OR_RAISE(allocated.validity, DeviceBuffer::zeroed(validity->size()));
+      ARROW_ASSIGN_OR_RAISE(DeviceBuffer bitmap, DeviceBuffer::zeroed(validity->size()));
+      allocated.validity = std::make_shared<DeviceBuffer>(std::move(bitmap));
       allocated.hasValidity = true;
     }
 
@@ -326,8 +499,8 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
                                            field->type()->ToString());
     table.widths.push_back(*bytes);
     columns.push_back(MeldColumn{
-        reinterpret_cast<void *>(column.values.get()),
-        reinterpret_cast<uint8_t *>(column.hasValidity ? column.validity.get() : 0), *bytes});
+        reinterpret_cast<void *>(column.values->get()),
+        reinterpret_cast<uint8_t *>(column.hasValidity ? column.validity->get() : 0), *bytes});
   }
 
   ARROW_ASSIGN_OR_RAISE(table.claims,
@@ -407,7 +580,7 @@ arrow::Status outputsToHost(LaunchOutputs &outputs, std::optional<int64_t> effec
                              ? valuesBytesFor(*data->type, *effectivelyWrittenRows)
                              : values.size();
     if (valueBytes > 0) {
-      MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(values.mutable_data(), device.values.get(), valueBytes),
+      MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(values.mutable_data(), device.values->get(), valueBytes),
                               "read back a column");
     }
     if (!device.hasValidity)
@@ -422,7 +595,7 @@ arrow::Status outputsToHost(LaunchOutputs &outputs, std::optional<int64_t> effec
                                 : validity.size();
     if (validityBytes > 0) {
       MELD_CUDA_RETURN_NOT_OK(
-          cuMemcpyDtoH(validity.mutable_data(), device.validity.get(), validityBytes),
+          cuMemcpyDtoH(validity.mutable_data(), device.validity->get(), validityBytes),
           "read back a column's validity");
     }
   }
@@ -569,6 +742,10 @@ struct CudaDevice::State {
   /// GPU it was carved out of. An ordinal would not: what device zero is
   /// depends on what the process was allowed to see.
   std::string uuid;
+
+  /// The columns copied onto this card, which belong to the process and
+  /// not to this device: see `DeviceFragmentCache`.
+  CardResidency *columns = nullptr;
 };
 
 struct CudaLaunchExecutor::State {
@@ -590,6 +767,37 @@ struct CudaLaunchExecutor::State {
   /// The table over the output buffers, when the unit groups.
   DeviceGroupTable table;
 };
+
+//===----------------------------------------------------------------------===//
+// DeviceFragmentCache
+//===----------------------------------------------------------------------===//
+
+void DeviceFragmentCache::setBudget(int64_t bytes) {
+  std::lock_guard<std::mutex> held(residentColumns->mutex);
+  // Remembered as well as applied, because a card Meld has not opened yet
+  // is a card this was meant for too.
+  residentColumns->budget = bytes;
+  acrossCards([&](CardResidency &card) { card.columns.setBudget(bytes); });
+}
+
+CacheStatistics DeviceFragmentCache::statistics() {
+  std::lock_guard<std::mutex> held(residentColumns->mutex);
+  CacheStatistics total;
+  for (auto &card : residentColumns->byCard) {
+    CacheStatistics one = card.second->columns.statistics();
+    total.hits += one.hits;
+    total.misses += one.misses;
+    total.evictions += one.evictions;
+    total.bytes += one.bytes;
+    total.budget += one.budget;
+  }
+  return total;
+}
+
+void DeviceFragmentCache::clear() {
+  std::lock_guard<std::mutex> held(residentColumns->mutex);
+  acrossCards([](CardResidency &card) { card.columns.clear(); });
+}
 
 //===----------------------------------------------------------------------===//
 // CudaDevice
@@ -631,6 +839,10 @@ arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open() {
   CUuuid uuid{};
   MELD_CUDA_RETURN_NOT_OK(cuDeviceGetUuid(&uuid, state->device), "ask a GPU which one it is");
   state->uuid = llvm::toHex(StringRef(uuid.bytes, sizeof(uuid.bytes)));
+
+  // By UUID, so that what this card holds is found again whichever
+  // `CudaDevice` is the one asking.
+  ARROW_ASSIGN_OR_RAISE(state->columns, residencyOf(state->uuid, state->device));
 
   return std::unique_ptr<CudaDevice>(new CudaDevice(std::move(state)));
 }
@@ -677,8 +889,10 @@ CudaDevice::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> 
   prepared->groups = groups;
 
   // The launch holds both sides of the copy until its answer has been read
-  // back, which is what keeps the device memory it works over.
-  ARROW_ASSIGN_OR_RAISE(prepared->inputs, inputsToDevice(fragments));
+  // back, which is what keeps the device memory it works over. The columns
+  // it reads it holds alongside the card's cache, so this is a copy only
+  // of what the card has not got.
+  ARROW_ASSIGN_OR_RAISE(prepared->inputs, inputsToDevice(fragments, *state->columns));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->table, groupTableToDevice(*outputSchema, prepared->outputs,

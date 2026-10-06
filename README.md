@@ -43,6 +43,20 @@ What is there:
   of the units it was compiled from, so a plan that lowers to units already compiled in this
   process runs that code rather than compiling it again — the machine code on a CPU, and on a GPU
   both the PTX and the image the driver assembles from it;
+- fragment columns kept where they were last wanted, so that a query reading rows another query
+  has already laid out in host memory, or already copied onto a card, finds them rather than making
+  them again. A column crosses the bus once instead of once a launch, and what a card holds outlives
+  the run of the plan that put it there, because the point of it is the run after. A fragment is
+  found by the Arrow buffers its rows were read out of rather than by any name, so nothing has to be
+  trusted about what a table was called or where it came from, and a buffer is held for as long as a
+  copy of it is: the address of a freed buffer is an address the next one may be given, and a cache
+  that answered for that would answer with the wrong column. Each memory holds a budget's worth —
+  a share of itself, or what `--fragment-cache-bytes` and `--gpu-fragment-cache-bytes` say — and
+  drops what it has gone longest without being asked for to stay within it. The budget is a ceiling
+  on what is kept rather than room denied to a query: an allocation that finds none takes it back
+  from the cache a column at a time, failing only once there is nothing left to take, so a card can
+  be most of a cache and still run a query that wants all of it. Nothing is dropped out from under
+  a launch; `--print-fragment-cache` says what was found and what had to be made;
 - ORDER BY, with every key's own ASC or DESC and NULLS FIRST or NULLS LAST, and LIMIT with its
   OFFSET. A sort needs every row before it can place one, so it is no part of a unit: the runtime
   reads the ordering off the plan and applies it to the assembled answer, with Arrow's compute
@@ -99,6 +113,17 @@ the plan's roots read it: each root is handed the columns it names, in the order
 target runs a table in, each over a share of them; neither changes the answer. `meld-opt
 --meld-to-execution-unit` prints the code a plan compiles to, and
 `--meld-to-execution-unit=target=gpu` the code it compiles to for a GPU.
+
+A plan with two roots over one table is two queries as far as the fragment caches are concerned,
+and `--print-fragment-cache` shows the second finding what the first left:
+
+```bash
+build/bin/meld-run test/Execution/fragment-cache.mlir --target gpu \
+  --table tpch.lineitem=test/Execution/Inputs/lineitem-returns.csv \
+  --chunk-rows 2 --print-fragment-cache
+```
+
+`--fragment-cache-bytes 0` and `--gpu-fragment-cache-bytes 0` keep nothing, and answer the same.
 
 ## Building
 
