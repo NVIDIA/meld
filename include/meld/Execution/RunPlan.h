@@ -42,6 +42,27 @@ using PlanInputs = std::vector<RootInput>;
 /// because compiling replaces the plans with the code that runs them.
 FailureOr<PlanInputs> planInputs(ModuleOp module);
 
+/// A table a plan names, and every column any of its roots reads of it.
+struct TableInput {
+  std::string tableName;
+  std::shared_ptr<arrow::Schema> schema;
+};
+
+/// What a caller has to bind: one entry per table the plan names, in the
+/// order it first names them, holding the union of the columns its roots
+/// read.
+///
+/// A table is bound once however many roots read it, so what is bound has
+/// to cover all of them rather than being any one root's own schema — and
+/// `runPlan` picks each root's columns back out of what it was given, in
+/// that root's own order. Where two roots name the same column the field
+/// admits NULL if either of them reads it as nullable; each root's own
+/// promise about NULLs is tested against the values when it reads.
+///
+/// Fails where two roots read one column of one table at different types,
+/// which no single bound table could satisfy, reporting it against `loc`.
+FailureOr<std::vector<TableInput>> tablesToBind(const PlanInputs &inputs, Location loc);
+
 /// How a plan is to be run.
 struct RunOptions {
   /// Where the execution units run.
@@ -68,11 +89,13 @@ struct RunOptions {
 };
 
 /// Compiles the plans in `module` and runs them over `tables`, which are
-/// bound by the names `inputs` reported. One table comes back per root, in
-/// the order the roots appear. `module` is consumed.
+/// bound by the names `tablesToBind` reported. One table comes back per
+/// root, in the order the roots appear. `module` is consumed.
 ///
 /// `inputs` is what `planInputs` read off this same module, which the caller
-/// has already needed in order to produce `tables` at all.
+/// has already needed in order to produce `tables` at all. A bound table
+/// may hold more columns than a root reads, and hold them in another
+/// order: each root is given the columns `inputs` says it reads.
 ///
 /// An input table is read in fragments, and the fragments are dealt out
 /// among the calls of the compiled unit that are to read them: a share

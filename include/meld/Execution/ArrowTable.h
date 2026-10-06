@@ -39,6 +39,21 @@ arrow::Result<std::shared_ptr<arrow::DataType>> toArrowType(Type fieldType);
 arrow::Result<std::shared_ptr<arrow::Schema>> toArrowSchema(RelationType relationType,
                                                             ArrayRef<StringRef> names);
 
+/// Picks the columns `schema` names out of `table`, in the order it names
+/// them, and returns them under that schema. No value moves: the columns
+/// are the ones that were there.
+///
+/// A scan names the columns it reads, which is Substrait's projection into
+/// the scan, so a table is free to hold more columns and to hold them in
+/// another order — and it has to be, because one table is bound per name
+/// however many roots read it and however differently. Types have to
+/// agree. Nullability is checked against the values rather than against
+/// the table's own schema, because a CSV reader marks every column
+/// nullable whatever the file holds: where the plan promises a column has
+/// no NULLs, the promise is what is tested.
+arrow::Result<std::shared_ptr<arrow::Table>>
+selectColumns(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema);
+
 /// Reads a table from `path`, which is Arrow IPC when it ends in `.arrow` and
 /// CSV otherwise. The file supplies values, not types: `schema` says what to
 /// read them as, so a CSV column reads as the plan says it should and an IPC

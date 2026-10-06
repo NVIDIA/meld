@@ -6,12 +6,17 @@
 
 // UNBOUND: no file bound to table 't'; pass --table t=<path>
 
-// The plan reads `a` as a type with no NULLs, and the file has one.
-// NULLS: the plan reads column 'a' as a type with no NULLs, and the file has 1 of them
+// The plan reads `a` as a type with no NULLs, and the file has one. The
+// message says what was read rather than where it came from, because the
+// same reading is done again for each root when it runs, over a table the
+// caller may have bound rather than any file; the driver's own message
+// names the file.
+// NULLS: could not read table 't' from
+// NULLS-SAME: the plan reads column 'a' as a type with no NULLs, and it has 1 of them
 
-// A file may hold more columns than the plan reads, and in another order,
+// A table may hold more columns than the plan reads, and in another order,
 // but not fewer.
-// WRONG-FILE: the plan reads a column 'a' the file does not have
+// WRONG-FILE: the plan reads a column 'a' the table does not have
 
 meld.plan version "0.99.0" {
   meld.root names ["a", "b"] {

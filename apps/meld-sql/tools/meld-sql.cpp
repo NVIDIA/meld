@@ -186,10 +186,15 @@ Error run() {
   if (failed(inputs))
     return meldsql::fail("could not read what the plan reads");
 
+  // One file is read per table however many roots read it, with every
+  // column any of them asks for: a root that reads fewer, or reads them in
+  // another order, is given its own view of the one table.
+  FailureOr<std::vector<TableInput>> bind = tablesToBind(*inputs, (*module)->getLoc());
+  if (failed(bind))
+    return meldsql::fail("the plan's roots cannot read one bound table");
+
   StringMap<std::shared_ptr<arrow::Table>> tables;
-  for (const auto &[name, schema] : *inputs) {
-    if (tables.contains(name))
-      continue;
+  for (const auto &[name, schema] : *bind) {
     const meldsql::Table *bound = catalog.find(name);
     if (!bound)
       return meldsql::fail("the plan reads '" + name + "', which no --table binds");

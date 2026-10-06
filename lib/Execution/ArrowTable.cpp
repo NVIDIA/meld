@@ -94,19 +94,8 @@ arrow::Result<std::shared_ptr<arrow::Schema>> mlir::meld::toArrowSchema(Relation
   return arrow::schema(std::move(fields));
 }
 
-namespace {
-
-/// Picks the columns `schema` names out of `table`, in the order it names
-/// them, and returns them under that schema.
-///
-/// A scan names the columns it reads, which is Substrait's projection into
-/// the scan, so a file is free to hold more columns and to hold them in
-/// another order. Types have to agree. Nullability is checked against the
-/// values rather than against the file's own schema, because a CSV reader
-/// marks every column nullable whatever the file holds: where the plan
-/// promises a column has no NULLs, the promise is what is tested.
 arrow::Result<std::shared_ptr<arrow::Table>>
-selectSchema(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema) {
+mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema) {
   arrow::ChunkedArrayVector selected;
   selected.reserve(schema->num_fields());
 
@@ -114,7 +103,7 @@ selectSchema(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &sc
     int index = table.schema()->GetFieldIndex(expected->name());
     if (index < 0)
       return arrow::Status::Invalid("the plan reads a column '", expected->name(),
-                                    "' the file does not have");
+                                    "' the table does not have");
 
     const std::shared_ptr<arrow::Field> &found = table.field(index);
     if (!found->type()->Equals(*expected->type()))
@@ -124,14 +113,16 @@ selectSchema(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &sc
     const std::shared_ptr<arrow::ChunkedArray> &column = table.column(index);
     if (!expected->nullable() && column->null_count() != 0)
       return arrow::Status::Invalid("the plan reads column '", expected->name(),
-                                    "' as a type with no NULLs, and the file has ",
-                                    column->null_count(), " of them");
+                                    "' as a type with no NULLs, and it has ", column->null_count(),
+                                    " of them");
 
     selected.push_back(column);
   }
 
   return arrow::Table::Make(schema, std::move(selected), table.num_rows());
 }
+
+namespace {
 
 /// Reads a CSV file whose columns are those of `schema`, in that order. The
 /// plan has already said what the types are, so the reader is told rather
@@ -152,7 +143,7 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
                                                       convertOptions));
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->Read());
-  return selectSchema(*table, schema);
+  return selectColumns(*table, schema);
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>>
@@ -162,7 +153,7 @@ readIpcTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ipc::RecordBatchFileReader> reader,
                         arrow::ipc::RecordBatchFileReader::Open(file));
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->ToTable());
-  return selectSchema(*table, schema);
+  return selectColumns(*table, schema);
 }
 
 } // namespace

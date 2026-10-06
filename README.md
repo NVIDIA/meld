@@ -92,11 +92,13 @@ build/bin/meld-run test/Execution/tpch-q6.mlir \
 ```
 
 A plan states the type of every column it reads, so an input file only has to supply values: CSV
-works as well as Arrow IPC, which keeps test fixtures readable. `--chunk-rows` splits the input
-into fragments, and `--jobs` says how many calls of a unit the CPU target runs a table in, each
-over a share of them; neither changes the answer. `meld-opt --meld-to-execution-unit` prints the
-code a plan compiles to, and `--meld-to-execution-unit=target=gpu` the code it compiles to for a
-GPU.
+works as well as Arrow IPC, which keeps test fixtures readable. A file may hold more columns than
+the plan reads and hold them in another order, and it is read once per `--table` however many of
+the plan's roots read it: each root is handed the columns it names, in the order it names them.
+`--chunk-rows` splits the input into fragments, and `--jobs` says how many calls of a unit the CPU
+target runs a table in, each over a share of them; neither changes the answer. `meld-opt
+--meld-to-execution-unit` prints the code a plan compiles to, and
+`--meld-to-execution-unit=target=gpu` the code it compiles to for a GPU.
 
 ## Building
 

@@ -445,6 +445,11 @@ readAnswer(const arrow::RecordBatch &rows, ArrayRef<SourceColumn> columns,
 struct RootShape {
   std::string tableName;
 
+  /// The columns the root reads of that table, in its own order. The table
+  /// is bound once for every root that names it, so this is how one root's
+  /// reading of it is taken out of what covers them all.
+  std::shared_ptr<arrow::Schema> inputSchema;
+
   /// The columns the compiled unit writes, and so the ones a launch's
   /// running totals are combined in. They are the root's own, except
   /// where an aggregation stands under it: a unit writes the keys and
@@ -471,7 +476,7 @@ struct RootShape {
   Ordering ordering;
 };
 
-FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, StringRef tableName) {
+FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input) {
   SmallVector<StringRef> names = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
   arrow::Result<std::shared_ptr<arrow::Schema>> answerSchema =
       toArrowSchema(rootOp.getRelationType(), names);
@@ -492,8 +497,9 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, String
   if (failed(ordering))
     return failure();
 
-  RootShape shape{std::string(tableName),       *answerSchema,       *answerSchema, {},
-                  std::move(unit->aggregation), std::move(*ordering)};
+  RootShape shape{input.tableName,     input.schema, *answerSchema,
+                  *answerSchema,       {},           std::move(unit->aggregation),
+                  std::move(*ordering)};
 
   // Nothing to read differently when the unit's columns are already the
   // answer's: every root that does not aggregate, and an aggregating one
@@ -529,8 +535,7 @@ FailureOr<SmallVector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     SymbolTable planSymbols(planOp);
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      FailureOr<RootShape> shape =
-          rootShapeOf(rootOp, planSymbols, inputs[shapes.size()].tableName);
+      FailureOr<RootShape> shape = rootShapeOf(rootOp, planSymbols, inputs[shapes.size()]);
       if (failed(shape))
         return failure();
       shapes.push_back(std::move(*shape));
@@ -554,8 +559,19 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
     if (table == tables.end())
       return emitError(loc) << "no table bound to '" << shape.tableName << "'";
 
+    // One table is bound per name, and two roots may read different
+    // columns of it, in different orders. The unit was compiled to read
+    // the columns of this root in this root's order, so the table it is
+    // given has to be that and nothing else. Nothing is copied to do it:
+    // the columns picked out are the bound table's own.
+    arrow::Result<std::shared_ptr<arrow::Table>> read =
+        selectColumns(*table->second, shape.inputSchema);
+    if (!read.ok())
+      return emitError(loc) << "could not read '" << shape.tableName
+                            << "': " << read.status().message();
+
     arrow::Result<std::vector<Fragment>> fragments =
-        fragmentsOf(*table->second, shape.tableName, options.chunkRows);
+        fragmentsOf(**read, shape.tableName, options.chunkRows);
     if (!fragments.ok())
       return emitError(loc) << "could not read '" << shape.tableName
                             << "' in fragments: " << fragments.status().message();
@@ -680,6 +696,45 @@ FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
     }
   }
   return inputs;
+}
+
+FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &inputs,
+                                                            Location loc) {
+  std::vector<TableInput> tableInputs;
+  llvm::StringMap<size_t> byName;
+
+  for (const RootInput &root : inputs) {
+    auto [found, isNew] = byName.try_emplace(root.tableName, tableInputs.size());
+    if (isNew) {
+      tableInputs.push_back({root.tableName, root.schema});
+      continue;
+    }
+
+    // Another root of the same table. Its columns join the ones already
+    // asked for, and a column both roots read is read once: the field is
+    // the one already there, except that a root reading it as nullable
+    // makes it nullable for the reading, whatever the other promised.
+    // Each root's own promise is tested when it reads.
+    arrow::FieldVector fields = tableInputs[found->second].schema->fields();
+    for (const std::shared_ptr<arrow::Field> &wanted : root.schema->fields()) {
+      auto same = llvm::find_if(fields, [&](const std::shared_ptr<arrow::Field> &field) {
+        return field->name() == wanted->name();
+      });
+      if (same == fields.end()) {
+        fields.push_back(wanted);
+        continue;
+      }
+      if (!(*same)->type()->Equals(*wanted->type()))
+        return emitError(loc) << "two roots read column '" << wanted->name() << "' of table '"
+                              << root.tableName << "' at different types, "
+                              << (*same)->type()->ToString() << " and "
+                              << wanted->type()->ToString();
+      if (wanted->nullable() && !(*same)->nullable())
+        *same = (*same)->WithNullable(true);
+    }
+    tableInputs[found->second].schema = arrow::schema(std::move(fields));
+  }
+  return tableInputs;
 }
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>

@@ -616,6 +616,21 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       if (table == tables.end())
         return emitError(loc) << "no table bound to '" << name << "'";
 
+      // The bound table covers every root that names it, so this root's
+      // own columns are picked out of it, in the order it reads them.
+      SmallVector<StringRef> scanned =
+          llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
+      arrow::Result<std::shared_ptr<arrow::Schema>> inputSchema =
+          toArrowSchema(scanOp.getResult().getType(), scanned);
+      if (!inputSchema.ok())
+        return scanOp.emitError() << "the table has no Arrow schema: "
+                                  << inputSchema.status().message();
+
+      arrow::Result<std::shared_ptr<arrow::Table>> read =
+          selectColumns(*table->second, *inputSchema);
+      if (!read.ok())
+        return emitError(loc) << "could not read '" << name << "': " << read.status().message();
+
       SmallVector<StringRef> resultNames =
           llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
       arrow::Result<std::shared_ptr<arrow::Schema>> outputSchema =
@@ -627,7 +642,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       // cuDF works on whole columns, so the table goes over whole. What
       // Meld's own backends gain from splitting a table into fragments,
       // cuDF finds inside its kernels instead.
-      arrow::Result<std::unique_ptr<cudf::table>> input = toCudf(*table->second);
+      arrow::Result<std::unique_ptr<cudf::table>> input = toCudf(**read);
       if (!input.ok())
         return emitError(loc) << input.status().message();
 
