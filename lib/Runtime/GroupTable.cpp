@@ -8,6 +8,10 @@
 
 #include "meld/Runtime/GroupTable.h"
 
+#if defined(__CUDA_ARCH__)
+#include <cuda/atomic>
+#endif
+
 #include <cstring>
 
 namespace {
@@ -61,6 +65,13 @@ enum : MeldSlotClaim {
 // sound, so the floor is asserted rather than assumed.
 static_assert(__CUDA_ARCH__ >= 700, "Meld's group table needs Volta or newer (sm_70)");
 
+/// One slot's claim word, for the reads and writes that have to be ordered
+/// against the keys beside them. Taking a slot goes through `atomicCAS`
+/// instead: libcu++ has no native 16-bit compare and exchange and emulates
+/// one over the 32-bit word two slots share, which is the pair of slots
+/// linear probing walks between.
+using ClaimRef = cuda::atomic_ref<MeldSlotClaim, cuda::thread_scope_device>;
+
 /// Takes the slot at `slot` if nothing holds it, and answers whether this
 /// lane now does.
 ///
@@ -70,38 +81,28 @@ static_assert(__CUDA_ARCH__ >= 700, "Meld's group table needs Volta or newer (sm
 /// comparing. What it waits for is a handful of stores that cannot fail
 /// partway.
 MELD_RT bool takeSlot(const MeldGroupTable &table, int64_t slot) {
-  auto *claim = static_cast<MeldSlotClaim *>(table.claims) + slot;
+  MeldSlotClaim *claim = static_cast<MeldSlotClaim *>(table.claims) + slot;
 
-  // One indivisible step that both takes the slot and says it is taken,
-  // so that two lanes cannot both believe they took it.
-  MeldSlotClaim held = atomicCAS(claim, slotEmpty, slotFilling);
-  __threadfence();
-  if (held == slotEmpty)
+  // One indivisible step that both takes the slot and says it is taken, so
+  // that two lanes cannot both believe they took it.
+  if (atomicCAS(claim, slotEmpty, slotFilling) == slotEmpty)
     return true;
 
-  while (held == slotFilling) {
-    // Room for the lane that holds the slot to finish.
+  // Lost it, so wait for whoever holds it to finish and acquire what they
+  // published — the keys this row is about to be compared against.
+  while (ClaimRef{*claim}.load(cuda::memory_order_acquire) == slotFilling)
     __nanosleep(32);
-
-    // Read through memory rather than out of a register: this is what a
-    // spin waits on, and a value the compiler is free to keep never
-    // changes.
-    held = *static_cast<const volatile MeldSlotClaim *>(claim);
-    __threadfence();
-  }
   return false;
 }
 
 /// Says the slot is readable, and not before everything written into it is
-/// there to be read. The ordering is the point: a lane that sees the claim
+/// there to be read. The release is the point: a lane that sees the claim
 /// sees the keys.
 MELD_RT void publishSlot(const MeldGroupTable &table, int64_t slot) {
-  auto *claim = static_cast<MeldSlotClaim *>(table.claims) + slot;
-  __threadfence();
-  // A card exchanges words of 32 bits and wider, so the release is the
-  // other half of the same compare and exchange. This lane holds the
-  // slot, so what the claim holds is known and the exchange cannot fail.
-  atomicCAS(claim, slotFilling, slotReady);
+  // Stored rather than exchanged: this lane holds the slot, so nothing
+  // else is going to write the word.
+  ClaimRef{static_cast<MeldSlotClaim *>(table.claims)[slot]}.store(slotReady,
+                                                                   cuda::memory_order_release);
 }
 
 #else
@@ -229,6 +230,7 @@ MELD_RT void fillSlot(const MeldGroupTable &table, int64_t slot, const uint64_t 
 
 /// An atomic on a word the whole launch shares, affordable only because a
 /// lane reaches it having already walked its whole probe limit for nothing.
+/// Nothing orders against it: the host reads it once the launch is over.
 MELD_RT void report(MeldStatus *status, MeldStatus code) { atomicCAS(status, meldStatusOk, code); }
 
 #else
