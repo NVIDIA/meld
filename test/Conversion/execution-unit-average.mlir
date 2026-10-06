@@ -18,7 +18,8 @@
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: i64, %{{[^:]*}}: i64, %{{[^:]*}}: i64,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
-// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr)
 
 // CHECK-DAG: %[[FIRST:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[SECOND:.*]] = arith.constant 1 : index

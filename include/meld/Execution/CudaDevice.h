@@ -23,6 +23,7 @@
 #if MELD_ENABLE_CUDA
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/LaunchAnswer.h"
 #include "meld/Execution/LruCache.h"
 
 #include "mlir/Support/LLVM.h"
@@ -100,13 +101,14 @@ public:
   CudaLaunchExecutor &operator=(const CudaLaunchExecutor &) = delete;
 
   /// Runs the kernel named `kernel` over these buffers, spread over the
-  /// card as `shape` says, and returns the rows it produced.
+  /// card as `shape` says, and returns the rows it produced, or the code
+  /// it reported instead of them.
   ///
   /// A unit that groups leaves each group wherever its keys hashed to and
   /// says nothing about how many it met, so what comes back is squeezed
   /// down to the groups there are: the room made for it was the table's
   /// slots, and the rows returned are fewer.
-  arrow::Result<std::shared_ptr<arrow::RecordBatch>> run(StringRef kernel, GpuLaunchShape shape);
+  arrow::Result<LaunchAnswer> run(StringRef kernel, GpuLaunchShape shape);
 
 private:
   friend class CudaDevice;

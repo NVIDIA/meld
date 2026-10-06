@@ -140,6 +140,9 @@ struct CompiledUnit {
   std::string kernel;
   GpuLaunchShape gpuLaunchShape;
 #endif
+
+  /// What `RunOptions::groupTableSlots` asked for, or nothing.
+  int64_t groupTableSlots = 0;
 };
 
 /// The room one launch's output buffers are given: enough rows for
@@ -155,13 +158,49 @@ struct CompiledUnit {
 /// `rows` is every row of every fragment the launch covers, which is what
 /// one set of buffers across them means: the rows go on landing after one
 /// another, and a group met in two fragments is one group of one table.
-int64_t outputCapacity(const Aggregation &aggregation, int64_t rows, int64_t lanes) {
-  int64_t capacity = aggregation.groups()     ? groupTableCapacity(rows)
-                     : aggregation.aggregates ? std::min(lanes, rows)
-                                              : rows;
+int64_t outputCapacity(const CompiledUnit &unit, int64_t rows, int64_t lanes) {
+  if (unit.aggregation.groups()) {
+    // Past the table that cannot be outgrown are slots no group can reach,
+    // however many were asked for.
+    int64_t slots = unit.groupTableSlots > 0 ? roundedGroupTableCapacity(unit.groupTableSlots)
+                                             : initialGroupTableCapacity(rows);
+    return std::min(slots, maxGroupTableCapacity(rows));
+  }
+
   // Never nothing: an aggregating unit leaves a row behind whether it saw
   // one or not, so a launch of no rows is still written to.
-  return std::max<int64_t>(capacity, 1);
+  return std::max<int64_t>(unit.aggregation.aggregates ? std::min(lanes, rows) : rows, 1);
+}
+
+/// Runs one launch over room enough for what it turns out to hold, and
+/// returns the rows it produced. `attempt` is the launch itself, given the
+/// room for its output buffers and the probe limit of the table over them.
+///
+/// The one place a reported code is read, and so the one place the policy
+/// for one lives: a group table outgrown is run again over twice the
+/// slots, up to the table that cannot be outgrown, and anything else ends
+/// the query.
+template <typename Attempt>
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+runOverRoomEnough(const CompiledUnit &unit, int64_t rows, int64_t lanes, Attempt attempt) {
+  int64_t capacity = outputCapacity(unit, rows, lanes);
+  for (;;) {
+    ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered,
+                          attempt(capacity, groupProbeLimit(capacity, rows)));
+
+    const MeldStatus *code = std::get_if<MeldStatus>(&answered);
+    if (!code)
+      return std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answered));
+    if (*code != meldStatusGroupTableFull)
+      return arrow::Status::ExecutionError("a compiled unit reported status ", *code);
+
+    // Checked rather than relied upon: the alternative is looping for ever.
+    int64_t wider = nextGroupTableCapacity(capacity, rows);
+    if (wider <= capacity)
+      return arrow::Status::ExecutionError("a group table of ", capacity,
+                                           " slots had no room for the groups of ", rows, " rows");
+    capacity = wider;
+  }
 }
 
 /// Runs a unit over one launch's fragments on this machine and returns the
@@ -169,14 +208,16 @@ int64_t outputCapacity(const Aggregation &aggregation, int64_t rows, int64_t lan
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
-  GroupShape groups{static_cast<int32_t>(unit.aggregation.keys)};
   // One thread runs the whole of a launch, so it is the one lane there is.
-  int64_t capacity = outputCapacity(unit.aggregation, launch.rows(), /*lanes=*/1);
-
-  ARROW_ASSIGN_OR_RAISE(
-      CpuLaunchExecutor prepared,
-      CpuLaunchExecutor::prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
-  return prepared.run(unit.code);
+  return runOverRoomEnough(
+      unit, launch.rows(), /*lanes=*/1,
+      [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
+        GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
+        ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared,
+                              CpuLaunchExecutor::prepareInputAndOutput(
+                                  launch.fragments, outputSchema, capacity, groups));
+        return prepared.run(unit.code);
+      });
 }
 
 #if MELD_ENABLE_CUDA
@@ -187,17 +228,20 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
-  GroupShape groups{static_cast<int32_t>(unit.aggregation.keys)};
   // Enough lanes for the rows of every fragment, because one launch runs
   // all of them.
   int64_t rows = launch.rows();
   GpuLaunchShape shape = unit.gpuLaunchShape.resolve(rows);
-  int64_t capacity = outputCapacity(unit.aggregation, rows, shape.lanes());
 
-  ARROW_ASSIGN_OR_RAISE(
-      CudaLaunchExecutor prepared,
-      unit.device->prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
-  return prepared.run(unit.kernel, shape);
+  return runOverRoomEnough(
+      unit, rows, shape.lanes(),
+      [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
+        GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
+        ARROW_ASSIGN_OR_RAISE(
+            CudaLaunchExecutor prepared,
+            unit.device->prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
+        return prepared.run(unit.kernel, shape);
+      });
 }
 #endif
 
@@ -254,9 +298,10 @@ struct CompiledPlan {
 /// The `index`th unit of `plan`, wherever the plan was compiled to run
 /// it, or nothing when the plan has no such unit.
 FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
-                                       const Aggregation &aggregation) {
+                                       const Aggregation &aggregation, const RunOptions &options) {
   CompiledUnit unit;
   unit.aggregation = aggregation;
+  unit.groupTableSlots = options.groupTableSlots;
 
 #if MELD_ENABLE_CUDA
   if (plan.gpuDevice) {
@@ -518,7 +563,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
   Location loc = module.getLoc();
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
-    FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation);
+    FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
 

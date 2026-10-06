@@ -509,8 +509,11 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
   ARROW_ASSIGN_OR_RAISE(table.columns, DeviceBuffer::copyOf(columns.data(), columnBytes));
 
   MeldGroupTable described{reinterpret_cast<const MeldColumn *>(table.columns.get()),
-                           static_cast<int32_t>(columns.size()), groups.keyColumns,
-                           reinterpret_cast<void *>(table.claims.get()), slots};
+                           static_cast<int32_t>(columns.size()),
+                           groups.keyColumns,
+                           reinterpret_cast<void *>(table.claims.get()),
+                           slots,
+                           groups.probeSlots(slots)};
   ARROW_ASSIGN_OR_RAISE(table.descriptor, DeviceBuffer::copyOf(&described, sizeof(described)));
 
   // What the columns cannot say about the table follows them, exactly as
@@ -519,10 +522,16 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
   return table;
 }
 
-/// Runs `function` over every fragment of `inputs` and answers how many
-/// rows it wrote into `outputs`.
-arrow::Result<int64_t> launch(CUfunction function, const DeviceFragments &inputs,
-                              const DeviceTable &outputs, GpuLaunchShape shape) {
+/// The two words a kernel answers with besides the buffers it filled in.
+struct KernelAnswer {
+  int64_t written = 0;
+  MeldStatus status = meldStatusOk;
+};
+
+/// Runs `function` over every fragment of `inputs`, writing into
+/// `outputs`.
+arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &inputs,
+                                   const DeviceTable &outputs, GpuLaunchShape shape) {
   // The output table is an array of pointers, and a unit reads it the same
   // way it reads anything else, so it has to be on the device too. The
   // input side is already there: its arrays were built as the fragments
@@ -530,6 +539,9 @@ arrow::Result<int64_t> launch(CUfunction function, const DeviceFragments &inputs
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer outputTable,
                         DeviceBuffer::copyOf(outputs.pointers.data(), outputs.pointerBytes()));
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer writtenRows, DeviceBuffer::zeroed(sizeof(int64_t)));
+
+  // Cleared, which is the launch having nothing to report.
+  ARROW_ASSIGN_OR_RAISE(DeviceBuffer status, DeviceBuffer::zeroed(sizeof(MeldStatus)));
 
   // The lanes work out their own rows from here, so what the kernel is
   // told is the whole range: start at nothing, step by one lane.
@@ -540,13 +552,15 @@ arrow::Result<int64_t> launch(CUfunction function, const DeviceFragments &inputs
   CUdeviceptr inputRowsPointer = inputs.inputRows.get();
   CUdeviceptr outputTablePointer = outputTable.get();
   CUdeviceptr writtenRowsPointer = writtenRows.get();
+  CUdeviceptr statusPointer = status.get();
   void *arguments[] = {&start,
                        &stride,
                        &fragments,
                        &inputTablePointer,
                        &inputRowsPointer,
                        &outputTablePointer,
-                       &writtenRowsPointer};
+                       &writtenRowsPointer,
+                       &statusPointer};
 
   MELD_CUDA_RETURN_NOT_OK(cuLaunchKernel(function, shape.gridSize, 1, 1, shape.blockSize, 1, 1,
                                          /*sharedMemBytes=*/0, /*stream=*/nullptr, arguments,
@@ -554,10 +568,12 @@ arrow::Result<int64_t> launch(CUfunction function, const DeviceFragments &inputs
                           "launch a compiled unit");
   MELD_CUDA_RETURN_NOT_OK(cuCtxSynchronize(), "finish a launch");
 
-  int64_t written = 0;
-  MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(&written, writtenRows.get(), sizeof(written)),
+  KernelAnswer answer;
+  MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(&answer.written, writtenRows.get(), sizeof(answer.written)),
                           "read back how many rows were written");
-  return written;
+  MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(&answer.status, status.get(), sizeof(answer.status)),
+                          "read back what a launch reported");
+  return answer;
 }
 
 /// Copies the results back: the first `rows` rows of every column, or all
@@ -631,8 +647,9 @@ arrow::Result<int64_t> compactGroups(LaunchOutputs &outputs, const DeviceGroupTa
                                  width});
   }
 
+  // A probe limit is for filling a table in, which is over.
   return compactGroupTable({columns.data(), static_cast<int32_t>(columns.size()), groups.keyColumns,
-                            claimed.data(), table.slots});
+                            claimed.data(), table.slots, /*probeLimit=*/0});
 }
 
 /// Makes Arrow arrays of the first `rows` rows of what came back.
@@ -914,8 +931,7 @@ CudaLaunchExecutor &CudaLaunchExecutor::operator=(CudaLaunchExecutor &&) noexcep
 
 CudaLaunchExecutor::~CudaLaunchExecutor() = default;
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaLaunchExecutor::run(StringRef kernel,
-                                                                           GpuLaunchShape shape) {
+arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchShape shape) {
   const CudaDevice::State &card = *state->device->state;
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(card.context), "use a context");
 
@@ -923,11 +939,16 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaLaunchExecutor::run(Strin
   MELD_CUDA_RETURN_NOT_OK(cuModuleGetFunction(&function, card.module, kernel.str().c_str()),
                           "find a compiled unit");
 
-  ARROW_ASSIGN_OR_RAISE(int64_t written,
+  ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
                         launch(function, state->inputs, state->outputs.device, shape));
+  int64_t written = answer.written;
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          state->capacity);
+
+  // Asked before the copy back, so a discarded launch does not pay for it.
+  if (answer.status != meldStatusOk)
+    return LaunchAnswer{answer.status};
 
   // A unit that groups says nothing about how many rows it wrote, and
   // where they are is what the claims answer once they are back here, so
@@ -945,7 +966,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> CudaLaunchExecutor::run(Strin
     ARROW_ASSIGN_OR_RAISE(written, compactGroups(state->outputs, state->table, state->groups));
   }
 
-  return toRecordBatch(state->outputs, written, state->outputSchema);
+  return LaunchAnswer{toRecordBatch(state->outputs, written, state->outputSchema)};
 }
 
 #endif // MELD_ENABLE_CUDA

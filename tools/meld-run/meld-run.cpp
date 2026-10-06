@@ -85,6 +85,12 @@ cl::opt<unsigned> gridSize("gpu-grid-size",
                            cl::value_desc("n"), cl::init(0));
 
 cl::opt<int64_t>
+    groupTableSlots("group-table-slots",
+                    cl::desc("Start a grouped unit's hash table at this many slots, rounded "
+                             "up to a power of two (0 to guess from the rows)"),
+                    cl::value_desc("n"), cl::init(0));
+
+cl::opt<int64_t>
     fragmentCacheBytes("fragment-cache-bytes",
                        cl::desc("Keep at most this many bytes of fragment columns in this "
                                 "machine's memory, for a later query to find rather than "
@@ -207,6 +213,7 @@ int main(int argc, char **argv) {
   options.chunkRows = chunkRows;
   options.blockSize = blockSize;
   options.gridSize = gridSize;
+  options.groupTableSlots = groupTableSlots;
   if (fragmentCacheBytes >= 0)
     options.hostFragmentCacheBytes = fragmentCacheBytes;
   if (gpuFragmentCacheBytes >= 0)

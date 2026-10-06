@@ -70,7 +70,7 @@
 // CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[FZERO]] : f64
 // CHECK: llvm.atomicrmw fadd %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, f64
 
-// CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
+// CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // CHECK-LABEL: func.func @meld_unit_0(
 
@@ -84,6 +84,12 @@
 // CHECK-DAG: %[[LINES:.*]] = arith.constant 5 : index
 
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(
+
+// A table full of other groups has no slot for this row, and says so with
+// a slot that is no slot: every fold of the row is skipped, the same as on
+// the CPU, because nothing of a launch that outgrew its table is kept.
+// CHECK: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %{{.*}} : i64
+// CHECK: scf.if %[[HAS_SLOT]] {
 // CHECK: %[[GROUP:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
 // One call a measure, all of them into the slot the row's keys came to. A

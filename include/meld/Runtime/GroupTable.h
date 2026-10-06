@@ -42,6 +42,8 @@
 #ifndef MELD_RUNTIME_GROUPTABLE_H
 #define MELD_RUNTIME_GROUPTABLE_H
 
+#include "meld/Runtime/Status.h"
+
 #include <cstdint>
 
 /// Marks a function the runtime is compiled twice over, once for each kind
@@ -100,6 +102,11 @@ struct MeldGroupTable {
 
   /// How many slots there are, always a power of two.
   int64_t slots;
+
+  /// How many slots a probe may look at before giving up. Bounded because
+  /// every lane probes at once, and being sure a table has no room left
+  /// would cost a walk of all of it per lane in flight.
+  int64_t probeLimit;
 };
 
 namespace mlir::meld {
@@ -122,6 +129,10 @@ int64_t compactGroupTable(const MeldGroupTable &table);
 /// handed over as a word of bits, and this is how many fit.
 inline constexpr int32_t meldMaxGroupKeys = 64;
 
+/// What `meld_group_slot` answers when the table had no room. Negative, so
+/// that generated code tells it from a slot by the sign.
+inline constexpr int64_t meldNoGroupSlot = -1;
+
 extern "C" {
 
 /// The slot holding the group `keyWords` names, claiming a free one for it
@@ -130,6 +141,9 @@ extern "C" {
 /// in the order the columns come in, with their validity bits left clear:
 /// a measure that goes on to see no value at all is NULL, whatever it was
 /// started at.
+///
+/// Or `meldNoGroupSlot` where the table had no room, having put
+/// `meldStatusGroupTableFull` in `status` for the host to find.
 ///
 /// Starting them is the runtime's rather than the unit's because it has to
 /// happen while the slot is still the claimer's alone. What to start them
@@ -142,8 +156,9 @@ extern "C" {
 /// arrive, so two keys that are to count as one value have to arrive
 /// spelled the same way — which is what the unit canonicalising a float
 /// key is for.
-MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
-                                uint64_t keyNulls, const uint64_t *measureWords);
+MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
+                                const uint64_t *keyWords, uint64_t keyNulls,
+                                const uint64_t *measureWords);
 
 /// The claims a launch left, written into `bits` as the host says which
 /// slots hold a group: one bit per slot in place of the word per slot a

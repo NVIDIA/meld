@@ -221,13 +221,36 @@ MELD_RT void fillSlot(const MeldGroupTable &table, int64_t slot, const uint64_t 
     writeWord(table.columns[column], slot, measures[column - table.keyCount]);
 }
 
-MELD_RT int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint64_t nulls,
-                        const uint64_t *measures) {
+//===----------------------------------------------------------------------===//
+// Reporting
+//===----------------------------------------------------------------------===//
+
+#if defined(__CUDA_ARCH__)
+
+/// An atomic on a word the whole launch shares, affordable only because a
+/// lane reaches it having already walked its whole probe limit for nothing.
+MELD_RT void report(MeldStatus *status, MeldStatus code) { atomicCAS(status, meldStatusOk, code); }
+
+#else
+
+MELD_RT void report(MeldStatus *status, MeldStatus code) {
+  if (*status == meldStatusOk)
+    *status = code;
+}
+
+#endif
+
+//===----------------------------------------------------------------------===//
+// Finding a row's slot
+//===----------------------------------------------------------------------===//
+
+MELD_RT int64_t slotFor(const MeldGroupTable &table, MeldStatus *status, const uint64_t *keys,
+                        uint64_t nulls, const uint64_t *measures) {
   // Linear probing: from where the hash lands, walk on while the slots are
-  // taken by other groups. The walk ends because the table has room for
-  // more slots than the call has rows, so some slot is always free.
+  // taken by other groups.
   int64_t mask = table.slots - 1;
-  for (int64_t slot = hashSlot(table, keys);; slot = (slot + 1) & mask) {
+  int64_t slot = hashSlot(table, keys);
+  for (int64_t step = 0; step < table.probeLimit; ++step, slot = (slot + 1) & mask) {
     // The slot was free and is now this thread's. Nothing else can be
     // looking at its keys, because nothing else will believe there are
     // any until the slot is published.
@@ -240,6 +263,9 @@ MELD_RT int64_t slotFor(const MeldGroupTable &table, const uint64_t *keys, uint6
     if (keysMatch(table, slot, keys, nulls))
       return slot;
   }
+
+  report(status, meldStatusGroupTableFull);
+  return meldNoGroupSlot;
 }
 
 } // namespace
@@ -277,8 +303,9 @@ int64_t compactGroupTable(const MeldGroupTable &table) {
 // What the generated code calls
 //===----------------------------------------------------------------------===//
 
-MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *keyWords,
-                                uint64_t keyNulls, const uint64_t *measureWords) {
+MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
+                                const uint64_t *keyWords, uint64_t keyNulls,
+                                const uint64_t *measureWords) {
   // Beside a NULL is whatever the row happened to hold, which is not the
   // same thing beside every NULL, so the word is dropped and the flag
   // alone tells the group. It shares a word with a zero key, which costs a
@@ -287,7 +314,7 @@ MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, const uint64_t *key
   for (int32_t key = 0; key < table->keyCount; ++key)
     keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
 
-  return slotFor(*table, keys, keyNulls, measureWords);
+  return slotFor(*table, status, keys, keyNulls, measureWords);
 }
 
 void meld_group_claims_from_launch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots) {

@@ -15,6 +15,8 @@
 #ifndef MELD_EXECUTION_EXECUTIONUNITABI_H
 #define MELD_EXECUTION_EXECUTIONUNITABI_H
 
+#include "meld/Runtime/Status.h"
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -28,7 +30,7 @@ namespace mlir::meld {
 ///
 ///     void unit(int64_t start, int64_t stride,
 ///               int64_t numFragments, void **inputs, const int64_t *inputRows,
-///               void **outputs, int64_t *outputRows);
+///               void **outputs, int64_t *outputRows, MeldStatus *status);
 ///
 /// and runs, in every one of the `numFragments` fragments it is handed, the
 /// rows `start`, `start + stride`, ... below that fragment's row count.
@@ -66,8 +68,11 @@ namespace mlir::meld {
 /// produces when nothing filters, and they arrive zeroed so that a bitmap
 /// only ever has bits set into it.
 ///
-/// A unit that groups is given more room than that and uses it as a hash
-/// table, which is what `groupTableCapacity` below is about.
+/// A unit that groups is given room for a hash table instead, which is
+/// what `initialGroupTableCapacity` below is about.
+///
+/// `status` arrives at `meldStatusOk` and is how a unit reports; see
+/// `Runtime/Status.h`.
 struct ExecutionUnitABI {
   /// The number of pointers a column contributes to a fragment's columns
   /// or to `outputs`.
@@ -85,7 +90,7 @@ struct ExecutionUnitABI {
 };
 
 /// The room a grouped unit's output buffers are given over the `numRows`
-/// rows it is handed: twice the rows, rounded up to a power of two.
+/// rows it is handed, which the functions below work out between them.
 ///
 /// A grouped aggregation has to keep one running total per group, and it
 /// keeps them where those totals are going anyway — in the output buffers
@@ -94,8 +99,8 @@ struct ExecutionUnitABI {
 /// running totals the measure columns, so nothing has to be copied from
 /// one place to another, and a measure needs no separate flag saying
 /// whether it has seen a row, because its validity bit already says so.
-/// The unit finishes by moving the slots it used down to the front, and
-/// answers with how many there were.
+/// Whoever ran the unit finishes by moving the slots it used down to the
+/// front, and that is how many rows there were.
 ///
 /// One pointer follows the columns in `outputs`: a `MeldGroupTable`, which
 /// says what the runtime needs to know to find a group in those buffers —
@@ -103,22 +108,60 @@ struct ExecutionUnitABI {
 /// and how many there are. The unit passes it back unread, because
 /// everything done with it is done in the runtime.
 ///
-/// Twice the rows is what makes the rest of it hold: a call cannot meet
-/// more groups than it has rows, so the table is at most half full, a
-/// probe always finds a free slot, and the unit neither grows the table
-/// nor rehashes. Sizing it from how many groups there turn out to be is
-/// what a cardinality estimate would buy, and waits for there to be one.
-///
 /// The rows are every row of every fragment the call was handed, which is
 /// what one table across them costs: a table sized for a single fragment
 /// would be a table per fragment, and the groups of each left to be
 /// folded into the groups of the rest.
 ///
-/// TODO(asuhan): use a count distinct sketch (for example HyperLogLog) and
-///               also allow retries with exponential backoff.
-inline int64_t groupTableCapacity(int64_t numRows) {
-  return static_cast<int64_t>(
-      std::bit_ceil(static_cast<uint64_t>(std::max<int64_t>(numRows, 1)) * 2));
+/// TODO(asuhan): guess from a count distinct sketch (for example
+///               HyperLogLog) rather than from the rows alone.
+
+/// `slots` rounded up to a power of two, and never nothing. A power of
+/// two, because the slot a hash lands in is its low bits.
+inline int64_t roundedGroupTableCapacity(int64_t slots) {
+  return static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(std::max<int64_t>(slots, 1))));
+}
+
+/// The most slots a table over `numRows` rows is ever given: twice the
+/// rows, rounded up.
+///
+/// A call meets no more groups than it has rows, so a table this size is
+/// at most half full however distinct the keys turn out to be.
+inline int64_t maxGroupTableCapacity(int64_t numRows) {
+  return roundedGroupTableCapacity(std::max<int64_t>(numRows, 1) * 2);
+}
+
+/// The slots a table over `numRows` rows is given to start with: a tenth
+/// of the rows, with a floor under it, and never more than the table that
+/// cannot be outgrown.
+///
+/// Low on purpose: a slot is a row of the answer in every column, so
+/// sizing for every row being its own group spends twice the input per
+/// launch — on a card, memory the next query's columns would have been in.
+inline int64_t initialGroupTableCapacity(int64_t numRows) {
+  // Below this a table is not worth shrinking.
+  constexpr int64_t smallestTable = 4096;
+
+  return std::min(roundedGroupTableCapacity(std::max(numRows / 10, smallestTable)),
+                  maxGroupTableCapacity(numRows));
+}
+
+/// The slots to try after a table of `slots` over `numRows` rows turned
+/// out too small: twice as many, up to the table that cannot be outgrown.
+inline int64_t nextGroupTableCapacity(int64_t slots, int64_t numRows) {
+  return std::min(roundedGroupTableCapacity(slots * 2), maxGroupTableCapacity(numRows));
+}
+
+/// What `MeldGroupTable::probeLimit` is given for a table of `slots` slots
+/// over `numRows` rows. Far enough that linear probing only walks it out
+/// on a table that is nearly full.
+inline int64_t groupProbeLimit(int64_t slots, int64_t numRows) {
+  constexpr int64_t probeSlots = 256;
+
+  // Nowhere to retry to, so the walk runs to the end where a slot is free.
+  if (slots >= maxGroupTableCapacity(numRows))
+    return slots;
+  return std::min<int64_t>(slots, probeSlots);
 }
 
 /// How a unit that groups reads its output buffers: the first
@@ -128,12 +171,21 @@ inline int64_t groupTableCapacity(int64_t numRows) {
 struct GroupShape {
   int32_t keyColumns = 0;
 
+  /// How far a probe may walk, or nothing to let it walk the whole table.
+  int64_t probeLimit = 0;
+
   bool groups() const { return keyColumns != 0; }
+
+  /// What that comes to in a table of `slots` slots.
+  int64_t probeSlots(int64_t slots) const {
+    return probeLimit > 0 ? std::min(probeLimit, slots) : slots;
+  }
 };
 
 /// The type of a compiled execution unit, as the runtime calls it.
 using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numFragments, void **inputs,
-                                 const int64_t *inputRows, void **outputs, int64_t *outputRows);
+                                 const int64_t *inputRows, void **outputs, int64_t *outputRows,
+                                 MeldStatus *status);
 
 /// The name the lowering gives the function it generates for a root.
 inline constexpr const char *executionUnitPrefix = "meld_unit_";

@@ -44,7 +44,7 @@ public:
   /// Reads the output buffers as the table the groups go in, and lays out
   /// what every row's claim on a slot needs. Nothing below runs until this
   /// has, and only a plan that groups calls it at all.
-  void prepare(Value outputTable, ArrayRef<Type> outputFieldTypes);
+  void prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, Value status);
 
   /// Accumulates one row into the group it belongs to.
   LogicalResult emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row);
@@ -92,11 +92,12 @@ private:
   Value outputTable_;
   SmallVector<Type> outputFieldTypes_;
 
-  /// What the runtime is handed to find a row's slot: the table itself,
-  /// the keys it is handed one row at a time in, and what a measure of a
-  /// group nothing has been folded into yet holds, which is written once
-  /// and read at every claim.
+  /// What the runtime is handed to find a row's slot: the table itself, the
+  /// word it reports through, the keys it is handed one row at a time in,
+  /// and what a measure of a group nothing has been folded into yet holds,
+  /// which is written once and read at every claim.
   Value groupTable_;
+  Value status_;
   Value keyWords_;
   Value measureIdentities_;
 };

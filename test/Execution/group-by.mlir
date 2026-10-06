@@ -4,6 +4,8 @@
 // RUN:   --chunk-rows 3 --jobs 4 | FileCheck %s
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --group-table-slots 1 | FileCheck %s
 
 // TPC-H Q1's shape over ten rows: group the lines by their flag and their
 // status, and total what falls in each group.
@@ -18,9 +20,16 @@
 // tested here, so the columns are read across: the first row of the
 // answer is flag 0, status 0 and the totals of that group.
 //
-// The three runs expect the same rows in the same order, down to a chunk
-// of one row, which each group is then spread over several of. Splitting
-// the input decides nothing about the answer.
+// The runs expect the same rows in the same order, down to a chunk of one
+// row, which each group is then spread over several of. Splitting the
+// input decides nothing about the answer.
+//
+// Neither does the room the groups were first given. The last run starts
+// the table at a single slot, which the second group of the ten rows
+// outgrows: what that launch wrote is thrown away and it runs again over
+// twice the slots, and again, until the groups fit. How many slots a table
+// is given is a guess, so getting it wrong has to cost passes and nothing
+// else.
 
 // CHECK: flag: int8 not null
 // CHECK: status: int8 not null

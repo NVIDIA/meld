@@ -14,6 +14,14 @@
 // RUN:   | FileCheck %s
 // RUN: meld-run %S/group-by.mlir --target gpu --chunk-rows 1 \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv | FileCheck %s
+//
+// And the same again over a table that starts at one slot, which the
+// groups outgrow: every lane of that launch is told there is no room for
+// its row, nothing it wrote is read back, and the launch runs again over
+// twice the slots until they fit.
+//
+// RUN: meld-run %S/group-by.mlir --target gpu --group-table-slots 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv | FileCheck %s
 
 // CHECK:      flag:
 // CHECK:      0,

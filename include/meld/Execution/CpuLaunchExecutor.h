@@ -21,6 +21,7 @@
 #define MELD_EXECUTION_CPULAUNCHEXECUTOR_H
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/LaunchAnswer.h"
 
 #include "mlir/Support/LLVM.h"
 
@@ -62,13 +63,14 @@ public:
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {});
 
-  /// Runs `code` over these buffers and returns the rows it produced.
+  /// Runs `code` over these buffers and returns the rows it produced, or
+  /// the code it reported instead of them.
   ///
   /// A unit that groups leaves each group wherever its keys hashed to and
   /// says nothing about how many it met, so what it wrote is squeezed down
   /// to the groups there are: the room made for it was the table's slots,
   /// and the rows returned are fewer.
-  arrow::Result<std::shared_ptr<arrow::RecordBatch>> run(ExecutionUnitFn code);
+  arrow::Result<LaunchAnswer> run(ExecutionUnitFn code);
 
 private:
   struct State;

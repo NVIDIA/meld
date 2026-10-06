@@ -38,7 +38,7 @@
 // answers with the constant.
 // CHECK: return %[[NO_NULLS]] : i64
 
-// CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
+// CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // The measures pack the same way, in the order they come in: a float goes
 // over as the bits it is written in, and an i64 is the word already.
@@ -54,7 +54,8 @@
 
 // CHECK-LABEL: func.func @meld_unit_0(
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
-// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr)
+// CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %[[STATUS:[^:]*]]: !llvm.ptr)
 
 // A constant is made once at the top of the unit and used from wherever it
 // is wanted, so one zero i64 serves both as what a new group's count starts
@@ -91,10 +92,20 @@
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
 
 // All the row's keys leave in is the one call, and what comes back is the
-// mask the runtime is handed beside them.
+// mask the runtime is handed beside them. The unit's status word goes over
+// too, because a row that finds no room is what makes it say so.
 // CHECK: %[[KEY:.*]] = func.call @meld_load_payload_i64(%[[COLUMNS]],
 // CHECK: %[[NULLS:.*]] = func.call @meld_pack_words_i64(%[[KEYS]], %[[KEY]])
-// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
+// CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(%[[TABLE]], %[[STATUS]], %[[KEYS]], %[[NULLS]], %[[IDENTITIES]])
+
+// The table has as many slots as somebody guessed there would be groups,
+// so it may have none left to give, and it answers that with a slot that
+// is no slot. The row then goes nowhere: there is nothing to fold it into,
+// and nothing this call wrote will be kept — it runs again over a bigger
+// table. What tells the two answers apart is the sign, which is one test
+// and no constant of its own.
+// CHECK: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %[[ZERO_I64]] : i64
+// CHECK: scf.if %[[HAS_SLOT]] {
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 
 // The running total is read out of the group's slot, folded through the

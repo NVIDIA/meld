@@ -184,6 +184,7 @@ private:
 
   Value outputTable_;
   Value outputRowsPointer_;
+  Value statusPointer_;
   SmallVector<Type> outputFieldTypes_;
 
   /// Null unless the root aggregates, in which case the loop carries
@@ -419,13 +420,14 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   Value inputRows = arguments[4];
   outputTable_ = arguments[5];
   outputRowsPointer_ = arguments[6];
+  statusPointer_ = arguments[7];
 
   // A grouped aggregation keeps its running totals in a table it builds in
   // the output buffers, which has to be laid out before any row claims a
   // slot in it. Once, above the fragments, so that a group met in two of
   // them is one group of one table.
   if (aggregates_.grouped())
-    groups_.prepare(outputTable_, outputFieldTypes_);
+    groups_.prepare(outputTable_, outputFieldTypes_, statusPointer_);
 
   Type index = builder_.getIndexType();
   auto [firstRow, rowStride] = threadRows(start, stride);
@@ -582,7 +584,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
   Type i64 = builder.getI64Type();
   Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
   FunctionType signature =
-      builder.getFunctionType({i64, i64, i64, pointer, pointer, pointer, pointer}, {});
+      builder.getFunctionType({i64, i64, i64, pointer, pointer, pointer, pointer, pointer}, {});
 
   unsigned unitIndex = 0;
   for (PlanOp planOp : llvm::to_vector(module.getOps<PlanOp>())) {

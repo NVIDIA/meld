@@ -11,6 +11,7 @@
 #include "meld/Execution/ExecutionUnitABI.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -31,9 +32,10 @@ constexpr StringLiteral packWordsPrefix = "meld_pack_words";
 // The table
 //===----------------------------------------------------------------------===//
 
-void GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes) {
+void GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, Value status) {
   outputTable_ = outputTable;
   outputFieldTypes_ = SmallVector<Type>(outputFieldTypes);
+  status_ = status;
 
   // What it takes to read the output buffers as a hash table follows the
   // columns: one pointer, which the unit hands to the runtime unread.
@@ -181,11 +183,19 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
   Type i64 = builder_.getI64Type();
   LLVM::LLVMFuncOp find =
-      context_.runtimeFunction("meld_group_slot", i64, {pointer, pointer, i64, pointer});
+      context_.runtimeFunction("meld_group_slot", i64, {pointer, pointer, pointer, i64, pointer});
 
   Value keyNulls = packWords(keyWords_, *keys);
   auto callOp = builder_.create<LLVM::CallOp>(
-      loc_, find, ValueRange{groupTable_, keyWords_, keyNulls, measureIdentities_});
+      loc_, find, ValueRange{groupTable_, status_, keyWords_, keyNulls, measureIdentities_});
+
+  // A row the table had no room for folds into nothing.
+  Value hasSlot = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge,
+                                                 callOp.getResult(), context_.constantI64(0));
+  auto ifOp = builder_.create<scf::IfOp>(loc_, hasSlot);
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(ifOp.thenBlock());
+
   Value slot =
       builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), callOp.getResult());
 

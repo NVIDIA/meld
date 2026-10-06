@@ -101,6 +101,7 @@ struct CpuLaunchExecutor::State {
   SmallVector<MeldColumn> groupColumns;
   MeldGroupTable groupTable{};
   std::shared_ptr<arrow::Buffer> claims;
+  MeldStatus status = meldStatusOk;
 };
 
 CpuLaunchExecutor::CpuLaunchExecutor(std::unique_ptr<State> state) : state(std::move(state)) {}
@@ -168,23 +169,30 @@ CpuLaunchExecutor::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordB
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->claims,
                           makingRoom([&] { return arrow::AllocateEmptyBitmap(outputCapacity); }));
-    prepared->groupTable = MeldGroupTable{
-        prepared->groupColumns.data(), static_cast<int32_t>(prepared->groupColumns.size()),
-        groups.keyColumns, prepared->claims->mutable_data(), outputCapacity};
+    prepared->groupTable = MeldGroupTable{prepared->groupColumns.data(),
+                                          static_cast<int32_t>(prepared->groupColumns.size()),
+                                          groups.keyColumns,
+                                          prepared->claims->mutable_data(),
+                                          outputCapacity,
+                                          groups.probeSlots(outputCapacity)};
     prepared->outputPointers.push_back(&prepared->groupTable);
   }
 
   return CpuLaunchExecutor(std::move(prepared));
 }
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> CpuLaunchExecutor::run(ExecutionUnitFn code) {
+arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code) {
   int64_t written = 0;
+  state->status = meldStatusOk;
   code(/*start=*/0, /*stride=*/1, static_cast<int64_t>(state->inputRows.size()),
-       state->inputPointers.data(), state->inputRows.data(), state->outputPointers.data(),
-       &written);
+       state->inputPointers.data(), state->inputRows.data(), state->outputPointers.data(), &written,
+       &state->status);
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          state->capacity);
+
+  if (state->status != meldStatusOk)
+    return LaunchAnswer{state->status};
 
   // A table is sparse by construction and the rows a launch answers with
   // have to be next to each other, so the groups are squeezed down to the
@@ -201,5 +209,5 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> CpuLaunchExecutor::run(Execut
     data->null_count = arrow::kUnknownNullCount;
     arrays.push_back(arrow::MakeArray(data));
   }
-  return arrow::RecordBatch::Make(state->outputSchema, written, std::move(arrays));
+  return LaunchAnswer{arrow::RecordBatch::Make(state->outputSchema, written, std::move(arrays))};
 }

@@ -88,6 +88,10 @@ struct RunOptions {
   unsigned blockSize = 0;
   unsigned gridSize = 0;
 
+  /// The slots a grouped unit's table starts with, rounded up to a power
+  /// of two, or zero for the guess `initialGroupTableCapacity` makes.
+  int64_t groupTableSlots = 0;
+
   /// How many bytes of fragment columns to keep in this machine's memory,
   /// and how many on each card. Nothing leaves each cache the default it
   /// picks for itself, a share of the memory it holds in; zero is a cache
