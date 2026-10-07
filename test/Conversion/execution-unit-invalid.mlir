@@ -291,6 +291,80 @@ meld.plan version "0.99.0" {
 
 // -----
 
+// Codes run in the order the strings were first stored, so the lesser
+// code is not the lesser string.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @lt in @arithmetic "lt:i32_i32"
+
+  meld.root names ["country"] {
+    %t = meld.named_table ["t"] columns ["a", "b"]
+        : !meld.relation<!meld.dict_string<"country">, !meld.dict_string<"country">>
+    %kept = meld.filter %t {
+    ^bb0(%a: !meld.dict_string<"country">, %b: !meld.dict_string<"country">):
+      // expected-error @+1 {{no lowering for 'lt' over dictionary codes}}
+      %keep = meld.call @lt(%a, %b)
+          : (!meld.dict_string<"country">, !meld.dict_string<"country">) -> i1
+      meld.yield %keep : i1
+    }
+    %p = meld.project %kept {
+    ^bb0(%a: !meld.dict_string<"country">, %b: !meld.dict_string<"country">):
+      meld.yield %a : !meld.dict_string<"country">
+    } : !meld.relation<!meld.dict_string<"country">>
+    meld.yield %p : !meld.relation<!meld.dict_string<"country">>
+  }
+}
+
+// -----
+
+// Two domains number their strings separately, so equal codes say nothing
+// about equal strings.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @eq in @arithmetic "equal:i32_i32"
+
+  meld.root names ["country"] {
+    %t = meld.named_table ["t"] columns ["a", "b"]
+        : !meld.relation<!meld.dict_string<"country">, !meld.dict_string<"product">>
+    %kept = meld.filter %t {
+    ^bb0(%a: !meld.dict_string<"country">, %b: !meld.dict_string<"product">):
+      // expected-error @+1 {{no lowering for 'equal' over dictionary codes}}
+      %keep = meld.call @eq(%a, %b)
+          : (!meld.dict_string<"country">, !meld.dict_string<"product">) -> i1
+      meld.yield %keep : i1
+    }
+    %p = meld.project %kept {
+    ^bb0(%a: !meld.dict_string<"country">, %b: !meld.dict_string<"product">):
+      meld.yield %a : !meld.dict_string<"country">
+    } : !meld.relation<!meld.dict_string<"country">>
+    meld.yield %p : !meld.relation<!meld.dict_string<"country">>
+  }
+}
+
+// -----
+
+// A code is a position and not a quantity.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @add in @arithmetic "add:i32_i32"
+
+  meld.root names ["country"] {
+    %t = meld.named_table ["t"] columns ["a", "b"]
+        : !meld.relation<!meld.dict_string<"country">, !meld.dict_string<"country">>
+    %p = meld.project %t {
+    ^bb0(%a: !meld.dict_string<"country">, %b: !meld.dict_string<"country">):
+      // expected-error @+1 {{no lowering for 'add' over dictionary codes}}
+      %both = meld.call @add(%a, %b)
+          : (!meld.dict_string<"country">, !meld.dict_string<"country">)
+          -> !meld.dict_string<"country">
+      meld.yield %both : !meld.dict_string<"country">
+    } : !meld.relation<!meld.dict_string<"country">>
+    meld.yield %p : !meld.relation<!meld.dict_string<"country">>
+  }
+}
+
+// -----
+
 // HAVING is the same answer: a filter above an aggregation reads the
 // groups, and a unit has none to read — it has the running totals of the
 // fragments it was handed, which are not what any group came to until every

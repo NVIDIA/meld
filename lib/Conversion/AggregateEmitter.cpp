@@ -94,9 +94,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
     // Counting rows is the only aggregation that doesn't require numeric values.
     if (accumulator.kind != AggregateKind::Count) {
-      Type argumentType = measureOp.getArguments().front().getType();
-      if (auto nullableType = dyn_cast<NullableType>(argumentType))
-        argumentType = nullableType.getValueType();
+      Type argumentType = valueTypeOf(measureOp.getArguments().front().getType());
       if (isa<DictStringType>(argumentType))
         return measureOp.emitError()
                << "'" << name << "' over " << argumentType << " not supported yet";

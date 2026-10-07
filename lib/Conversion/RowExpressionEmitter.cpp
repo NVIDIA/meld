@@ -178,6 +178,28 @@ FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
   return FieldValue{result.payload, result.nullable() ? result.isNull : context_.constantFalse()};
 }
 
+/// Whether `callOp`, computing `name`, asks of a dictionary code only what
+/// a code can answer: equality within one domain. Codes run in the order
+/// the strings were stored, so an order or an arithmetic over them would
+/// have to decode first.
+static LogicalResult checkDictStringCall(CallOp callOp, StringRef name) {
+  SmallVector<Type> argumentTypes = llvm::map_to_vector(
+      callOp.getArguments(), [](Value argument) { return valueTypeOf(argument.getType()); });
+  Type resultType = valueTypeOf(callOp.getResult().getType());
+
+  if (llvm::none_of(argumentTypes, llvm::IsaPred<DictStringType>) &&
+      !isa<DictStringType>(resultType))
+    return success();
+
+  if ((name == "equal" || name == "not_equal") && !argumentTypes.empty() &&
+      isa<DictStringType>(argumentTypes.front()) && llvm::all_equal(argumentTypes) &&
+      !isa<DictStringType>(resultType))
+    return success();
+
+  return callOp.emitError() << "no lowering for '" << name
+                            << "' over dictionary codes: only equality within one domain";
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
   auto functionOp = context_.planSymbols().lookup<FunctionOp>(callOp.getCallee());
   if (!functionOp)
@@ -199,6 +221,9 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
             !operands.empty() && isa<FloatType>(operands.front().getType())};
 
   StringRef name = call.name;
+  if (failed(checkDictStringCall(callOp, name)))
+    return failure();
+
   if (name == "add" || name == "subtract" || name == "multiply" || name == "divide")
     return emitArithmetic(call);
   if (name == "equal" || name == "not_equal" || name == "lt" || name == "lte" || name == "gt" ||

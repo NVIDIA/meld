@@ -1,0 +1,43 @@
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   | FileCheck %s
+
+// Equality is the one thing codes answer: two of one domain are equal
+// exactly when their strings are. Both columns are read as the same domain
+// here, so comparing them is a comparison of what they stand for.
+//
+// The ten pairs are (0,0) (0,0) (1,0) (0,1) (1,0) (1,1) (0,0) (1,0) (0,1)
+// (1,1), of which five match.
+
+// CHECK: flag: int32 not null
+
+// CHECK:      flag:
+// CHECK:      0,
+// CHECK-NEXT: 0,
+// CHECK-NEXT: 1,
+// CHECK-NEXT: 0,
+// CHECK-NEXT: 1
+
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @eq in @arithmetic "equal:i32_i32"
+
+  meld.root names ["flag"] {
+    %lineitem = meld.named_table ["tpch", "lineitem"]
+        columns ["l_returnflag", "l_linestatus"]
+        : !meld.relation<!meld.dict_string<"returnflag">, !meld.dict_string<"returnflag">>
+
+    %kept = meld.filter %lineitem {
+    ^bb0(%flag: !meld.dict_string<"returnflag">, %status: !meld.dict_string<"returnflag">):
+      %keep = meld.call @eq(%flag, %status)
+          : (!meld.dict_string<"returnflag">, !meld.dict_string<"returnflag">) -> i1
+      meld.yield %keep : i1
+    }
+
+    %flags = meld.project %kept {
+    ^bb0(%flag: !meld.dict_string<"returnflag">, %status: !meld.dict_string<"returnflag">):
+      meld.yield %flag : !meld.dict_string<"returnflag">
+    } : !meld.relation<!meld.dict_string<"returnflag">>
+
+    meld.yield %flags : !meld.relation<!meld.dict_string<"returnflag">>
+  }
+}

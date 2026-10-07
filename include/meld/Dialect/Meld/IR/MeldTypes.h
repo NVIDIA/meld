@@ -31,6 +31,10 @@ bool isScalarType(Type type);
 /// expression over one: a scalar type, or a nullable one.
 bool isFieldType(Type type);
 
+/// `type` without its nullability, which is `type` itself where it had
+/// none. What a field is a field of, once admitting NULL is set aside.
+Type valueTypeOf(Type type);
+
 /// The type an average of values of type `fieldType` adds them up in,
 /// which is wider than the average answers in, or nothing where averaging
 /// such values is not defined.

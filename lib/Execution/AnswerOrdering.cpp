@@ -131,9 +131,7 @@ FailureOr<Ordering> mlir::meld::orderingOf(ArrayRef<Operation *> stages) {
     // Dictionary encoding of string doesn't preserve the order.
     ArrayRef<Type> fieldTypes = sortOp.getInput().getType().getFieldTypes();
     for (unsigned field : *keyFields) {
-      Type fieldType = fieldTypes[field];
-      if (auto nullableType = dyn_cast<NullableType>(fieldType))
-        fieldType = nullableType.getValueType();
+      Type fieldType = valueTypeOf(fieldTypes[field]);
       if (isa<DictStringType>(fieldType))
         return sortOp.emitError() << "ordering by dictionary-encoded field " << field
                                   << " not supported yet";

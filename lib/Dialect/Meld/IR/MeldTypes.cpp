@@ -54,6 +54,12 @@ bool mlir::meld::isFieldType(Type type) {
   return isScalarType(type);
 }
 
+Type mlir::meld::valueTypeOf(Type type) {
+  if (auto nullableType = dyn_cast<NullableType>(type))
+    return nullableType.getValueType();
+  return type;
+}
+
 std::optional<Type> mlir::meld::averageSumType(Type fieldType) {
   auto nullableType = dyn_cast<NullableType>(fieldType);
   Type valueType = nullableType ? nullableType.getValueType() : fieldType;
