@@ -262,6 +262,35 @@ meld.plan version "0.99.0" {
 
 // -----
 
+// A code is not a quantity and not a place in any order: it says which
+// string a row holds, and a dictionary numbers a string when it first
+// arrives. So the greatest code of a group is the string stored latest out
+// of the ones the group holds, which is the greatest of nothing anyone
+// asked for. Counting rows is the one fold that does not read the codes as
+// numbers.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @max in @arithmetic "max:i32"
+
+  meld.root names ["last"] {
+    %t = meld.named_table ["t"] columns ["country"]
+        : !meld.relation<!meld.dict_string<"country">>
+    %summary = meld.aggregate %t keys {
+    ^bb0(%country: !meld.dict_string<"country">):
+      meld.yield
+    } measures {
+    ^bb0(%country: !meld.dict_string<"country">):
+      // expected-error @+1 {{'max' over '!meld.dict_string<"country">' not supported yet}}
+      %last = meld.measure all @max(%country)
+          : (!meld.dict_string<"country">) -> !meld.nullable<!meld.dict_string<"country">>
+      meld.yield %last : !meld.nullable<!meld.dict_string<"country">>
+    } : !meld.relation<!meld.nullable<!meld.dict_string<"country">>>
+    meld.yield %summary : !meld.relation<!meld.nullable<!meld.dict_string<"country">>>
+  }
+}
+
+// -----
+
 // HAVING is the same answer: a filter above an aggregation reads the
 // groups, and a unit has none to read — it has the running totals of the
 // fragments it was handed, which are not what any group came to until every

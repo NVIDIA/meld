@@ -92,6 +92,16 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       return measureOp.emitError()
              << "no lowering for '" << name << "' answering in a type other than its argument's";
 
+    // Counting rows is the only aggregation that doesn't require numeric values.
+    if (accumulator.kind != AggregateKind::Count) {
+      Type argumentType = measureOp.getArguments().front().getType();
+      if (auto nullableType = dyn_cast<NullableType>(argumentType))
+        argumentType = nullableType.getValueType();
+      if (isa<DictStringType>(argumentType))
+        return measureOp.emitError()
+               << "'" << name << "' over " << argumentType << " not supported yet";
+    }
+
     // An average answers in the type of its values and adds them up in a
     // wider one, so the column it folds into is not the column it
     // answers from. Everything below is about the column, which is why

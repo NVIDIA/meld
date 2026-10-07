@@ -29,6 +29,8 @@ Type EmitContext::payloadType(Type fieldType) const {
     return builder_.getI32Type();
   if (isa<TimestampType>(fieldType))
     return builder_.getI64Type();
+  if (isa<DictStringType>(fieldType))
+    return builder_.getI32Type();
   return fieldType;
 }
 

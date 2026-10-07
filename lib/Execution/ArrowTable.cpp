@@ -73,6 +73,9 @@ arrow::Result<std::shared_ptr<arrow::DataType>> mlir::meld::toArrowType(Type fie
     return arrow::date32();
   if (auto timestampType = dyn_cast<TimestampType>(fieldType))
     return arrow::timestamp(toArrowTimeUnit(timestampType.getUnit()));
+  // Dictionary-encoded string columns are represented as integer columns.
+  if (isa<DictStringType>(fieldType))
+    return arrow::int32();
 
   return arrow::Status::NotImplemented("no Arrow type for ", describe(fieldType));
 }

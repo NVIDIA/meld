@@ -474,6 +474,8 @@ FailureOr<cudf::data_type> cudfType(Operation *op, Type fieldType) {
     return cudf::data_type(cudf::type_id::FLOAT32);
   if (isa<DateType>(fieldType))
     return cudf::data_type(cudf::type_id::TIMESTAMP_DAYS);
+  if (isa<DictStringType>(fieldType))
+    return cudf::data_type(cudf::type_id::INT32);
   if (auto intType = dyn_cast<IntegerType>(fieldType)) {
     switch (intType.getWidth()) {
     case 1:
