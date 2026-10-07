@@ -45,7 +45,7 @@ bool mlir::meld::isScalarType(Type type) {
   }
   if (isa<Float32Type, Float64Type>(type))
     return true;
-  return isa<DateType, TimestampType>(type);
+  return isa<DateType, TimestampType, DictStringType>(type);
 }
 
 bool mlir::meld::isFieldType(Type type) {
@@ -74,6 +74,19 @@ std::optional<Type> mlir::meld::averageSumType(Type fieldType) {
   if (!nullableType)
     return sumType;
   return NullableType::get(fieldType.getContext(), sumType);
+}
+
+//===----------------------------------------------------------------------===//
+// DictStringType
+//===----------------------------------------------------------------------===//
+
+LogicalResult DictStringType::verify(function_ref<InFlightDiagnostic()> emitError,
+                                     StringRef domain) {
+  // The domain is the only thing that says which codes these are, so a
+  // column without one could not be read.
+  if (domain.empty())
+    return emitError() << "expected the name of a dictionary domain, got an empty one";
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

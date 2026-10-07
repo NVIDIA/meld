@@ -13,6 +13,15 @@ module @temporal attributes {meld.probe = [
   !meld.timestamp<ns>
 ]} {}
 
+// CHECK-LABEL: dictionaries
+module @dictionaries attributes {meld.probe = [
+  // CHECK-SAME: !meld.dict_string<"country">, !meld.dict_string<"product">
+  !meld.dict_string<"country">, !meld.dict_string<"product">,
+  // A domain is a name and nothing else, so anything may be one.
+  // CHECK-SAME: !meld.dict_string<"tpch.lineitem.l_returnflag">
+  !meld.dict_string<"tpch.lineitem.l_returnflag">
+]} {}
+
 // CHECK-LABEL: nullable
 module @nullable attributes {meld.probe = [
   // CHECK-SAME: !meld.nullable<i1>, !meld.nullable<i8>, !meld.nullable<i16>,
@@ -22,7 +31,9 @@ module @nullable attributes {meld.probe = [
   // CHECK-SAME: !meld.nullable<f32>, !meld.nullable<f64>
   !meld.nullable<f32>, !meld.nullable<f64>,
   // CHECK-SAME: !meld.nullable<!meld.date>, !meld.nullable<!meld.timestamp<us>>
-  !meld.nullable<!meld.date>, !meld.nullable<!meld.timestamp<us>>
+  !meld.nullable<!meld.date>, !meld.nullable<!meld.timestamp<us>>,
+  // CHECK-SAME: !meld.nullable<!meld.dict_string<"country">>
+  !meld.nullable<!meld.dict_string<"country">>
 ]} {}
 
 // CHECK-LABEL: relations
@@ -33,5 +44,7 @@ module @relations attributes {meld.probe = [
   // CHECK-SAME: !meld.relation<!meld.nullable<f64>>
   !meld.relation<!meld.nullable<f64>>,
   // CHECK-SAME: !meld.relation<!meld.nullable<f64>, f64, !meld.date>
-  !meld.relation<!meld.nullable<f64>, f64, !meld.date>
+  !meld.relation<!meld.nullable<f64>, f64, !meld.date>,
+  // CHECK-SAME: !meld.relation<!meld.dict_string<"country">, i64>
+  !meld.relation<!meld.dict_string<"country">, i64>
 ]} {}

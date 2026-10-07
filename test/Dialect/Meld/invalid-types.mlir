@@ -45,3 +45,17 @@ module attributes {meld.probe = !meld.relation<i32, !meld.relation<>>} {}
 // expected-error @+2 {{expected ::mlir::meld::TimeUnit to be one of: s, ms, us, ns}}
 // expected-error @+1 {{failed to parse Meld_TimestampType parameter 'unit'}}
 module attributes {meld.probe = !meld.timestamp<ps>} {}
+
+// -----
+
+// A domain with no name names no dictionary.
+// expected-error @+1 {{expected the name of a dictionary domain, got an empty one}}
+module attributes {meld.probe = !meld.dict_string<"">} {}
+
+// -----
+
+// The domain is a string and not a bare word, so that a dictionary may be
+// named whatever an import calls it.
+// expected-error @+2 {{expected string}}
+// expected-error @+1 {{failed to parse Meld_DictStringType parameter 'domain'}}
+module attributes {meld.probe = !meld.dict_string<country>} {}

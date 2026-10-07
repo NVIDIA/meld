@@ -23,8 +23,8 @@
 namespace mlir::meld {
 
 /// Whether `type` is one of the scalar types the dialect admits, before
-/// nullability: `i1`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64`, `!meld.date` or
-/// `!meld.timestamp`.
+/// nullability: `i1`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64`, `!meld.date`,
+/// `!meld.timestamp` or `!meld.dict_string`.
 bool isScalarType(Type type);
 
 /// Whether `type` can be a field of a relation, and so the type of an

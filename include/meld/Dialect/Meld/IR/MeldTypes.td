@@ -55,6 +55,33 @@ def Meld_TimestampType : Meld_Type<"Timestamp", "timestamp"> {
 }
 
 //===----------------------------------------------------------------------===//
+// Dictionary-encoded strings
+//===----------------------------------------------------------------------===//
+
+def Meld_DictStringType : Meld_Type<"DictString", "dict_string"> {
+  let summary = "a string stored as its code in a named dictionary";
+  let description = [{
+    A string held as the `i32` position of its value in a dictionary of the
+    distinct ones, which is what makes grouping and joining on it compare
+    integers.
+
+    The domain names the dictionary the codes are drawn from, and nothing
+    else about it: it is not a dictionary and does not carry one. Two
+    columns of one domain give the same string the same code, so their
+    codes compare directly; codes of different domains do not compare at
+    all.
+
+    ```mlir
+    !meld.dict_string<"country">
+    ```
+  }];
+
+  let parameters = (ins StringRefParameter<>:$domain);
+  let assemblyFormat = "`<` $domain `>`";
+  let genVerifyDecl = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // Nullability
 //===----------------------------------------------------------------------===//
 
