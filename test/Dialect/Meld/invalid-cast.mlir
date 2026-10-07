@@ -33,6 +33,32 @@
 
 // -----
 
+%a = meld.null : !meld.nullable<!meld.dict_string<"country">>
+// A dictionary-encoded string is a string, so its code is not a number to
+// be had: it is the position a dictionary gave a value, which says nothing
+// about the value.
+// expected-error @+1 {{'meld.cast' op casts '!meld.nullable<!meld.dict_string<"country">>' to '!meld.nullable<i32>' is invalid}}
+%b = meld.cast %a : !meld.nullable<!meld.dict_string<"country">> to !meld.nullable<i32> failure error
+
+// -----
+
+%a = meld.literal 3 : i32
+// Nor the other way: only a dictionary hands out codes, and nothing says
+// this integer is one it ever handed out.
+// expected-error @+1 {{'meld.cast' op casts 'i32' to '!meld.dict_string<"country">' is invalid}}
+%b = meld.cast %a : i32 to !meld.dict_string<"country"> failure error
+
+// -----
+
+%a = meld.null : !meld.nullable<!meld.dict_string<"country">>
+// Two domains number their strings separately, so a code of one is not a
+// code of the other and there is nothing to convert between them.
+// expected-error @+1 {{'meld.cast' op casts '!meld.nullable<!meld.dict_string<"country">>' to '!meld.nullable<!meld.dict_string<"product">>' is invalid}}
+%b = meld.cast %a : !meld.nullable<!meld.dict_string<"country">>
+    to !meld.nullable<!meld.dict_string<"product">> failure error
+
+// -----
+
 %a = meld.literal 3 : i64
 // Substrait's own name for the behaviour that raises an error is not a
 // spelling the dialect takes.

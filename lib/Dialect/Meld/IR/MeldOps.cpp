@@ -477,12 +477,22 @@ static void printCastFailureBehavior(OpAsmPrinter &printer, Operation *,
   printer << stringifyCastFailureBehavior(behavior.getValue());
 }
 
+/// `type` without its nullability, if it had any.
+static Type valueTypeOf(Type type) {
+  if (auto nullableType = dyn_cast<NullableType>(type))
+    return nullableType.getValueType();
+  return type;
+}
+
 LogicalResult CastOp::verify() {
   Type input = getInput().getType();
   Type result = getResult().getType();
 
   if (input == result)
     return emitOpError() << "casts " << input << " to itself";
+
+  if (isa<DictStringType>(valueTypeOf(input)) || isa<DictStringType>(valueTypeOf(result)))
+    return emitOpError() << "casts " << input << " to " << result << " is invalid";
 
   bool resultIsNullable = isa<NullableType>(result);
   if (isa<NullableType>(input) && !resultIsNullable)
