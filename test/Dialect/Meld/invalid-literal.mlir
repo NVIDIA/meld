@@ -29,6 +29,37 @@
 
 // -----
 
+// A date is read in one spelling only. Reading '03-04-1994' leniently would
+// be choosing between the third of April and the fourth of March.
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '03-04-1994'}}
+%a = meld.literal #meld.date<"03-04-1994">
+
+// -----
+
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '1994-1-1'}}
+%a = meld.literal #meld.date<"1994-1-1">
+
+// -----
+
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '1994-13-01'}}
+%a = meld.literal #meld.date<"1994-13-01">
+
+// -----
+
+// A day the month does not have, which the calendar would otherwise roll
+// into the next one.
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '1994-02-30'}}
+%a = meld.literal #meld.date<"1994-02-30">
+
+// -----
+
+// 1900 is the hundred-year exception to the leap year, so it has no 29th of
+// February; 2000 is the four-hundred-year exception to that, and does.
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '1900-02-29'}}
+%a = meld.literal #meld.date<"1900-02-29">
+
+// -----
+
 // NULL inhabits only a nullable type.
 // expected-error @+1 {{result #0 must be a scalar type extended with NULL, but got 'f64'}}
 %a = meld.null : f64

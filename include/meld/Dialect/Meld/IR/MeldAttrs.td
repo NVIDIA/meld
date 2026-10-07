@@ -13,7 +13,37 @@ include "meld/Dialect/Meld/IR/MeldDialect.td"
 include "meld/Dialect/Meld/IR/MeldEnums.td"
 
 include "mlir/IR/AttrTypeBase.td"
+include "mlir/IR/BuiltinAttributeInterfaces.td"
 include "mlir/IR/EnumAttr.td"
+
+class Meld_Attr<string name, string attrMnemonic, list<Trait> traits = []>
+    : AttrDef<Meld_Dialect, name, traits> {
+  let mnemonic = attrMnemonic;
+}
+
+//===----------------------------------------------------------------------===//
+// Temporal values
+//===----------------------------------------------------------------------===//
+
+def Meld_DateAttr : Meld_Attr<"Date", "date", [TypedAttrInterface]> {
+  let summary = "a date constant";
+  let description = [{
+    The value of a `meld.literal` of type `!meld.date`, held the way the
+    type is: a count of days from 1970-01-01.
+
+    ```mlir
+    %from = meld.literal #meld.date<"1994-01-01">
+    ```
+  }];
+
+  let parameters = (ins "int32_t":$days);
+  let hasCustomAssemblyFormat = 1;
+
+  let extraClassDeclaration = [{
+    /// `!meld.date`, which is the only type this attribute can have.
+    ::mlir::Type getType() const;
+  }];
+}
 
 // An enumeration reaches the IR as an attribute of the dialect, so that it
 // is written as the keyword it was declared with rather than as the integer

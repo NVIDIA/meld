@@ -34,6 +34,23 @@ module @floats {
   %f = meld.literal 1.5 : f32
 }
 
+// A date is written as the date, and held as the count of days from
+// 1970-01-01 that `!meld.date` is.
+// CHECK-LABEL: dates
+module @dates {
+  // CHECK: meld.literal #meld.date<"1994-01-01">
+  %from = meld.literal #meld.date<"1994-01-01">
+  // CHECK: meld.literal #meld.date<"1995-01-01">
+  %to = meld.literal #meld.date<"1995-01-01">
+  // CHECK: meld.literal #meld.date<"1970-01-01">
+  %epoch = meld.literal #meld.date<"1970-01-01">
+  // CHECK: meld.literal #meld.date<"1969-12-31">
+  %before = meld.literal #meld.date<"1969-12-31">
+  // The leap day a year the calendar's hundred-year rule skips does have.
+  // CHECK: meld.literal #meld.date<"2000-02-29">
+  %leap = meld.literal #meld.date<"2000-02-29">
+}
+
 // NULL is its own operation, at whatever nullable type it stands in for.
 // CHECK-LABEL: nulls
 module @nulls {
