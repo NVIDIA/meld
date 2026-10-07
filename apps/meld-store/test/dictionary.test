@@ -1,0 +1,33 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# What the storage holds, and the two questions it answers about it.
+
+# RUN: meld-store --list | FileCheck %s --check-prefix=LIST
+
+# LIST:      returnflag: 3 strings
+# LIST-NEXT: linestatus: 2 strings
+# LIST-NEXT: nation: 5 strings
+
+# RUN: meld-store --dump nation | FileCheck %s --check-prefix=DUMP
+
+# DUMP:      0	ALGERIA
+# DUMP-NEXT: 1	ARGENTINA
+# DUMP-NEXT: 2	BRAZIL
+# DUMP-NEXT: 3	CANADA
+# DUMP-NEXT: 4	EGYPT
+
+# RUN: meld-store --encode nation=CANADA | FileCheck %s --check-prefix=ENCODE
+# ENCODE: 3
+
+# RUN: meld-store --decode nation=3 | FileCheck %s --check-prefix=DECODE
+# DECODE: CANADA
+
+# Codes are a domain's own: 3 is Canada in one and nothing in another.
+# RUN: meld-store --decode returnflag=0 | FileCheck %s --check-prefix=OTHER
+# OTHER: A
+
+# A string the domain has never held is not an error.
+# RUN: meld-store --encode nation=ATLANTIS | FileCheck %s --check-prefix=ABSENT
+# ABSENT: -1

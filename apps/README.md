@@ -26,3 +26,4 @@ Rules:
 | Application | What it does |
 | --- | --- |
 | [meld-sql](./meld-sql) | Runs SQL on Meld, by planning the query with DuckDB and importing the Substrait plan that comes out |
+| [meld-store](./meld-store) | Holds the strings a dictionary-encoded column's codes stand for, and answers Meld's `Dictionary` with them |

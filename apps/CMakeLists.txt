@@ -10,3 +10,4 @@
 # nor fails without them.
 
 add_subdirectory(meld-sql)
+add_subdirectory(meld-store)

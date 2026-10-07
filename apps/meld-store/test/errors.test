@@ -1,0 +1,23 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# What the storage refuses.
+
+# RUN: not meld-store --dump atlantis 2>&1 | FileCheck %s --check-prefix=DOMAIN
+# DOMAIN: meld-store: the storage holds no domain 'atlantis'
+
+# RUN: not meld-store --encode nation 2>&1 | FileCheck %s --check-prefix=BINDING
+# BINDING: meld-store: expected --encode <domain>=<value>, got 'nation'
+
+# RUN: not meld-store --decode nation=BRAZIL 2>&1 | FileCheck %s --check-prefix=NOTACODE
+# NOTACODE: meld-store: 'BRAZIL' is not a code
+
+# RUN: not meld-store --decode nation=9 2>&1 | FileCheck %s --check-prefix=RANGE
+# RANGE: meld-store: the domain 'nation' has no code 9
+
+# RUN: not meld-store 2>&1 | FileCheck %s --check-prefix=NOTHING
+# NOTHING: meld-store: pass exactly one of --list, --dump, --encode, --decode
+
+# RUN: not meld-store --list --dump nation 2>&1 | FileCheck %s --check-prefix=BOTH
+# BOTH: meld-store: pass exactly one of --list, --dump, --encode, --decode
