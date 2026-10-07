@@ -8,12 +8,15 @@
 
 #include "SubstraitTypes.h"
 
+#include "meld/Dialect/Meld/IR/MeldAttrs.h"
 #include "meld/Dialect/Meld/IR/MeldTypes.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/Support/Base64.h"
+
+#include <limits>
 
 using namespace llvm;
 using namespace mlir;
@@ -90,6 +93,31 @@ Expected<double> decimalValue(const json::Object &decimal) {
   for (int64_t digit = 0; digit != scale; ++digit)
     value /= 10.0;
   return value;
+}
+
+/// Substrait's `date` literal, which is the count of days from 1970-01-01
+/// that the dialect's attribute holds too.
+Expected<TypedAttr> dateOfDays(const json::Value &value, Builder &builder) {
+  std::optional<int64_t> days = meldsql::readInteger(value);
+  if (!days)
+    return meldsql::fail("a date literal is not a count of days");
+  if (*days < std::numeric_limits<int32_t>::min() || *days > std::numeric_limits<int32_t>::max())
+    return meldsql::fail("a date literal of " + Twine(*days) +
+                         " days from the epoch is outside the range a date holds");
+  return cast<TypedAttr>(meld::DateAttr::get(builder.getContext(), static_cast<int32_t>(*days)));
+}
+
+/// A date a planner wrote as text and cast into place, which is how
+/// `DATE '1994-01-01'` reaches a plan.
+Expected<TypedAttr> dateOfText(const json::Value &value, Builder &builder) {
+  std::optional<StringRef> text = value.getAsString();
+  if (!text)
+    return meldsql::fail("a string literal is not a string");
+  std::optional<int32_t> days = meld::daysFromIsoDate(*text);
+  if (!days)
+    return meldsql::fail("'" + *text +
+                         "' is cast to a date, and is not a date of the form YYYY-MM-DD");
+  return cast<TypedAttr>(meld::DateAttr::get(builder.getContext(), *days));
 }
 
 /// A floating-point literal, whose special values protobuf writes as the
@@ -261,22 +289,22 @@ Expected<TypedAttr> meldsql::importLiteral(const json::Object &literal, Builder 
       return cast<TypedAttr>(builder.getF32FloatAttr(static_cast<float>(*number)));
     return cast<TypedAttr>(builder.getF64FloatAttr(*number));
   }
+  if (kind == "date")
+    return dateOfDays(*value, builder);
 
-  // A date, a timestamp and a decimal are all values the dialect has no
-  // attribute to hold: `meld.literal` carries a builtin typed attribute,
-  // and none of them is one. Saying so is better than approximating, since
-  // a date read as the integer it is stored as would compare against a
-  // date column and silently mean something else.
+  // A timestamp and a decimal are values the dialect has no attribute to
+  // hold. Saying so is better than approximating, since a timestamp read
+  // as the integer it is stored as would compare against a timestamp
+  // column and silently mean another instant.
   //
   // A string is the one of these a query is likely to have asked for
-  // without meaning to, because `DATE '1994-01-01'` reaches here as the
-  // text of the date and a cast of it, so the kind on its own would not say
-  // which part of the query to go and look at.
+  // without meaning to, because a temporal constant is written as the text
+  // of it and a cast. The cast is where `importLiteralAs` reads the text as
+  // the value, so reaching here means there was none and the plan is asking
+  // for a string of its own.
   if (kind == "string")
     return fail("Meld has no string literal, and the plan has one of '" +
-                value->getAsString().value_or("") +
-                "'. A date or a timestamp constant arrives as one too, on its way to a "
-                "cast that would have given it a type");
+                value->getAsString().value_or("") + "'");
   return fail("Meld has no literal of Substrait's '" + kind + "'");
 }
 
@@ -341,6 +369,16 @@ Expected<TypedAttr> meldsql::importLiteralAs(const json::Object &literal, Type t
         builder.getIntegerAttr(integerType, widened.trunc(integerType.getWidth())));
   }
 
-  // A date or a timestamp, which has no attribute to be folded into.
+  if (isa<meld::DateType>(valueType)) {
+    // Support both the text and the count format.
+    // The latter results from folding casts away.
+    if (kind == "string")
+      return dateOfText(*value, builder);
+    if (kind == "date")
+      return dateOfDays(*value, builder);
+    return TypedAttr();
+  }
+
+  // A timestamp, which has no attribute to be folded into.
   return TypedAttr();
 }

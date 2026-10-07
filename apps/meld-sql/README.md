@@ -103,12 +103,18 @@ range of rows.
 So there are no joins, no subqueries, no `UNION`, no `WITH`, no window
 functions, and no `ROLLUP`, `CUBE` or `GROUPING SETS`. Within one table:
 
-* **No date, string or decimal constants.** `meld.literal` carries a builtin
-  typed attribute and none of those is one. A date column can be read, sorted
-  and grouped on, but `WHERE l_shipdate < DATE '1995-01-01'` cannot be written
-  down — which is why `test/tpch-q6.sql`, like Meld's own `tpch-q6.mlir`, is
-  TPC-H Q6 without its date range. A date put through as the integer it is
-  stored as would compare against the column and quietly mean another day.
+* **No string or decimal constants, and no timestamp ones.** `meld.literal`
+  carries a typed attribute, and the dialect has one for a date but not for
+  those. A timestamp put through as the integer it is stored as would compare
+  against the column and quietly mean another instant.
+
+  Date constants do work: `WHERE l_shipdate < DATE '1995-01-01'` runs, which
+  is what `test/tpch-q6-dates.sql` is. What does not is date arithmetic, so
+  TPC-H Q6 in the spelling its spec template uses — `DATE '1994-01-01' +
+  INTERVAL '1' YEAR` — is still turned down, because an interval has neither
+  a type nor a literal here. A distribution of the benchmark that has already
+  substituted its dates, as DuckDB's own `tpch` extension has, asks for
+  neither.
 * **`sum`, `count`, `min`, `max` and `avg`**, when combined with
   `DISTINCT` or `FILTER`. Nothing may be computed from an aggregate's
   result either, so `sum(x) / count(*)` and `HAVING` both stop at Meld.
