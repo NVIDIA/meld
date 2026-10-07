@@ -1,0 +1,15 @@
+// REQUIRES: cuda
+//
+// A date range on the GPU. The plan is the one date-filter.mlir runs on the
+// CPU, unchanged and not copied: a date is held as the count of days it is
+// on both, so the comparison against a constant is the same integer one.
+//
+// RUN: meld-run %S/date-filter.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv | FileCheck %s
+//
+// Nor does the launch shape change which rows are in the range.
+// RUN: meld-run %S/date-filter.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv | FileCheck %s
+
+// CHECK: shipped: double
+// CHECK: 180328.71

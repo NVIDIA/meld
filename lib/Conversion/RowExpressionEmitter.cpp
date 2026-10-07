@@ -311,8 +311,13 @@ FailureOr<FieldValue> RowExpressionEmitter::emitIfThen(IfThenOp ifThenOp) {
 //===----------------------------------------------------------------------===//
 
 FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
-  if (auto literalOp = dyn_cast<LiteralOp>(op))
-    return FieldValue{context_.constantOf(cast<TypedAttr>(literalOp.getValue())), Value()};
+  if (auto literalOp = dyn_cast<LiteralOp>(op)) {
+    auto value = cast<TypedAttr>(literalOp.getValue());
+    // A date is represented as the count of days from 1970-01-01.
+    if (auto dateValue = dyn_cast<DateAttr>(value))
+      value = builder_.getI32IntegerAttr(dateValue.getDays());
+    return FieldValue{context_.constantOf(value), Value()};
+  }
 
   if (auto nullOp = dyn_cast<NullOp>(op))
     return FieldValue{context_.zeroOf(context_.payloadType(nullOp.getResult().getType())),

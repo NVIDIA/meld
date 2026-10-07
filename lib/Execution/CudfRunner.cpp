@@ -37,6 +37,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/wrappers/durations.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <algorithm>
 #include <memory>
@@ -171,6 +173,15 @@ private:
     return tree_.push(ast::literal(reference));
   }
 
+  const ast::literal &dateLiteralOf(int32_t days) {
+    // cuDF stores dates as a timestamp at day resolution.
+    auto scalar = std::make_unique<cudf::timestamp_scalar<cudf::timestamp_D>>(
+        cudf::duration_D{days}, /*is_valid=*/true);
+    auto &reference = *scalar;
+    scalars_.push_back(std::move(scalar));
+    return tree_.push(ast::literal(reference));
+  }
+
   ast::tree tree_;
   std::vector<std::unique_ptr<cudf::scalar>> scalars_;
   SymbolTable &planSymbols_;
@@ -204,6 +215,8 @@ FailureOr<const ast::expression *> TreeBuilder::buildLiteral(LiteralOp literalOp
       break;
     }
   }
+  if (auto dateValue = dyn_cast<DateAttr>(value))
+    return &dateLiteralOf(dateValue.getDays());
   return literalOp.emitError() << "cuDF has no literal of type " << literalOp.getResult().getType();
 }
 
@@ -459,6 +472,8 @@ FailureOr<cudf::data_type> cudfType(Operation *op, Type fieldType) {
     return cudf::data_type(cudf::type_id::FLOAT64);
   if (fieldType.isF32())
     return cudf::data_type(cudf::type_id::FLOAT32);
+  if (isa<DateType>(fieldType))
+    return cudf::data_type(cudf::type_id::TIMESTAMP_DAYS);
   if (auto intType = dyn_cast<IntegerType>(fieldType)) {
     switch (intType.getWidth()) {
     case 1:
