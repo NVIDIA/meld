@@ -1,0 +1,11 @@
+l_returnflag,l_linestatus,l_quantity,l_extendedprice
+A,F,10.0,100.00
+A,F,20.0,200.00
+N,F,5.0,50.00
+A,O,7.0,70.00
+N,F,,30.00
+N,O,3.0,10.00
+A,F,1.0,5.00
+N,F,2.0,20.00
+A,O,4.0,40.00
+N,O,6.0,60.00

@@ -13,6 +13,8 @@ $ meld-store --encode nation=CANADA
 
 $ meld-store --decode nation=3
 CANADA
+
+$ meld-store --dictionary-encode lineitem.csv --column l_returnflag=returnflag -o lineitem.arrow
 ```
 
 ## Why
@@ -48,16 +50,29 @@ dictionary only grows, and a file written against an older one is still
 correct, so `size` is the only check the two admit: every code in the file has
 to be one the dictionary can reach.
 
+## Writing a table
+
+`--dictionary-encode` reads a CSV, replaces the named columns' strings with their
+codes, and writes Arrow IPC. The codes are an ordinary `int32` column, so the
+file records the domain each one came from in the metadata of its Arrow
+field, under `meld.dictionary`. That is the only thing saying a column is
+codes at all: a reader that does not look sees integers, which is what they
+are.
+
+`meld-sql` is the reader that does look. It declares such a column to the
+planner as `VARCHAR`, so a query groups and compares it as the strings it
+stands for, and asks this storage for them.
+
 ## What is here now
 
-No import, so no files to read: the strings are in
-`lib/FixtureDictionary.cpp`, being TPC-H's `returnflag` and `linestatus` and a
-few of its nations. Replacing them changes `FixtureStore::open` and nothing
-above it.
+The strings are in `lib/FixtureDictionary.cpp`, being TPC-H's `returnflag`
+and `linestatus` and a few of its nations. Replacing them changes
+`FixtureStore::open` and nothing above it.
 
 | | |
 | --- | --- |
 | `lib/FixtureDictionary.cpp` | A dictionary built from a list of strings, and the lists this storage has |
+| `lib/DictionaryEncode.cpp` | Writes a table with its strings stored as codes |
 | `tools/meld-store.cpp` | Asks a dictionary for a string's code and a code's string |
 
 ## Codes

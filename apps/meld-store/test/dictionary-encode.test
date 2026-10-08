@@ -1,0 +1,57 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# A table of strings written as a table of codes, and read back by Meld.
+# The file says which domain each code column belongs to, and nothing else
+# passes between the two: Meld reads the codes as the integers they are and
+# asks this storage for the strings.
+
+# RUN: meld-store --dictionary-encode %inputs/lineitem-flags.csv \
+# RUN:   --column l_returnflag=returnflag --column l_linestatus=linestatus \
+# RUN:   -o %t.arrow
+# RUN: meld-run %S/Inputs/read-flags.mlir --table t=%t.arrow \
+# RUN:   --dictionary returnflag=%inputs/returnflag.dict | FileCheck %s
+
+# CHECK: flag: string not null
+# CHECK: quantity: double
+
+# CHECK: flag:
+# CHECK: "A",
+# CHECK: "A",
+# CHECK: "N",
+# CHECK: "A",
+# CHECK: "N",
+# CHECK: "N",
+# CHECK: "A",
+# CHECK: "N",
+# CHECK: "A",
+# CHECK: "N"
+
+# A missing value is missing whether or not the column beside it is encoded.
+# CHECK: quantity:
+# CHECK: null,
+
+# A string the domain has never held cannot be stored as a code of it.
+# RUN: not meld-store --dictionary-encode %inputs/lineitem-flags.csv \
+# RUN:   --column l_returnflag=linestatus -o %t.arrow 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=STRANGER
+# STRANGER: meld-store: could not encode {{.*}}: the domain 'linestatus' has no string 'A'
+
+# RUN: not meld-store --dictionary-encode %inputs/lineitem-flags.csv \
+# RUN:   --column l_shipdate=returnflag -o %t.arrow 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOCOLUMN
+# NOCOLUMN: meld-store: could not encode {{.*}}: {{.*}} has no column 'l_shipdate'
+
+# RUN: not meld-store --dictionary-encode %inputs/lineitem-flags.csv \
+# RUN:   --column l_returnflag=atlantis -o %t.arrow 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NODOMAIN
+# NODOMAIN: meld-store: could not encode {{.*}}: the storage holds no domain 'atlantis'
+
+# RUN: not meld-store --dictionary-encode %inputs/lineitem-flags.csv -o %t.arrow 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOCOLUMNS
+# NOCOLUMNS: meld-store: pass --column <column>=<domain> to say what to encode
+
+# RUN: not meld-store --dictionary-encode %inputs/lineitem-flags.csv \
+# RUN:   --column l_returnflag=returnflag 2>&1 | FileCheck %s --check-prefix=NOOUTPUT
+# NOOUTPUT: meld-store: pass -o <path> to say where the encoded table goes

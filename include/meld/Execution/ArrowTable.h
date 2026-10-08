@@ -30,6 +30,10 @@
 
 namespace mlir::meld {
 
+/// The key a store records a code column's domain under, in the metadata of
+/// the Arrow field holding it.
+inline constexpr llvm::StringLiteral dictionaryDomainKey = "meld.dictionary";
+
 /// The Arrow type a field of a relation is stored as. Nullability is part of
 /// the dialect's type but part of the *field* in Arrow, so it is reported
 /// separately rather than being folded into the type.

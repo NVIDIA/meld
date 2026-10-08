@@ -10,6 +10,7 @@
 # libraries and includes its public headers; it reaches into neither.
 
 add_library(MeldStore STATIC
+  lib/DictionaryEncode.cpp
   lib/FixtureDictionary.cpp)
 
 # Meld is built with LLVM's flags, and a library linked into the same binary

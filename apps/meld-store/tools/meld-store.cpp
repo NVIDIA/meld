@@ -6,13 +6,15 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Says what the storage holds, and asks a dictionary for a string's code or
-// a code's string.
+// Says what the storage holds, asks a dictionary for a string's code or a
+// code's string, and writes a table with its strings stored as codes.
 //
 //===----------------------------------------------------------------------===//
 
+#include "meldstore/DictionaryEncode.h"
 #include "meldstore/FixtureDictionary.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/InitLLVM.h"
@@ -51,6 +53,20 @@ cl::opt<std::string> decodeBinding("decode",
                                             "as <domain>=<code>"),
                                    cl::value_desc("domain=code"));
 
+cl::opt<std::string> dictionaryEncodePath("dictionary-encode",
+                                          cl::desc("Read this CSV and write it with the columns "
+                                                   "named by --column stored as codes"),
+                                          cl::value_desc("path"));
+
+cl::list<std::string> encodedColumns("column",
+                                     cl::desc("A column of the table to encode, and the "
+                                              "domain to encode it against, as "
+                                              "<column>=<domain>"),
+                                     cl::value_desc("column=domain"));
+
+cl::opt<std::string> outputPath("o", cl::desc("Write the encoded table here, as Arrow IPC"),
+                                cl::value_desc("path"));
+
 /// The dictionary of `domain`, reporting when there is none.
 const FixtureDictionary *dictionaryOf(const FixtureStore &store, StringRef domain) {
   const FixtureDictionary *dictionary = store.find(domain);
@@ -76,10 +92,11 @@ int main(int argc, char **argv) {
   llvm::InitLLVM init(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "Meld's dictionary storage\n");
 
-  const unsigned asked =
-      list + !dumpDomain.empty() + !encodeBinding.empty() + !decodeBinding.empty();
+  const unsigned asked = list + !dumpDomain.empty() + !encodeBinding.empty() +
+                         !decodeBinding.empty() + !dictionaryEncodePath.empty();
   if (asked != 1) {
-    llvm::errs() << "meld-store: pass exactly one of --list, --dump, --encode, --decode\n";
+    llvm::errs() << "meld-store: pass exactly one of --list, --dump, --encode, --decode, "
+                    "--dictionary-encode\n";
     return 1;
   }
 
@@ -101,6 +118,37 @@ int main(int argc, char **argv) {
       return 1;
     for (int32_t code = 0; code < dictionary->size(); ++code)
       llvm::outs() << code << "\t" << asStringRef(dictionary->decode(code)) << "\n";
+    return 0;
+  }
+
+  if (!dictionaryEncodePath.empty()) {
+    if (outputPath.empty()) {
+      llvm::errs() << "meld-store: pass -o <path> to say where the encoded table goes\n";
+      return 1;
+    }
+
+    llvm::SmallVector<meldstore::EncodedColumn> columns;
+    for (StringRef binding : encodedColumns) {
+      StringRef name, domain;
+      std::tie(name, domain) = binding.split('=');
+      if (name.empty() || domain.empty()) {
+        llvm::errs() << "meld-store: expected --column <column>=<domain>, got '" << binding
+                     << "'\n";
+        return 1;
+      }
+      columns.push_back({name.str(), domain.str()});
+    }
+    if (columns.empty()) {
+      llvm::errs() << "meld-store: pass --column <column>=<domain> to say what to encode\n";
+      return 1;
+    }
+
+    if (arrow::Status status = dictionaryEncode(dictionaryEncodePath, columns, *store, outputPath);
+        !status.ok()) {
+      llvm::errs() << "meld-store: could not encode " << dictionaryEncodePath << ": "
+                   << status.message() << "\n";
+      return 1;
+    }
     return 0;
   }
 

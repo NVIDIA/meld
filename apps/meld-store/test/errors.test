@@ -17,7 +17,7 @@
 # RANGE: meld-store: the domain 'nation' has no code 9
 
 # RUN: not meld-store 2>&1 | FileCheck %s --check-prefix=NOTHING
-# NOTHING: meld-store: pass exactly one of --list, --dump, --encode, --decode
+# NOTHING: meld-store: pass exactly one of --list, --dump, --encode, --decode, --dictionary-encode
 
 # RUN: not meld-store --list --dump nation 2>&1 | FileCheck %s --check-prefix=BOTH
-# BOTH: meld-store: pass exactly one of --list, --dump, --encode, --decode
+# BOTH: meld-store: pass exactly one of --list, --dump, --encode, --decode, --dictionary-encode

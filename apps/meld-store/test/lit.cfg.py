@@ -22,4 +22,12 @@ config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py", "Inputs"]
 
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 
-llvm_config.add_tool_substitutions(["meld-store"], [config.meld_store_tools_dir])
+# `meld-run` is here so that one test can show the file this application
+# writes is a file Meld reads, which is the whole of what the two have to
+# agree about.
+llvm_config.add_tool_substitutions(["meld-store", "meld-run"], [config.meld_store_tools_dir])
+
+# The table encoded here is the one Meld's own execution tests read, so the
+# two hold the same rows.
+config.substitutions.append(("%inputs", os.path.join(config.meld_src_root, "test", "Execution",
+                                                     "Inputs")))

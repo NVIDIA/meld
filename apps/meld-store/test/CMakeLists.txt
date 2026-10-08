@@ -20,6 +20,6 @@ configure_lit_site_cfg(
 
 add_lit_testsuite(check-meld-store "Running the meld-store tests"
   ${CMAKE_CURRENT_BINARY_DIR}
-  DEPENDS meld-store
+  DEPENDS meld-store meld-run
   )
 set_target_properties(check-meld-store PROPERTIES FOLDER "Tests")
