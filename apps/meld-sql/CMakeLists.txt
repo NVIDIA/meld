@@ -43,9 +43,13 @@ add_llvm_executable(meld-sql tools/meld-sql.cpp)
 
 llvm_update_compile_flags(meld-sql)
 
+# MeldStore is where the strings a code column stands for come from. One
+# application reading another is what the two are: meld-store is the
+# storage, and this is a reader of it.
 target_link_libraries(meld-sql
   PRIVATE
   MeldSqlFrontend
+  MeldStore
   MLIRMeldDialect
   MLIRMeldExecution
   MLIRIR

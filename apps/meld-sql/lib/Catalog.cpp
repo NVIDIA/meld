@@ -10,6 +10,9 @@
 
 #include "meldsql/SqlPlanner.h"
 
+#include "meld/Execution/ArrowTable.h"
+#include "meld/Support/Fatal.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -20,6 +23,7 @@
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
 
 using namespace llvm;
 
@@ -67,6 +71,26 @@ Expected<std::string> sqlTypeOf(const arrow::DataType &type) {
   return meldsql::fail("Meld has no type for the Arrow type " + type.ToString());
 }
 
+/// The domain a field's codes come from, which a store records in the
+/// field's metadata, or nothing when the field holds no codes.
+std::string domainOfField(const arrow::Field &field, StringRef path) {
+  const std::shared_ptr<const arrow::KeyValueMetadata> &metadata = field.metadata();
+  if (!metadata)
+    return std::string();
+  arrow::Result<std::string> domain = metadata->Get(mlir::meld::dictionaryDomainKey);
+  if (!domain.ok())
+    return std::string();
+
+  // The codes of a domain are `int32` wherever they are, and the store that
+  // wrote the metadata wrote the column, so one that disagrees is a file
+  // nothing could have produced.
+  if (field.type()->id() != arrow::Type::INT32)
+    mlir::meld::fatal(Twine("the column '") + field.name() + "' of " + path +
+                      " holds the codes of '" + *domain + "' and is " + field.type()->ToString() +
+                      " rather than int32");
+  return *domain;
+}
+
 /// The columns of an Arrow IPC file, which states its own schema.
 Expected<std::vector<meldsql::Column>> columnsOfArrowFile(StringRef path) {
   arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> file =
@@ -81,11 +105,17 @@ Expected<std::vector<meldsql::Column>> columnsOfArrowFile(StringRef path) {
 
   std::vector<meldsql::Column> columns;
   for (const std::shared_ptr<arrow::Field> &field : (*reader)->schema()->fields()) {
+    std::string domain = domainOfField(*field, path);
+    if (!domain.empty()) {
+      columns.push_back({field->name(), "VARCHAR", std::move(domain)});
+      continue;
+    }
+
     Expected<std::string> sqlType = sqlTypeOf(*field->type());
     if (!sqlType)
       return joinErrors(meldsql::fail("the column '" + field->name() + "' of " + path + ": "),
                         sqlType.takeError());
-    columns.push_back({field->name(), *sqlType});
+    columns.push_back({field->name(), *sqlType, std::string()});
   }
   return columns;
 }
@@ -108,7 +138,7 @@ Expected<std::vector<meldsql::Column>> columnsOfCsvFile(StringRef path,
   for (const meldsql::ResultRow &row : *described) {
     if (row.size() < 2 || !row[0] || !row[1])
       return meldsql::fail("could not read the columns of " + path);
-    columns.push_back({*row[0], *row[1]});
+    columns.push_back({*row[0], *row[1], std::string()});
   }
   if (columns.empty())
     return meldsql::fail(path + " has no columns");
@@ -118,6 +148,11 @@ Expected<std::vector<meldsql::Column>> columnsOfCsvFile(StringRef path,
 } // namespace
 
 std::string meldsql::Table::name() const { return join(nameParts, "."); }
+
+StringRef meldsql::Table::domainOf(StringRef column) const {
+  auto found = llvm::find_if(columns, [&](const Column &bound) { return bound.name == column; });
+  return found == columns.end() ? StringRef() : StringRef(found->domain);
+}
 
 Error meldsql::Catalog::bind(StringRef binding) {
   auto [name, path] = binding.split('=');

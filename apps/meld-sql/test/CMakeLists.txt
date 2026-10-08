@@ -21,6 +21,6 @@ configure_lit_site_cfg(
 
 add_lit_testsuite(check-meld-sql "Running the meld-sql tests"
   ${CMAKE_CURRENT_BINARY_DIR}
-  DEPENDS meld-sql meld-run
+  DEPENDS meld-sql meld-run meld-store
   )
 set_target_properties(check-meld-sql PROPERTIES FOLDER "Tests")

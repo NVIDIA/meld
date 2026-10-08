@@ -38,6 +38,8 @@ class SqlPlanner;
 struct Column {
   std::string name;
   std::string sqlType;
+  /// The domain the column's codes come from, empty unless it holds codes.
+  std::string domain;
 };
 
 /// A table a query may read, and the file its rows come from.
@@ -55,6 +57,9 @@ struct Table {
 
   /// The dotted name, which is what Meld binds a table by.
   std::string name() const;
+
+  /// The domain `column` holds the codes of, empty when it holds none.
+  llvm::StringRef domainOf(llvm::StringRef column) const;
 };
 
 class Catalog {

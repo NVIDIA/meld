@@ -715,7 +715,7 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
     const json::Object *object = type.getAsObject();
     if (!object)
       return meldsql::fail("the column '" + name + "' of '" + table->name() + "' has no type");
-    Expected<Type> imported = meldsql::importType(*object, builder_);
+    Expected<Type> imported = meldsql::importType(*object, builder_, table->domainOf(name));
     if (!imported)
       return joinErrors(meldsql::fail("the column '" + name + "' of '" + table->name() + "': "),
                         imported.takeError());

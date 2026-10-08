@@ -169,7 +169,8 @@ std::optional<unsigned> meldsql::readFieldIndex(const json::Object &structField)
 // Types
 //===----------------------------------------------------------------------===//
 
-Expected<Type> meldsql::importType(const json::Object &type, Builder &builder) {
+Expected<Type> meldsql::importType(const json::Object &type, Builder &builder,
+                                   StringRef codeDomain) {
   Expected<StringRef> kind = soleKey(type, "a type");
   if (!kind)
     return kind.takeError();
@@ -206,6 +207,8 @@ Expected<Type> meldsql::importType(const json::Object &type, Builder &builder) {
       return fail("a timestamp of " + Twine(precision) +
                   " fractional digits is not one of the resolutions Meld has");
     valueType = meld::TimestampType::get(builder.getContext(), *unit);
+  } else if (*kind == "string" && !codeDomain.empty()) {
+    valueType = meld::DictStringType::get(builder.getContext(), codeDomain);
   } else {
     return fail("Meld has no type for Substrait's '" + *kind + "'");
   }

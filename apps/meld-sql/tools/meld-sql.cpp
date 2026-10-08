@@ -23,8 +23,11 @@
 #include "meldsql/SqlPlanner.h"
 #include "meldsql/SubstraitImporter.h"
 
+#include "meldstore/FixtureDictionary.h"
+
 #include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/Dictionary.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
@@ -155,6 +158,14 @@ Expected<std::string> readQuery() {
   return (*buffer)->getBuffer().str();
 }
 
+/// The storage holding the strings a code column's codes stand for.
+Expected<meldstore::FixtureStore> openStore() {
+  arrow::Result<meldstore::FixtureStore> store = meldstore::FixtureStore::open();
+  if (!store.ok())
+    return meldsql::fail("could not open the storage: " + store.status().message());
+  return std::move(*store);
+}
+
 /// Runs everything, so that a failure anywhere is one error to report.
 Error run() {
   Expected<std::unique_ptr<meldsql::SqlPlanner>> planner =
@@ -239,10 +250,18 @@ Error run() {
   if (gpuFragmentCacheBytes >= 0)
     options.deviceFragmentCacheBytes = gpuFragmentCacheBytes;
 
-  // No dictionary-encoded column reaches a plan from SQL yet: the binder
-  // has no type to give one, so no domain is named and none is bound.
+  // Every domain the storage holds, because a plan that names one names it
+  // by the same name the storage does and there is nothing else to look it
+  // up in. Which columns are codes was settled when the files were read.
+  Expected<meldstore::FixtureStore> store = openStore();
+  if (!store)
+    return store.takeError();
+  DictionaryMap dictionaries;
+  for (const std::shared_ptr<meldstore::FixtureDictionary> &dictionary : store->dictionaries())
+    dictionaries[dictionary->domain()] = dictionary;
+
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(**module, *inputs, tables, DictionaryMap(), options);
+      runPlan(**module, *inputs, tables, dictionaries, options);
   if (failed(outputs))
     return meldsql::fail("could not run the query");
 

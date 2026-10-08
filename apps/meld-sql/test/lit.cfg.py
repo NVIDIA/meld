@@ -26,8 +26,11 @@ llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 
 # `meld-run` is here so that one test can show the plan this application
 # prints is a plan Meld takes, which is the claim the two make about each
-# other and the only one worth checking.
-llvm_config.add_tool_substitutions(["meld-sql", "meld-run"], [config.meld_sql_tools_dir])
+# other and the only one worth checking. `meld-store` is here because it
+# writes the files holding codes, and a query over one is the only way to
+# see that the two agree about what is in them.
+llvm_config.add_tool_substitutions(["meld-sql", "meld-run", "meld-store"],
+                                   [config.meld_sql_tools_dir])
 
 # The tests read the same files Meld's own execution tests do, which is how
 # the two are comparable: the same rows, through a query rather than

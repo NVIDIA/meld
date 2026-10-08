@@ -84,6 +84,20 @@ The result is printed, or written as Arrow IPC with `-o`. `--target`,
 `--jobs`, `--chunk-rows` and the `--gpu-*` options mean what they mean to
 `meld-run`, and are passed through to Meld unchanged.
 
+### Columns stored as codes
+
+A `.arrow` file may hold a column as the codes [meld-store](../meld-store)
+gave its strings, with the domain they came from recorded in the field's
+metadata. Such a column is declared to DuckDB as `VARCHAR`, so the query is
+planned over the strings it stands for, and Meld reads and groups the
+integers it is. The strings come back at the end, which is the only place
+in the query they are needed.
+
+Nothing on the command line says so: the file does, and the strings come
+from `meld-store`, which is the storage that wrote them. A query comparing
+such a column against a string constant is still turned down, for the
+reason below.
+
 ### `--optimize`
 
 DuckDB's optimizer is off by default, and turning it on will usually produce a
@@ -107,6 +121,12 @@ functions, and no `ROLLUP`, `CUBE` or `GROUPING SETS`. Within one table:
   carries a typed attribute, and the dialect has one for a date but not for
   those. A timestamp put through as the integer it is stored as would compare
   against the column and quietly mean another instant.
+
+  A string compared against a column stored as codes is the one of these
+  the dialect does have an attribute for, and the importer does not build it
+  yet: `WHERE l_returnflag = 'A'` has to look the string up in the domain
+  before there is a code to compare, and the plan says which domain only
+  through the column on the other side.
 
   Date constants do work: `WHERE l_shipdate < DATE '1995-01-01'` runs, which
   is what `test/tpch-q6-dates.sql` is. What does not is date arithmetic, so
