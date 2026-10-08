@@ -19,6 +19,7 @@
 #include "meld/Execution/PtxCompiler.h"
 #include "meld/Execution/RunPlan.h"
 #include "meld/Execution/Target.h"
+#include "meld/Support/Fatal.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -30,7 +31,6 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
@@ -153,9 +153,7 @@ public:
 
   std::string_view decode(int32_t code) const override {
     if (code < 0 || code >= size())
-      llvm::report_fatal_error(Twine("the dictionary of '") + domain_ + "' has no code " +
-                                   Twine(code),
-                               /*GenCrashDiag=*/false);
+      fatal(Twine("the dictionary of '") + domain_ + "' has no code " + Twine(code));
     return values_[code];
   }
 

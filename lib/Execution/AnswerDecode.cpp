@@ -8,9 +8,9 @@
 
 #include "meld/Execution/AnswerDecode.h"
 
+#include "meld/Support/Fatal.h"
+
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/Twine.h"
-#include "llvm/Support/ErrorHandling.h"
 
 #include <arrow/api.h>
 
@@ -61,9 +61,7 @@ SmallVector<DecodedColumn> mlir::meld::decodedColumnsOf(RelationType answerType,
 
     auto bound = dictionaries.find(codes.getDomain());
     if (bound == dictionaries.end())
-      llvm::report_fatal_error(llvm::Twine("no dictionary bound to domain '") + codes.getDomain() +
-                                   "'",
-                               /*GenCrashDiag=*/false);
+      fatal(Twine("no dictionary bound to domain '") + codes.getDomain() + "'");
 
     columns.push_back({static_cast<unsigned>(column), bound->second.get()});
   }

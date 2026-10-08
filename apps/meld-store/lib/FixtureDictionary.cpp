@@ -8,9 +8,10 @@
 
 #include "meldstore/FixtureDictionary.h"
 
+#include "meld/Support/Fatal.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
-#include "llvm/Support/ErrorHandling.h"
 
 #include <arrow/array/builder_binary.h>
 #include <arrow/status.h>
@@ -57,9 +58,8 @@ int32_t FixtureDictionary::encode(std::string_view value) const {
 
 std::string_view FixtureDictionary::decode(int32_t code) const {
   if (code < 0 || code >= size())
-    llvm::report_fatal_error(llvm::Twine("the dictionary of '") + domain_ + "' has no code " +
-                                 llvm::Twine(code),
-                             /*GenCrashDiag=*/false);
+    mlir::meld::fatal(llvm::Twine("the dictionary of '") + domain_ + "' has no code " +
+                      llvm::Twine(code));
   return values_->GetView(code);
 }
 

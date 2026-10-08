@@ -51,8 +51,9 @@ arrow::Result<std::shared_ptr<arrow::Schema>> toArrowSchema(RelationType relatio
 /// the table's own schema, because a CSV reader marks every column
 /// nullable whatever the file holds: where the plan promises a column has
 /// no NULLs, the promise is what is tested.
-arrow::Result<std::shared_ptr<arrow::Table>>
-selectColumns(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema);
+std::shared_ptr<arrow::Table> selectColumns(const arrow::Table &table,
+                                            const std::shared_ptr<arrow::Schema> &schema,
+                                            const Twine &source);
 
 /// Reads a table from `path`, which is Arrow IPC when it ends in `.arrow` and
 /// CSV otherwise. The file supplies values, not types: `schema` says what to

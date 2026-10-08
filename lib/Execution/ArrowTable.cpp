@@ -8,6 +8,8 @@
 
 #include "meld/Execution/ArrowTable.h"
 
+#include "meld/Support/Fatal.h"
+
 #include "mlir/IR/BuiltinTypes.h"
 
 #include "llvm/ADT/SmallVector.h"
@@ -84,8 +86,8 @@ arrow::Result<std::shared_ptr<arrow::Schema>> mlir::meld::toArrowSchema(Relation
                                                                         ArrayRef<StringRef> names) {
   ArrayRef<Type> fieldTypes = relationType.getFieldTypes();
   if (names.size() != fieldTypes.size())
-    return arrow::Status::Invalid("got ", names.size(), " names for ", fieldTypes.size(),
-                                  " fields");
+    fatal(Twine("got ") + Twine(names.size()) + " names for " + Twine(fieldTypes.size()) +
+          " fields");
 
   arrow::FieldVector fields;
   fields.reserve(fieldTypes.size());
@@ -97,27 +99,28 @@ arrow::Result<std::shared_ptr<arrow::Schema>> mlir::meld::toArrowSchema(Relation
   return arrow::schema(std::move(fields));
 }
 
-arrow::Result<std::shared_ptr<arrow::Table>>
-mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema) {
+std::shared_ptr<arrow::Table>
+mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema,
+                          const Twine &source) {
   arrow::ChunkedArrayVector selected;
   selected.reserve(schema->num_fields());
+  std::string reading = ("reading " + source + ": ").str();
 
   for (const std::shared_ptr<arrow::Field> &expected : schema->fields()) {
     int index = table.schema()->GetFieldIndex(expected->name());
     if (index < 0)
-      return arrow::Status::Invalid("the plan reads a column '", expected->name(),
-                                    "' the table does not have");
+      fatal(Twine(reading) + "the plan reads a column '" + expected->name() +
+            "' the table does not have");
 
     const std::shared_ptr<arrow::Field> &found = table.field(index);
     if (!found->type()->Equals(*expected->type()))
-      return arrow::Status::Invalid("read '", expected->name(), "' as ", found->type()->ToString(),
-                                    " where the plan expects ", expected->type()->ToString());
+      fatal(Twine(reading) + "the plan reads '" + expected->name() + "' as " +
+            expected->type()->ToString() + " and the table has it as " + found->type()->ToString());
 
     const std::shared_ptr<arrow::ChunkedArray> &column = table.column(index);
     if (!expected->nullable() && column->null_count() != 0)
-      return arrow::Status::Invalid("the plan reads column '", expected->name(),
-                                    "' as a type with no NULLs, and it has ", column->null_count(),
-                                    " of them");
+      fatal(Twine(reading) + "the plan reads column '" + expected->name() +
+            "' as a type with no NULLs, and it has " + Twine(column->null_count()) + " of them");
 
     selected.push_back(column);
   }
@@ -146,7 +149,7 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
                                                       convertOptions));
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->Read());
-  return selectColumns(*table, schema);
+  return selectColumns(*table, schema, path);
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>>
@@ -156,7 +159,7 @@ readIpcTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ipc::RecordBatchFileReader> reader,
                         arrow::ipc::RecordBatchFileReader::Open(file));
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->ToTable());
-  return selectColumns(*table, schema);
+  return selectColumns(*table, schema, path);
 }
 
 } // namespace

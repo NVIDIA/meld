@@ -21,6 +21,7 @@
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
+#include "meld/Support/Fatal.h"
 
 #include "mlir/IR/Diagnostics.h"
 
@@ -583,7 +584,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
 
     auto table = tables.find(shape.tableName);
     if (table == tables.end())
-      return emitError(loc) << "no table bound to '" << shape.tableName << "'";
+      fatal(Twine("no table bound to '") + shape.tableName + "'");
 
     // One table is bound per name, and two roots may read different
     // columns of it, in different orders. The unit was compiled to read
@@ -591,14 +592,11 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // given has to be that and nothing else. Nothing is copied to do it:
     // the columns picked out are the bound table's own, which is also
     // how the fragment caches recognise them across roots.
-    arrow::Result<std::shared_ptr<arrow::Table>> read =
-        selectColumns(*table->second, shape.inputSchema);
-    if (!read.ok())
-      return emitError(loc) << "could not read '" << shape.tableName
-                            << "': " << read.status().message();
+    std::shared_ptr<arrow::Table> read =
+        selectColumns(*table->second, shape.inputSchema, Twine("table '") + shape.tableName + "'");
 
     arrow::Result<std::vector<Fragment>> fragments =
-        HostFragmentCache::fragmentsOf(**read, shape.tableName, options.chunkRows);
+        HostFragmentCache::fragmentsOf(*read, shape.tableName, options.chunkRows);
     if (!fragments.ok())
       return emitError(loc) << "could not read '" << shape.tableName
                             << "' in fragments: " << fragments.status().message();

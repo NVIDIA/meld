@@ -10,7 +10,7 @@
 // RUN: not meld-run %s --table t=%S/Inputs/lineitem-returns.csv 2>&1 \
 // RUN:   | FileCheck %s
 
-// CHECK: could not read 't': the plan reads column 'l_quantity' as a type with no NULLs, and it has 1 of them
+// CHECK: LLVM ERROR: reading table 't': the plan reads column 'l_quantity' as a type with no NULLs, and it has 1 of them
 
 meld.plan version "0.99.0" {
   meld.root names ["quantity"] {
