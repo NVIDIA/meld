@@ -267,7 +267,7 @@ Error run() {
 
   for (const std::shared_ptr<arrow::Table> &output : *outputs) {
     if (outputFilename.empty()) {
-      outs() << output->ToString() << "\n";
+      outs() << "\n" << output->ToString() << "\n";
       continue;
     }
     if (arrow::Status status = writeTable(outputFilename, *output); !status.ok())
