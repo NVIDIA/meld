@@ -181,10 +181,11 @@ CpuLaunchExecutor::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordB
   return CpuLaunchExecutor(std::move(prepared));
 }
 
-arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code) {
+arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
+                                                   ArrayRef<uint8_t> literals) {
   int64_t written = 0;
   state->status = meldStatusOk;
-  code(/*start=*/0, /*stride=*/1, static_cast<int64_t>(state->inputRows.size()),
+  code(/*start=*/0, /*stride=*/1, static_cast<int64_t>(state->inputRows.size()), literals.data(),
        state->inputPointers.data(), state->inputRows.data(), state->outputPointers.data(), &written,
        &state->status);
   if (!state->groups.groups() && written > state->capacity)

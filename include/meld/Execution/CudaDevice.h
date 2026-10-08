@@ -104,11 +104,14 @@ public:
   /// card as `shape` says, and returns the rows it produced, or the code
   /// it reported instead of them.
   ///
+  /// `literals` is the unit's buffer, which goes over with the launch.
+  ///
   /// A unit that groups leaves each group wherever its keys hashed to and
   /// says nothing about how many it met, so what comes back is squeezed
   /// down to the groups there are: the room made for it was the table's
   /// slots, and the rows returned are fewer.
-  arrow::Result<LaunchAnswer> run(StringRef kernel, GpuLaunchShape shape);
+  arrow::Result<LaunchAnswer> run(StringRef kernel, GpuLaunchShape shape,
+                                  ArrayRef<uint8_t> literals);
 
 private:
   friend class CudaDevice;

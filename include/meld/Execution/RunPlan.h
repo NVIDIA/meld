@@ -117,9 +117,10 @@ struct RunOptions {
 ///
 /// `dictionaries` binds the domains the plan names, which is what the
 /// strings it compares against are encoded with. It is read while the plan
-/// is compiled rather than while it runs: a code is a constant in the
-/// compiled unit by then, which also means two plans comparing against one
-/// string are the same units only if the same dictionary resolved it.
+/// is compiled rather than while it runs: a string is a code by the time
+/// the plan is lowered, and that code goes into the plan's literal buffer
+/// like any other value, so two plans are the same units whichever
+/// strings they name and whichever dictionary resolved them.
 ///
 /// An input table is read in fragments, and the fragments are dealt out
 /// among the calls of the compiled unit that are to read them: a share

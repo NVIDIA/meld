@@ -17,6 +17,7 @@
 #define MELD_LIB_CONVERSION_EMITCONTEXT_H
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
+#include "meld/Execution/LiteralBuffer.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -101,6 +102,22 @@ public:
   /// It's defined at the top of the function.
   Value constantOf(TypedAttr value);
 
+  /// Says that the unit being built reads its literals through `pointer`,
+  /// the argument it was handed them in; the loads go at the top of the
+  /// block that argument belongs to.
+  void setLiteralsBuffer(Value pointer);
+
+  /// The value `literalOp` comes to: `value` loaded out of the unit's
+  /// literal buffer rather than written into the code.
+  ///
+  /// A slot per literal of the plan and not per distinct value, so that
+  /// where a value sits never depends on the value — which is what lets
+  /// two plans alike but for their values share a unit.
+  Value getLiteral(Operation *literalOp, TypedAttr value);
+
+  /// The literals this unit reads, in the order its buffer holds them.
+  ArrayRef<Attribute> literals() const { return literals_; }
+
   Value constantIndex(int64_t value);
   Value constantI64(int64_t value);
   Value constantTrue();
@@ -139,6 +156,17 @@ private:
 
   /// Constants cache, by function.
   DenseMap<std::pair<Block *, Attribute>, Value> constants_;
+
+  /// Where the unit's literals are, where their loads go, and how much of
+  /// the buffer the slots handed out so far take.
+  Value literalsPointer_;
+  Block *literalsEntry_ = nullptr;
+  int64_t literalBytes_ = 0;
+
+  /// What the buffer holds, in slot order, and the load each literal was
+  /// given, so that one read twice is loaded once.
+  SmallVector<Attribute> literals_;
+  DenseMap<Operation *, Value> literalValues_;
 };
 
 } // namespace mlir::meld

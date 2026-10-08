@@ -529,9 +529,10 @@ struct KernelAnswer {
 };
 
 /// Runs `function` over every fragment of `inputs`, writing into
-/// `outputs`.
+/// `outputs` and reading its literals from `literals`.
 arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &inputs,
-                                   const DeviceTable &outputs, GpuLaunchShape shape) {
+                                   const DeviceTable &outputs, GpuLaunchShape shape,
+                                   ArrayRef<uint8_t> literals) {
   // The output table is an array of pointers, and a unit reads it the same
   // way it reads anything else, so it has to be on the device too. The
   // input side is already there: its arrays were built as the fragments
@@ -539,6 +540,12 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer outputTable,
                         DeviceBuffer::copyOf(outputs.pointers.data(), outputs.pointerBytes()));
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer writtenRows, DeviceBuffer::zeroed(sizeof(int64_t)));
+
+  // A copy per launch rather than one kept beside the compiled code: the
+  // bytes are few, and the code is shared by plans that differ in them.
+  ARROW_ASSIGN_OR_RAISE(
+      DeviceBuffer literalBuffer,
+      DeviceBuffer::copyOf(literals.data(), static_cast<int64_t>(literals.size())));
 
   // Cleared, which is the launch having nothing to report.
   ARROW_ASSIGN_OR_RAISE(DeviceBuffer status, DeviceBuffer::zeroed(sizeof(MeldStatus)));
@@ -548,6 +555,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   int64_t start = 0;
   int64_t stride = 1;
   int64_t fragments = inputs.count;
+  CUdeviceptr literalPointer = literalBuffer.get();
   CUdeviceptr inputTablePointer = inputs.inputs.get();
   CUdeviceptr inputRowsPointer = inputs.inputRows.get();
   CUdeviceptr outputTablePointer = outputTable.get();
@@ -556,6 +564,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   void *arguments[] = {&start,
                        &stride,
                        &fragments,
+                       &literalPointer,
                        &inputTablePointer,
                        &inputRowsPointer,
                        &outputTablePointer,
@@ -931,7 +940,8 @@ CudaLaunchExecutor &CudaLaunchExecutor::operator=(CudaLaunchExecutor &&) noexcep
 
 CudaLaunchExecutor::~CudaLaunchExecutor() = default;
 
-arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchShape shape) {
+arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchShape shape,
+                                                    ArrayRef<uint8_t> literals) {
   const CudaDevice::State &card = *state->device->state;
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(card.context), "use a context");
 
@@ -940,7 +950,7 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
                           "find a compiled unit");
 
   ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
-                        launch(function, state->inputs, state->outputs.device, shape));
+                        launch(function, state->inputs, state->outputs.device, shape, literals));
   int64_t written = answer.written;
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",

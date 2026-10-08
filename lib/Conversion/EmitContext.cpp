@@ -68,6 +68,35 @@ Value EmitContext::constantOf(TypedAttr value) {
   return cached;
 }
 
+void EmitContext::setLiteralsBuffer(Value pointer) {
+  literalsPointer_ = pointer;
+  literalsEntry_ = cast<BlockArgument>(pointer).getOwner();
+}
+
+Value EmitContext::getLiteral(Operation *literalOp, TypedAttr value) {
+  Value &loaded = literalValues_[literalOp];
+  if (loaded)
+    return loaded;
+
+  LiteralSlot slot = literalSlotAfter(value.getType(), literalBytes_);
+  literalBytes_ = slot.offset + slot.bytes;
+  literals_.push_back(value);
+
+  // At the top of the unit, which is above every loop in it. Nothing
+  // writes to the buffer while a call runs, hence the invariant load.
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(literalsEntry_);
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, builder_.getI8Type(), literalsPointer_,
+                                          ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(slot.offset)},
+                                          LLVM::GEPNoWrapFlags::inbounds);
+  loaded = builder_.create<LLVM::LoadOp>(loc_, value.getType(), at,
+                                         /*alignment=*/static_cast<unsigned>(slot.bytes),
+                                         /*isVolatile=*/false, /*isNonTemporal=*/false,
+                                         /*isInvariant=*/true);
+  return loaded;
+}
+
 Value EmitContext::constantIndex(int64_t value) { return constantOf(builder_.getIndexAttr(value)); }
 
 Value EmitContext::constantI64(int64_t value) {

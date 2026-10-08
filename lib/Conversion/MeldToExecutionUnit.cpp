@@ -41,6 +41,10 @@
 // answer drops is still a column a row is folded into, and one it repeats
 // has two places to be.
 //
+// The values the plan was written with are not lowered into the loop at
+// all: a unit is handed a buffer of its literals and loads each of them
+// above the fragments. See `Execution/LiteralBuffer.h`.
+//
 // A sort at the top of a root is not lowered here either, and for the
 // reason a unit exists at all: it streams one row at a time and holds
 // only the one, where putting rows in order is a question about all of
@@ -70,6 +74,7 @@
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/LiteralBuffer.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -416,11 +421,12 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
                                                    : rootOp.getRelationType().getFieldTypes());
 
   Value start = arguments[0], stride = arguments[1], numFragments = arguments[2];
-  Value inputs = arguments[3];
-  Value inputRows = arguments[4];
-  outputTable_ = arguments[5];
-  outputRowsPointer_ = arguments[6];
-  statusPointer_ = arguments[7];
+  context_.setLiteralsBuffer(arguments[3]);
+  Value inputs = arguments[4];
+  Value inputRows = arguments[5];
+  outputTable_ = arguments[6];
+  outputRowsPointer_ = arguments[7];
+  statusPointer_ = arguments[8];
 
   // A grouped aggregation keeps its running totals in a table it builds in
   // the output buffers, which has to be laid out before any row claims a
@@ -591,8 +597,10 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
   Type i64 = builder.getI64Type();
   Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
-  FunctionType signature =
-      builder.getFunctionType({i64, i64, i64, pointer, pointer, pointer, pointer, pointer}, {});
+  FunctionType signature = builder.getFunctionType(
+      {i64, i64, i64, pointer, pointer, pointer, pointer, pointer, pointer}, {});
+
+  SmallVector<Attribute> unitLiterals;
 
   unsigned unitIndex = 0;
   for (PlanOp planOp : llvm::to_vector(module.getOps<PlanOp>())) {
@@ -610,10 +618,18 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
       bodyBuilder.create<func::ReturnOp>(rootOp.getLoc());
+
+      unitLiterals.push_back(builder.getArrayAttr(context.literals()));
     }
 
     planOp.erase();
   }
+
+  // A plan with no values written into it says nothing, so a module
+  // carrying the attribute is one where some unit reads a literal.
+  if (llvm::any_of(unitLiterals,
+                   [](Attribute literals) { return !cast<ArrayAttr>(literals).empty(); }))
+    module->setAttr(unitLiteralsAttrName, builder.getArrayAttr(unitLiterals));
 }
 
 } // namespace

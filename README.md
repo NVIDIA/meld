@@ -43,6 +43,11 @@ What is there:
   of the units it was compiled from, so a plan that lowers to units already compiled in this
   process runs that code rather than compiling it again — the machine code on a CPU, and on a GPU
   both the PTX and the image the driver assembles from it;
+- the values a query is written with left out of the code that uses them. Compiling a plan answers
+  with a buffer of its literals as well as its units, and a unit loads each value once, above its
+  loops, from the offset it was compiled with. Every literal goes this way, a date filtered on and
+  the `42` of `SELECT x + 42` alike, and so does the code a string encodes to, so two queries
+  differing only in their values are the same units and the second finds its code compiled;
 - fragment columns kept where they were last wanted, so that a query reading rows another query
   has already laid out in host memory, or already copied onto a card, finds them rather than making
   them again. A column crosses the bus once instead of once a launch, and what a card holds outlives

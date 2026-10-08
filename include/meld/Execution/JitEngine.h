@@ -35,6 +35,9 @@ public:
   /// the same units at the same level, so an engine is shared rather than
   /// owned: two plans that lower to the same units are compiled once in a
   /// process. Optimization level is part of the key.
+  /// Queries differing only in the values they are written with lower to
+  /// the same units; `module` carries those values away afterwards, as
+  /// `LiteralBuffer.h` says.
   static FailureOr<std::shared_ptr<JitEngine>>
   compile(ModuleOp module, const DictionaryMap *dictionaries = nullptr, unsigned optimise = 3);
 

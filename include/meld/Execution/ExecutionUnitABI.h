@@ -28,8 +28,9 @@ namespace mlir::meld {
 /// An execution unit is one compiled function, fusing everything between two
 /// points where rows have to be written out. It is called as
 ///
-///     void unit(int64_t start, int64_t stride,
-///               int64_t numFragments, void **inputs, const int64_t *inputRows,
+///     void unit(int64_t start, int64_t stride, int64_t numFragments,
+///               const void *literals,
+///               void **inputs, const int64_t *inputRows,
 ///               void **outputs, int64_t *outputRows, MeldStatus *status);
 ///
 /// and runs, in every one of the `numFragments` fragments it is handed, the
@@ -38,6 +39,10 @@ namespace mlir::meld {
 /// `start` and `stride` are what make one body serve both targets: a CPU
 /// thread passes its own index and the number of threads, a GPU lane passes
 /// the thread index and the grid stride. Meld generates the loop once.
+///
+/// `literals` holds the values the plan was written with, which a unit
+/// loads rather than carries; it is null for a unit that reads none. See
+/// `Execution/LiteralBuffer.h`.
 ///
 /// A fragment is one record batch of an input table, and a unit is handed
 /// several because a table is rarely one: it may be backed by a file
@@ -183,9 +188,9 @@ struct GroupShape {
 };
 
 /// The type of a compiled execution unit, as the runtime calls it.
-using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numFragments, void **inputs,
-                                 const int64_t *inputRows, void **outputs, int64_t *outputRows,
-                                 MeldStatus *status);
+using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numFragments,
+                                 const void *literals, void **inputs, const int64_t *inputRows,
+                                 void **outputs, int64_t *outputRows, MeldStatus *status);
 
 /// The name the lowering gives the function it generates for a root.
 inline constexpr const char *executionUnitPrefix = "meld_unit_";

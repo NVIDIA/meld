@@ -20,6 +20,7 @@
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
+#include "meld/Execution/LiteralBuffer.h"
 #include "meld/Execution/PtxCompiler.h"
 #include "meld/Support/Fatal.h"
 
@@ -135,6 +136,10 @@ struct CompiledUnit {
   /// The machine code of the unit, when it runs on this machine.
   ExecutionUnitFn code = nullptr;
 
+  /// The unit's literal buffer, owned by the compiled plan it came out
+  /// of. Empty for a unit that reads none.
+  ArrayRef<uint8_t> literals;
+
 #if MELD_ENABLE_CUDA
   /// The card the unit was loaded onto, the name it answers to there and
   /// the shape its launches were asked to have, when it runs on a GPU.
@@ -218,7 +223,7 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
         ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared,
                               CpuLaunchExecutor::prepareInputAndOutput(
                                   launch.fragments, outputSchema, capacity, groups));
-        return prepared.run(unit.code);
+        return prepared.run(unit.code, unit.literals);
       });
 }
 
@@ -242,7 +247,7 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
         ARROW_ASSIGN_OR_RAISE(
             CudaLaunchExecutor prepared,
             unit.device->prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
-        return prepared.run(unit.kernel, shape);
+        return prepared.run(unit.kernel, shape, unit.literals);
       });
 }
 #endif
@@ -295,6 +300,11 @@ struct CompiledPlan {
   std::unique_ptr<CudaDevice> gpuDevice;
   GpuLaunchShape gpuLaunchShape;
 #endif
+
+  /// One literal buffer per unit. The plan's and not the code's: the
+  /// code is shared with every plan that lowered to the same units, and
+  /// what tells those plans apart is here.
+  std::vector<LiteralBuffer> literals;
 };
 
 /// The `index`th unit of `plan`, wherever the plan was compiled to run
@@ -304,6 +314,8 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   CompiledUnit unit;
   unit.aggregation = aggregation;
   unit.groupTableSlots = options.groupTableSlots;
+  if (index < plan.literals.size())
+    unit.literals = plan.literals[index];
 
 #if MELD_ENABLE_CUDA
   if (plan.gpuDevice) {
@@ -704,6 +716,11 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
     llvm_unreachable("an unavailable target was reported as available");
 #endif
   }
+
+  // After the lowering, which is what settles the slots. The code that
+  // came back may have been compiled for another plan; this buffer is
+  // what makes it this one's.
+  compiledPlan.literals = literalBuffersOf(module);
   return compiledPlan;
 }
 

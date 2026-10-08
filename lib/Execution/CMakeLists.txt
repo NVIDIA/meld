@@ -7,6 +7,7 @@ set(MELD_EXECUTION_SOURCES
   CpuLaunchExecutor.cpp
   FragmentCache.cpp
   JitEngine.cpp
+  LiteralBuffer.cpp
   RunPlan.cpp
   Target.cpp)
 set(MELD_EXECUTION_LIBS)

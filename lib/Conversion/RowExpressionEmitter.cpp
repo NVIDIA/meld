@@ -362,7 +362,7 @@ FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
         return literalOp.emitError() << "no dictionary bound to domain '" << domain << "'";
       value = builder_.getI32IntegerAttr(dictionary->encode(text.getValue()));
     }
-    return FieldValue{context_.constantOf(value), Value()};
+    return FieldValue{context_.getLiteral(literalOp, value), Value()};
   }
 
   if (auto nullOp = dyn_cast<NullOp>(op))

@@ -37,6 +37,9 @@ void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target,
 /// compiled from them is decided by once the pipeline above has had them.
 /// A unit carries all it does by that point, bar the runtime functions it
 /// calls, and those are the same for all plans.
+/// It leaves out the values the plan was written with, which sit on the
+/// module rather than in a unit, so two plans alike but for those are one
+/// text here. See `LiteralBuffer.h`.
 std::string executionUnitText(ModuleOp module);
 
 } // namespace meld
