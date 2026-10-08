@@ -221,12 +221,18 @@ FailureOr<const ast::expression *> TreeBuilder::buildLiteral(LiteralOp literalOp
   }
   if (auto dateValue = dyn_cast<DateAttr>(value))
     return &dateLiteralOf(dateValue.getDays());
-  if (auto dictValue = dyn_cast<DictStringAttr>(value)) {
-    auto dictionary = dictionaries_.find(dictValue.getDomain());
-    if (dictionary == dictionaries_.end())
+  // A string is a code of the domain it is compared against, and an
+  // integer to cuDF from there on. One the dictionary does not hold gets
+  // `notInDictionary`, which no code equals.
+  if (auto text = dyn_cast<StringConstantAttr>(value)) {
+    StringRef domain = domainOfStringConstant(literalOp.getResult());
+    if (domain.empty())
       return literalOp.emitError()
-             << "no dictionary bound to domain '" << dictValue.getDomain() << "'";
-    return &literalOf<int32_t>(dictionary->second->encode(dictValue.getValue()));
+             << "a string compared against nothing stored as codes, so it is of no domain";
+    auto dictionary = dictionaries_.find(domain);
+    if (dictionary == dictionaries_.end())
+      return literalOp.emitError() << "no dictionary bound to domain '" << domain << "'";
+    return &literalOf<int32_t>(dictionary->second->encode(text.getValue()));
   }
   return literalOp.emitError() << "cuDF has no literal of type " << literalOp.getResult().getType();
 }

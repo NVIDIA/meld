@@ -115,7 +115,7 @@ meld.plan version "0.99.0" {
     %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
     %p = meld.project %t {
     ^bb0(%x: i32):
-      // expected-error @+1 {{'meld.call' op operand #0 must be variadic of a Meld scalar type, optionally nullable, but got '!meld.relation<i32>'}}
+      // expected-error @+1 {{'meld.call' op operand #0 must be variadic of a Meld scalar type, optionally nullable, or a string constant, but got '!meld.relation<i32>'}}
       %r = meld.call @count(%t) : (!meld.relation<i32>) -> i32
       meld.yield %r : i32
     } : !meld.relation<i32>

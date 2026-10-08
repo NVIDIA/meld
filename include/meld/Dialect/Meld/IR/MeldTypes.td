@@ -81,6 +81,25 @@ def Meld_DictStringType : Meld_Type<"DictString", "dict_string"> {
   let genVerifyDecl = 1;
 }
 
+def Meld_StringType : Meld_Type<"String", "string"> {
+  let summary = "a string constant, of a domain not yet decided";
+  let description = [{
+    The only string the dialect has: the text, and nothing else. A query's
+    `'A'` says nothing about which strings it is one of, so there is
+    nothing more to hold.
+
+    What gives it a domain is the call comparing it against a
+    `!meld.dict_string`, which is the one place it may be used; a lowering
+    reads the domain off that call and the dictionary bound to it gives
+    the code. A column holds codes and never this, so `!meld.string` is
+    not a field type.
+
+    ```mlir
+    !meld.string
+    ```
+  }];
+}
+
 //===----------------------------------------------------------------------===//
 // Nullability
 //===----------------------------------------------------------------------===//
@@ -147,5 +166,14 @@ def Meld_ScalarType : Type<
 def Meld_FieldType : Type<
     CPred<"::mlir::meld::isFieldType($_self)">,
     "a Meld scalar type, optionally nullable", "::mlir::Type">;
+
+// A string constant is neither, which is what keeps it out of a relation:
+// it may be written and it may be an argument, and that is all.
+
+def Meld_LiteralType : AnyTypeOf<[Meld_ScalarType, Meld_StringType],
+    "a Meld scalar type, or a string constant">;
+
+def Meld_ArgumentType : AnyTypeOf<[Meld_FieldType, Meld_StringType],
+    "a Meld scalar type, optionally nullable, or a string constant">;
 
 #endif // MELD_DIALECT_MELD_IR_MELDTYPES_TD

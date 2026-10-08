@@ -1,22 +1,22 @@
 // RUN: meld-opt --split-input-file --verify-diagnostics %s
 
 // Integer widths Substrait has no spelling for are not literal types either.
-// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'i7'}}
+// expected-error @+1 {{result #0 must be a Meld scalar type, or a string constant, but got 'i7'}}
 %a = meld.literal 3 : i7
 
 // -----
 
-// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'index'}}
+// expected-error @+1 {{result #0 must be a Meld scalar type, or a string constant, but got 'index'}}
 %a = meld.literal 3 : index
 
 // -----
 
-// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'si32'}}
+// expected-error @+1 {{result #0 must be a Meld scalar type, or a string constant, but got 'si32'}}
 %a = meld.literal 3 : si32
 
 // -----
 
-// expected-error @+1 {{result #0 must be a Meld scalar type, but got 'f16'}}
+// expected-error @+1 {{result #0 must be a Meld scalar type, or a string constant, but got 'f16'}}
 %a = meld.literal 3.0 : f16
 
 // -----
@@ -57,13 +57,6 @@
 // February; 2000 is the four-hundred-year exception to that, and does.
 // expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '1900-02-29'}}
 %a = meld.literal #meld.date<"1900-02-29">
-
-// -----
-
-// Which dictionary the string is to be looked up in is the one thing the
-// literal has to say.
-// expected-error @+1 {{expected the name of a dictionary domain, got an empty one}}
-%a = meld.literal #meld.dict_string<"", "ALGERIA">
 
 // -----
 

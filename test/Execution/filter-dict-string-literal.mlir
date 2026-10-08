@@ -1,9 +1,11 @@
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   --dictionary returnflag=%S/Inputs/returnflag.dict | FileCheck %s
 
-// The plan asks for a string; the dictionary bound to the domain says which
-// code that is. 'N' is the second string stored, so it is code 1, which is
-// the flag of the five rows priced 50, 30, 10, 20 and 60.
+// The plan asks for a string of no stated domain; the column it is compared
+// against is of one, and that is the domain it is a string of. The
+// dictionary bound to that domain says which code it is: 'N' is the second
+// string stored, so it is code 1, which is the flag of the five rows priced
+// 50, 30, 10, 20 and 60.
 
 // CHECK:      price:
 // CHECK:      50
@@ -31,9 +33,9 @@ meld.plan version "0.99.0" {
 
     %returned = meld.filter %lineitem {
     ^bb0(%flag: !meld.dict_string<"returnflag">, %price: f64):
-      %n = meld.literal #meld.dict_string<"returnflag", "N">
+      %n = meld.literal #meld.string<"N">
       %keep = meld.call @eq(%flag, %n)
-          : (!meld.dict_string<"returnflag">, !meld.dict_string<"returnflag">) -> i1
+          : (!meld.dict_string<"returnflag">, !meld.string) -> i1
       meld.yield %keep : i1
     }
 
@@ -52,9 +54,9 @@ meld.plan version "0.99.0" {
 
     %returned = meld.filter %lineitem {
     ^bb0(%flag: !meld.dict_string<"returnflag">, %price: f64):
-      %absent = meld.literal #meld.dict_string<"returnflag", "ATLANTIS">
+      %absent = meld.literal #meld.string<"ATLANTIS">
       %keep = meld.call @eq(%flag, %absent)
-          : (!meld.dict_string<"returnflag">, !meld.dict_string<"returnflag">) -> i1
+          : (!meld.dict_string<"returnflag">, !meld.string) -> i1
       meld.yield %keep : i1
     }
 

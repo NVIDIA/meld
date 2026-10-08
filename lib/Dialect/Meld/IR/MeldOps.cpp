@@ -161,6 +161,18 @@ RootOrdering mlir::meld::rootOrderingOf(RootOp rootOp) {
   return ordering;
 }
 
+StringRef mlir::meld::domainOfStringConstant(Value value) {
+  for (Operation *user : value.getUsers()) {
+    auto callOp = dyn_cast<CallOp>(user);
+    if (!callOp)
+      continue;
+    for (Value argument : callOp.getArguments())
+      if (auto dictType = dyn_cast<DictStringType>(valueTypeOf(argument.getType())))
+        return dictType.getDomain();
+  }
+  return StringRef();
+}
+
 AggregateAnswer mlir::meld::aggregateAnswerOf(RootOp rootOp) {
   // What stands between the aggregation and the yield, nearest the yield
   // first. Only projections can: anything else is a stage the rows go

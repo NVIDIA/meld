@@ -120,6 +120,16 @@ Expected<TypedAttr> dateOfText(const json::Value &value, Builder &builder) {
   return cast<TypedAttr>(meld::DateAttr::get(builder.getContext(), *days));
 }
 
+/// A string constant, which is the text and no more: which domain's
+/// strings it is one of is settled by what it is compared against, and
+/// that is not here.
+Expected<TypedAttr> stringConstant(const json::Value &value, Builder &builder) {
+  std::optional<StringRef> text = value.getAsString();
+  if (!text)
+    return meldsql::fail("a string literal is not a string");
+  return cast<TypedAttr>(meld::StringConstantAttr::get(builder.getContext(), *text));
+}
+
 /// A floating-point literal, whose special values protobuf writes as the
 /// strings JSON has no numbers for.
 Expected<double> floatValue(const json::Value &value, const Twine &what) {
@@ -207,8 +217,12 @@ Expected<Type> meldsql::importType(const json::Object &type, Builder &builder,
       return fail("a timestamp of " + Twine(precision) +
                   " fractional digits is not one of the resolutions Meld has");
     valueType = meld::TimestampType::get(builder.getContext(), *unit);
-  } else if (*kind == "string" && !codeDomain.empty()) {
-    valueType = meld::DictStringType::get(builder.getContext(), codeDomain);
+  } else if (*kind == "string") {
+    // A column of strings is a column of codes, and the catalog says of
+    // which domain. Anywhere else a string is a constant, of no domain
+    // until it is compared against a column.
+    valueType = codeDomain.empty() ? Type(meld::StringType::get(builder.getContext()))
+                                   : meld::DictStringType::get(builder.getContext(), codeDomain);
   } else {
     return fail("Meld has no type for Substrait's '" + *kind + "'");
   }
@@ -295,19 +309,13 @@ Expected<TypedAttr> meldsql::importLiteral(const json::Object &literal, Builder 
   if (kind == "date")
     return dateOfDays(*value, builder);
 
+  if (kind == "string")
+    return stringConstant(*value, builder);
+
   // A timestamp and a decimal are values the dialect has no attribute to
   // hold. Saying so is better than approximating, since a timestamp read
   // as the integer it is stored as would compare against a timestamp
   // column and silently mean another instant.
-  //
-  // A string is the one of these a query is likely to have asked for
-  // without meaning to, because a temporal constant is written as the text
-  // of it and a cast. The cast is where `importLiteralAs` reads the text as
-  // the value, so reaching here means there was none and the plan is asking
-  // for a string of its own.
-  if (kind == "string")
-    return fail("Meld has no string literal, and the plan has one of '" +
-                value->getAsString().value_or("") + "'");
   return fail("Meld has no literal of Substrait's '" + kind + "'");
 }
 
@@ -370,6 +378,12 @@ Expected<TypedAttr> meldsql::importLiteralAs(const json::Object &literal, Type t
       return TypedAttr();
     return cast<TypedAttr>(
         builder.getIntegerAttr(integerType, widened.trunc(integerType.getWidth())));
+  }
+
+  if (isa<meld::StringType>(valueType)) {
+    if (kind != "string")
+      return TypedAttr();
+    return stringConstant(*value, builder);
   }
 
   if (isa<meld::DateType>(valueType)) {

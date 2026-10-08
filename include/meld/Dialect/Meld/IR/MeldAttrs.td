@@ -49,30 +49,29 @@ def Meld_DateAttr : Meld_Attr<"Date", "date", [TypedAttrInterface]> {
 // Dictionary-encoded strings
 //===----------------------------------------------------------------------===//
 
-def Meld_DictStringAttr : Meld_Attr<"DictString", "dict_string", [TypedAttrInterface]> {
-  let summary = "a string constant compared against dictionary codes";
+def Meld_StringConstantAttr : Meld_Attr<"StringConstant", "string", [TypedAttrInterface]> {
+  let summary = "a string constant";
   let description = [{
-    The value of a `meld.literal` of type `!meld.dict_string`, held as the
-    string rather than as the code of it: the code depends on which
-    dictionary serves the domain, and the plan is written before one is
-    bound. Resolving it is part of binding a plan to its data, as binding a
-    table name to a file is.
+    The value of a `meld.literal` of type `!meld.string`: the text, held as
+    the text and not as a code.
 
-    A string the dictionary does not hold resolves to `notInDictionary`,
-    which equals no code, so a comparison against it finds nothing.
+    Which code it stands for is two things away. The domain is the one of
+    the column it is compared against, which the plan says and a lowering
+    reads off the call; the code within that domain is whichever dictionary
+    is bound to it when the plan is run, as a table name is bound to a file.
+    A string the dictionary does not hold becomes `notInDictionary`, which
+    equals no code, so a comparison against it finds nothing.
 
     ```mlir
-    %algeria = meld.literal #meld.dict_string<"country", "ALGERIA">
+    %algeria = meld.literal #meld.string<"ALGERIA">
     ```
   }];
 
-  let parameters = (ins StringRefParameter<>:$domain, StringRefParameter<>:$value);
-  let assemblyFormat = "`<` $domain `,` $value `>`";
-  let genVerifyDecl = 1;
+  let parameters = (ins StringRefParameter<>:$value);
+  let assemblyFormat = "`<` $value `>`";
 
   let extraClassDeclaration = [{
-    /// `!meld.dict_string` of this attribute's domain, which is the only
-    /// type it can have.
+    /// `!meld.string`, which is the only type this attribute can have.
     ::mlir::Type getType() const;
   }];
 }

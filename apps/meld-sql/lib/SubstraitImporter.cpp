@@ -159,7 +159,11 @@ private:
   // Expressions
   //===--------------------------------------------------------------------===//
 
-  Expected<Value> importExpression(const json::Object &expression, const Scope &scope);
+  /// An expression of a row. `stringAllowed` says whether a string
+  /// constant is one of the things it may turn out to be, which only a
+  /// call's argument is.
+  Expected<Value> importExpression(const json::Object &expression, const Scope &scope,
+                                   bool stringAllowed = false);
   Expected<Value> importSelection(const json::Object &selection, const Scope &scope);
   Expected<Value> importLiteralExpression(const json::Object &literal);
   Expected<Value> importScalarFunction(const json::Object &call, const Scope &scope);
@@ -410,7 +414,7 @@ Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call,
       if (!value)
         return meldsql::fail("a function argument that is a type or an enumeration rather "
                              "than a value");
-      Expected<Value> imported = importExpression(*value, scope);
+      Expected<Value> imported = importExpression(*value, scope, /*stringAllowed=*/true);
       if (!imported)
         return imported.takeError();
       values.push_back(*imported);
@@ -426,7 +430,7 @@ Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call,
     const json::Object *value = entry.getAsObject();
     if (!value)
       return meldsql::fail("a function argument that is not an object");
-    Expected<Value> imported = importExpression(*value, scope);
+    Expected<Value> imported = importExpression(*value, scope, /*stringAllowed=*/true);
     if (!imported)
       return imported.takeError();
     values.push_back(*imported);
@@ -619,22 +623,33 @@ Expected<Value> Importer::importIfThen(const json::Object &ifThen, const Scope &
   return ifThenOp.getResult();
 }
 
-Expected<Value> Importer::importExpression(const json::Object &expression, const Scope &scope) {
-  if (const json::Object *selection = expression.getObject("selection"))
-    return importSelection(*selection, scope);
-  if (const json::Object *literal = expression.getObject("literal"))
-    return importLiteralExpression(*literal);
-  if (const json::Object *call = expression.getObject("scalarFunction"))
-    return importScalarFunction(*call, scope);
-  if (const json::Object *cast = expression.getObject("cast"))
-    return importCast(*cast, scope);
-  if (const json::Object *ifThen = expression.getObject("ifThen"))
-    return importIfThen(*ifThen, scope);
+Expected<Value> Importer::importExpression(const json::Object &expression, const Scope &scope,
+                                           bool stringAllowed) {
+  Expected<Value> value = [&]() -> Expected<Value> {
+    if (const json::Object *selection = expression.getObject("selection"))
+      return importSelection(*selection, scope);
+    if (const json::Object *literal = expression.getObject("literal"))
+      return importLiteralExpression(*literal);
+    if (const json::Object *call = expression.getObject("scalarFunction"))
+      return importScalarFunction(*call, scope);
+    if (const json::Object *cast = expression.getObject("cast"))
+      return importCast(*cast, scope);
+    if (const json::Object *ifThen = expression.getObject("ifThen"))
+      return importIfThen(*ifThen, scope);
 
-  if (expression.size() == 1)
-    return meldsql::fail("Meld has no expression for Substrait's '" +
-                         StringRef(expression.begin()->first) + "'");
-  return meldsql::fail("an expression that is not one of Substrait's");
+    if (expression.size() == 1)
+      return meldsql::fail("Meld has no expression for Substrait's '" +
+                           StringRef(expression.begin()->first) + "'");
+    return meldsql::fail("an expression that is not one of Substrait's");
+  }();
+
+  // A string is only ever compared against a column of codes, which is
+  // what says which strings it is one of. Anywhere else it is a value Meld
+  // has no type for, and would be one the verifier turned down.
+  if (value && !stringAllowed && isa<StringType>(meldsql::valueTypeOf(value->getType())))
+    return meldsql::fail("a string outside a comparison with a column of codes, which is the "
+                         "only string Meld has");
+  return value;
 }
 
 //===----------------------------------------------------------------------===//
@@ -719,6 +734,12 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
     if (!imported)
       return joinErrors(meldsql::fail("the column '" + name + "' of '" + table->name() + "': "),
                         imported.takeError());
+    // Text Meld reads as the codes of a domain and no other way, and the
+    // file this one is in records no domain for it.
+    if (isa<StringType>(meldsql::valueTypeOf(*imported)))
+      return meldsql::fail("the column '" + name + "' of '" + table->name() +
+                           "' holds text, which Meld reads only where a store has encoded it "
+                           "and recorded the domain");
     columnTypes.push_back(*imported);
   }
 

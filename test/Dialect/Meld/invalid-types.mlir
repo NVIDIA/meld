@@ -42,6 +42,20 @@ module attributes {meld.probe = !meld.relation<i32, !meld.relation<>>} {}
 
 // -----
 
+// Nor is a string constant: what a column holds is codes, and a string is
+// of no domain until something compares it against some.
+// expected-error @+1 {{field 0 must be a scalar type, optionally nullable, got '!meld.string'}}
+module attributes {meld.probe = !meld.relation<!meld.string>} {}
+
+// -----
+
+// A string is not made nullable either: NULL is a value a column has, and
+// a constant is not one.
+// expected-error @+1 {{expected a scalar type to make nullable, got '!meld.string'}}
+module attributes {meld.probe = !meld.nullable<!meld.string>} {}
+
+// -----
+
 // expected-error @+2 {{expected ::mlir::meld::TimeUnit to be one of: s, ms, us, ns}}
 // expected-error @+1 {{failed to parse Meld_TimestampType parameter 'unit'}}
 module attributes {meld.probe = !meld.timestamp<ps>} {}

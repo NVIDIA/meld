@@ -75,6 +75,10 @@ struct RootOrdering {
 /// operation.
 RootOrdering rootOrderingOf(RootOp rootOp);
 
+/// The domain the string constant `value` turns out to be a string of:
+/// inherits it from `!meld.dict_string` which is compared against.
+llvm::StringRef domainOfStringConstant(Value value);
+
 } // namespace mlir::meld
 
 #endif // MELD_DIALECT_MELD_IR_MELDOPS_H

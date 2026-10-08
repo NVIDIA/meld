@@ -182,18 +182,25 @@ FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
 /// a code can answer: equality within one domain. Codes run in the order
 /// the strings were stored, so an order or an arithmetic over them would
 /// have to decode first.
+///
+/// A string constant is a code of the domain it is compared against, so it
+/// counts as one of that domain's own.
 static LogicalResult checkDictStringCall(CallOp callOp, StringRef name) {
   SmallVector<Type> argumentTypes = llvm::map_to_vector(
       callOp.getArguments(), [](Value argument) { return valueTypeOf(argument.getType()); });
   Type resultType = valueTypeOf(callOp.getResult().getType());
 
-  if (llvm::none_of(argumentTypes, llvm::IsaPred<DictStringType>) &&
-      !isa<DictStringType>(resultType))
+  if (llvm::none_of(argumentTypes, llvm::IsaPred<DictStringType, StringType>) &&
+      !isa<DictStringType, StringType>(resultType))
     return success();
 
-  if ((name == "equal" || name == "not_equal") && !argumentTypes.empty() &&
-      isa<DictStringType>(argumentTypes.front()) && llvm::all_equal(argumentTypes) &&
-      !isa<DictStringType>(resultType))
+  // One domain among them, and a string is of whichever it is.
+  auto codes = llvm::make_filter_range(argumentTypes, llvm::IsaPred<DictStringType>);
+  bool oneDomain = !codes.empty() && llvm::all_equal(codes);
+
+  if ((name == "equal" || name == "not_equal") && oneDomain &&
+      llvm::all_of(argumentTypes, llvm::IsaPred<DictStringType, StringType>) &&
+      !isa<DictStringType, StringType>(resultType))
     return success();
 
   return callOp.emitError() << "no lowering for '" << name
@@ -341,15 +348,19 @@ FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
     // A date is represented as the count of days from 1970-01-01.
     if (auto dateValue = dyn_cast<DateAttr>(value))
       value = builder_.getI32IntegerAttr(dateValue.getDays());
-    // A string is encoded against the dictionary bound to its domain. One
-    // the dictionary does not hold gets `notInDictionary`, which no code
-    // equals, so a comparison against it finds nothing.
-    if (auto dictValue = dyn_cast<DictStringAttr>(value)) {
-      const Dictionary *dictionary = context_.dictionaryFor(dictValue.getDomain());
-      if (!dictionary)
+    // A string is a code: of the domain it is compared against, and of the
+    // dictionary bound to that domain. One the dictionary does not hold
+    // gets `notInDictionary`, which no code equals, so a comparison
+    // against it finds nothing.
+    if (auto text = dyn_cast<StringConstantAttr>(value)) {
+      StringRef domain = domainOfStringConstant(literalOp.getResult());
+      if (domain.empty())
         return literalOp.emitError()
-               << "no dictionary bound to domain '" << dictValue.getDomain() << "'";
-      value = builder_.getI32IntegerAttr(dictionary->encode(dictValue.getValue()));
+               << "a string compared against nothing stored as codes, so it is of no domain";
+      const Dictionary *dictionary = context_.dictionaryFor(domain);
+      if (!dictionary)
+        return literalOp.emitError() << "no dictionary bound to domain '" << domain << "'";
+      value = builder_.getI32IntegerAttr(dictionary->encode(text.getValue()));
     }
     return FieldValue{context_.constantOf(value), Value()};
   }

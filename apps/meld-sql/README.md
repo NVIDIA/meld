@@ -94,9 +94,19 @@ integers it is. The strings come back at the end, which is the only place
 in the query they are needed.
 
 Nothing on the command line says so: the file does, and the strings come
-from `meld-store`, which is the storage that wrote them. A query comparing
-such a column against a string constant is still turned down, for the
-reason below.
+from `meld-store`, which is the storage that wrote them.
+
+Such a column may be compared against a string: `WHERE l_returnflag = 'A'`
+runs, and compares codes. The string is looked up in the domain when the
+plan is bound to its data, and one the dictionary does not hold is a string
+no row equals rather than a query that cannot be asked. Which domain a
+constant belongs to is read off the column on the other side of the
+comparison, since nothing else in the query says.
+
+What is turned down is what a code cannot answer: `<` and `>` between
+strings, because codes are not ordered the way the strings they stand for
+are, and a comparison of two columns of different domains, where the same
+code means two things.
 
 ### `--optimize`
 
@@ -122,11 +132,10 @@ functions, and no `ROLLUP`, `CUBE` or `GROUPING SETS`. Within one table:
   those. A timestamp put through as the integer it is stored as would compare
   against the column and quietly mean another instant.
 
-  A string compared against a column stored as codes is the one of these
-  the dialect does have an attribute for, and the importer does not build it
-  yet: `WHERE l_returnflag = 'A'` has to look the string up in the domain
-  before there is a code to compare, and the plan says which domain only
-  through the column on the other side.
+  A string is the exception, and works where it is compared against a
+  column stored as codes: `#meld.string` is a string of no domain, and the
+  comparison is what says which domain's codes it is to be looked up in.
+  Anywhere else it is turned down, because nothing says.
 
   Date constants do work: `WHERE l_shipdate < DATE '1995-01-01'` runs, which
   is what `test/tpch-q6-dates.sql` is. What does not is date arithmetic, so

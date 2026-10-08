@@ -300,12 +300,33 @@ meld.plan version "0.99.0" {
     %kept = meld.filter %t {
     ^bb0(%a: !meld.dict_string<"country">):
       // expected-error @+1 {{no dictionary bound to domain 'country'}}
-      %algeria = meld.literal #meld.dict_string<"country", "ALGERIA">
+      %algeria = meld.literal #meld.string<"ALGERIA">
       %keep = meld.call @eq(%a, %algeria)
-          : (!meld.dict_string<"country">, !meld.dict_string<"country">) -> i1
+          : (!meld.dict_string<"country">, !meld.string) -> i1
       meld.yield %keep : i1
     }
     meld.yield %kept : !meld.relation<!meld.dict_string<"country">>
+  }
+}
+
+// -----
+
+// What a string is a string of comes from the column it is compared
+// against, so one compared against an integer is of nothing.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @eq in @arithmetic "equal:i32_i32"
+
+  meld.root names ["a"] {
+    %t = meld.named_table ["t"] columns ["a"] : !meld.relation<i32>
+    %kept = meld.filter %t {
+    ^bb0(%a: i32):
+      // expected-error @+1 {{a string compared against nothing stored as codes, so it is of no domain}}
+      %algeria = meld.literal #meld.string<"ALGERIA">
+      %keep = meld.call @eq(%a, %algeria) : (i32, !meld.string) -> i1
+      meld.yield %keep : i1
+    }
+    meld.yield %kept : !meld.relation<i32>
   }
 }
 

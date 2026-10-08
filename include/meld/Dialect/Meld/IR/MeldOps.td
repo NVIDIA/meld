@@ -327,19 +327,22 @@ def Meld_LiteralOp : Meld_Op<"literal", [
 
     Most values are a builtin attribute, since most of Substrait's types map
     over builtin MLIR ones. A date is not: it is `#meld.date`, which the
-    dialect defines for exactly this.
+    dialect defines for exactly this. Nor is a string: it is `#meld.string`,
+    which is of no domain until the call comparing it against a column
+    gives it one.
 
     ```mlir
     %three = meld.literal 3 : i64
     %low = meld.literal 5.000000e-02 : f64
     %yes = meld.literal true
     %from = meld.literal #meld.date<"1994-01-01">
+    %algeria = meld.literal #meld.string<"ALGERIA">
     ```
   }];
 
   let arguments = (ins TypedAttrInterface:$value);
 
-  let results = (outs Meld_ScalarType:$result);
+  let results = (outs Meld_LiteralType:$result);
 
   let assemblyFormat = "attr-dict $value";
 }
@@ -386,6 +389,12 @@ def Meld_CallOp : Meld_Op<"call", [
     operand's type from its definition and the dialect will not read the
     function key to find out.
 
+    An argument may be a `!meld.string`, which is a string of whichever
+    domain a `!meld.dict_string` argument beside it holds the codes of.
+    Whether the function is one that can be asked is not checked here,
+    since that would be reading the key; a lowering refuses what it cannot
+    compute.
+
     ```mlir
     %after = meld.call @gte_date(%ship, %from) : (!meld.date, !meld.date) -> i1
     %doubled = meld.call @mul_overflow(%b, %two) options {
@@ -399,7 +408,7 @@ def Meld_CallOp : Meld_Op<"call", [
 
   let arguments = (ins
     FlatSymbolRefAttr:$callee,
-    Variadic<Meld_FieldType>:$arguments,
+    Variadic<Meld_ArgumentType>:$arguments,
     OptionalAttr<DictionaryAttr>:$options);
 
   let results = (outs Meld_FieldType:$result);

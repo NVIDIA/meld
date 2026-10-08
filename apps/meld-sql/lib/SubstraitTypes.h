@@ -42,10 +42,11 @@ std::optional<unsigned> readFieldIndex(const llvm::json::Object &structField);
 /// nullable Substrait type becomes `!meld.nullable<T>`.
 ///
 /// Substrait's `binary` and `decimal` have no counterpart in the dialect,
-/// and are reported rather than approximated. Nor has `string`, unless
-/// `codeDomain` names a domain: the planner was told a column of codes is
-/// `VARCHAR`, because the strings are what a query means by it, and a
-/// `string` from such a column is those codes.
+/// and are reported rather than approximated. Its `string` becomes
+/// `!meld.dict_string` when `codeDomain` names a domain — the planner was
+/// told a column of codes is `VARCHAR`, because the strings are what a
+/// query means by it — and otherwise `!meld.string`, which only a constant
+/// can be.
 llvm::Expected<mlir::Type> importType(const llvm::json::Object &type, mlir::Builder &builder,
                                       llvm::StringRef codeDomain = {});
 

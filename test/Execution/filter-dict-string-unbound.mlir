@@ -21,9 +21,9 @@ meld.plan version "0.99.0" {
 
     %returned = meld.filter %lineitem {
     ^bb0(%flag: !meld.dict_string<"returnflag">, %quantity: !meld.nullable<f64>):
-      %n = meld.literal #meld.dict_string<"returnflag", "N">
+      %n = meld.literal #meld.string<"N">
       %keep = meld.call @eq(%flag, %n)
-          : (!meld.dict_string<"returnflag">, !meld.dict_string<"returnflag">) -> i1
+          : (!meld.dict_string<"returnflag">, !meld.string) -> i1
       meld.yield %keep : i1
     }
 

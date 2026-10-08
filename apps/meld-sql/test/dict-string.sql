@@ -14,6 +14,31 @@
 -- RUN:   -o %t.arrow
 -- RUN: meld-sql %s --table returns=%t.arrow | FileCheck %s
 
+-- A string the query compares the column against is nowhere in the file:
+-- what is there is the code standing for it, and which code that is
+-- depends on the dictionary the domain is served by. So the plan keeps the
+-- string, and binding it to data is where it becomes a code.
+--
+-- RUN: meld-sql --table returns=%t.arrow --emit-mlir \
+-- RUN:   -c "SELECT count(*) FROM returns WHERE l_returnflag = 'A'" \
+-- RUN:   | FileCheck %s --check-prefix=PLAN
+-- PLAN: meld.literal #meld.string<"A">
+
+-- RUN: meld-sql --table returns=%t.arrow \
+-- RUN:   -c "SELECT count(*) FROM returns WHERE l_returnflag = 'A'" \
+-- RUN:   | FileCheck %s --check-prefix=FILTER
+-- FILTER: count_star(): int64
+-- FILTER: 5
+
+-- One the dictionary does not hold is a string no row can be compared
+-- equal to, rather than one the query cannot ask about.
+--
+-- RUN: meld-sql --table returns=%t.arrow \
+-- RUN:   -c "SELECT count(*) FROM returns WHERE l_returnflag = 'Z'" \
+-- RUN:   | FileCheck %s --check-prefix=ABSENT
+-- ABSENT: count_star(): int64
+-- ABSENT: 0
+
 -- CHECK: l_returnflag: string
 -- CHECK: qty: double
 -- CHECK: tally: int64

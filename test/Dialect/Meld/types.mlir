@@ -19,7 +19,11 @@ module @dictionaries attributes {meld.probe = [
   !meld.dict_string<"country">, !meld.dict_string<"product">,
   // A domain is a name and nothing else, so anything may be one.
   // CHECK-SAME: !meld.dict_string<"tpch.lineitem.l_returnflag">
-  !meld.dict_string<"tpch.lineitem.l_returnflag">
+  !meld.dict_string<"tpch.lineitem.l_returnflag">,
+  // A string names no domain, because which one it is a string of is
+  // decided by what it is compared against.
+  // CHECK-SAME: !meld.string
+  !meld.string
 ]} {}
 
 // CHECK-LABEL: nullable
