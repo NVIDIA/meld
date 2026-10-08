@@ -143,7 +143,8 @@ arrow::Result<std::shared_ptr<arrow::Table>> toArrow(cudf::table_view view,
 /// generating it.
 class TreeBuilder {
 public:
-  explicit TreeBuilder(SymbolTable &planSymbols) : planSymbols_(planSymbols) {}
+  TreeBuilder(SymbolTable &planSymbols, const DictionaryMap &dictionaries)
+      : planSymbols_(planSymbols), dictionaries_(dictionaries) {}
 
   /// Builds every expression `region` yields, over the columns of the
   /// table it reads. The results point into this builder and last as long
@@ -187,6 +188,7 @@ private:
   ast::tree tree_;
   std::vector<std::unique_ptr<cudf::scalar>> scalars_;
   SymbolTable &planSymbols_;
+  const DictionaryMap &dictionaries_;
   DenseMap<Value, const ast::expression *> bindings_;
 };
 
@@ -219,6 +221,13 @@ FailureOr<const ast::expression *> TreeBuilder::buildLiteral(LiteralOp literalOp
   }
   if (auto dateValue = dyn_cast<DateAttr>(value))
     return &dateLiteralOf(dateValue.getDays());
+  if (auto dictValue = dyn_cast<DictStringAttr>(value)) {
+    auto dictionary = dictionaries_.find(dictValue.getDomain());
+    if (dictionary == dictionaries_.end())
+      return literalOp.emitError()
+             << "no dictionary bound to domain '" << dictValue.getDomain() << "'";
+    return &literalOf<int32_t>(dictionary->second->encode(dictValue.getValue()));
+  }
   return literalOp.emitError() << "cuDF has no literal of type " << literalOp.getResult().getType();
 }
 
@@ -551,8 +560,10 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
 
 /// Reduces `table`, the rows that reached the aggregate, to the one row it
 /// answers with: a column per measure, in the order they are yielded.
-FailureOr<std::unique_ptr<cudf::table>>
-reduceTable(AggregateOp aggregateOp, SymbolTable &planSymbols, cudf::table_view table) {
+FailureOr<std::unique_ptr<cudf::table>> reduceTable(AggregateOp aggregateOp,
+                                                    SymbolTable &planSymbols,
+                                                    const DictionaryMap &dictionaries,
+                                                    cudf::table_view table) {
   auto keysYield = cast<YieldOp>(aggregateOp.getKeys().front().getTerminator());
   if (!keysYield.getValues().empty())
     return aggregateOp.emitError() << "cuDF is not asked for a grouped aggregation yet; this "
@@ -577,7 +588,7 @@ reduceTable(AggregateOp aggregateOp, SymbolTable &planSymbols, cudf::table_view 
     cudf::column_view over = table.column(0);
     std::unique_ptr<cudf::column> owned;
     if (!measureOp.getArguments().empty()) {
-      TreeBuilder builder(planSymbols);
+      TreeBuilder builder(planSymbols, dictionaries);
       FailureOr<const ast::expression *> argument =
           builder.buildValue(aggregateOp.getMeasures(), measureOp.getArguments().front());
       if (failed(argument))
@@ -678,7 +689,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       try {
         for (Operation *stage : ArrayRef(*pipeline).drop_front()) {
           if (auto filterOp = dyn_cast<FilterOp>(stage)) {
-            TreeBuilder builder(planSymbols);
+            TreeBuilder builder(planSymbols, dictionaries);
             FailureOr<SmallVector<const ast::expression *>> condition =
                 builder.build(filterOp.getCondition());
             if (failed(condition))
@@ -694,7 +705,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
           }
 
           auto projectOp = cast<ProjectOp>(stage);
-          TreeBuilder builder(planSymbols);
+          TreeBuilder builder(planSymbols, dictionaries);
           FailureOr<SmallVector<const ast::expression *>> expressions =
               builder.build(projectOp.getExpressions());
           if (failed(expressions))
@@ -708,7 +719,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
 
         if (answer.aggregateOp) {
           FailureOr<std::unique_ptr<cudf::table>> reduced =
-              reduceTable(answer.aggregateOp, planSymbols, current->view());
+              reduceTable(answer.aggregateOp, planSymbols, dictionaries, current->view());
           if (failed(reduced))
             return failure();
           current = std::move(*reduced);
