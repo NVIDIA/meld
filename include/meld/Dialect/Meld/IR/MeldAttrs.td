@@ -45,6 +45,38 @@ def Meld_DateAttr : Meld_Attr<"Date", "date", [TypedAttrInterface]> {
   }];
 }
 
+//===----------------------------------------------------------------------===//
+// Dictionary-encoded strings
+//===----------------------------------------------------------------------===//
+
+def Meld_DictStringAttr : Meld_Attr<"DictString", "dict_string", [TypedAttrInterface]> {
+  let summary = "a string constant compared against dictionary codes";
+  let description = [{
+    The value of a `meld.literal` of type `!meld.dict_string`, held as the
+    string rather than as the code of it: the code depends on which
+    dictionary serves the domain, and the plan is written before one is
+    bound. Resolving it is part of binding a plan to its data, as binding a
+    table name to a file is.
+
+    A string the dictionary does not hold resolves to `notInDictionary`,
+    which equals no code, so a comparison against it finds nothing.
+
+    ```mlir
+    %algeria = meld.literal #meld.dict_string<"country", "ALGERIA">
+    ```
+  }];
+
+  let parameters = (ins StringRefParameter<>:$domain, StringRefParameter<>:$value);
+  let assemblyFormat = "`<` $domain `,` $value `>`";
+  let genVerifyDecl = 1;
+
+  let extraClassDeclaration = [{
+    /// `!meld.dict_string` of this attribute's domain, which is the only
+    /// type it can have.
+    ::mlir::Type getType() const;
+  }];
+}
+
 // An enumeration reaches the IR as an attribute of the dialect, so that it
 // is written as the keyword it was declared with rather than as the integer
 // it happens to be stored as.

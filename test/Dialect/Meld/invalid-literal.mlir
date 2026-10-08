@@ -60,6 +60,13 @@
 
 // -----
 
+// Which dictionary the string is to be looked up in is the one thing the
+// literal has to say.
+// expected-error @+1 {{expected the name of a dictionary domain, got an empty one}}
+%a = meld.literal #meld.dict_string<"", "ALGERIA">
+
+// -----
+
 // NULL inhabits only a nullable type.
 // expected-error @+1 {{result #0 must be a scalar type extended with NULL, but got 'f64'}}
 %a = meld.null : f64

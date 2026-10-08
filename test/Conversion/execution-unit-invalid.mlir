@@ -291,6 +291,26 @@ meld.plan version "0.99.0" {
 
 // -----
 
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @eq in @arithmetic "equal:i32_i32"
+
+  meld.root names ["country"] {
+    %t = meld.named_table ["t"] columns ["a"] : !meld.relation<!meld.dict_string<"country">>
+    %kept = meld.filter %t {
+    ^bb0(%a: !meld.dict_string<"country">):
+      // expected-error @+1 {{no lowering for a dictionary-encoded string literal yet}}
+      %algeria = meld.literal #meld.dict_string<"country", "ALGERIA">
+      %keep = meld.call @eq(%a, %algeria)
+          : (!meld.dict_string<"country">, !meld.dict_string<"country">) -> i1
+      meld.yield %keep : i1
+    }
+    meld.yield %kept : !meld.relation<!meld.dict_string<"country">>
+  }
+}
+
+// -----
+
 // Codes run in the order the strings were first stored, so the lesser
 // code is not the lesser string.
 meld.plan version "0.99.0" {

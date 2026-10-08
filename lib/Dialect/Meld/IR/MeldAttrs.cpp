@@ -152,6 +152,19 @@ void DateAttr::print(AsmPrinter &printer) const {
 }
 
 //===----------------------------------------------------------------------===//
+// DictStringAttr
+//===----------------------------------------------------------------------===//
+
+LogicalResult DictStringAttr::verify(function_ref<InFlightDiagnostic()> emitError, StringRef domain,
+                                     StringRef) {
+  if (domain.empty())
+    return emitError() << "expected the name of a dictionary domain, got an empty one";
+  return success();
+}
+
+Type DictStringAttr::getType() const { return DictStringType::get(getContext(), getDomain()); }
+
+//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 

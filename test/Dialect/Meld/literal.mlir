@@ -51,6 +51,20 @@ module @dates {
   %leap = meld.literal #meld.date<"2000-02-29">
 }
 
+// A dictionary-encoded string is written as the string, since the code it
+// stands for depends on the dictionary bound to the domain.
+// CHECK-LABEL: dictionary_codes
+module @dictionary_codes {
+  // CHECK: meld.literal #meld.dict_string<"country", "ALGERIA">
+  %algeria = meld.literal #meld.dict_string<"country", "ALGERIA">
+  // Two domains are two namespaces; the same string is a different literal
+  // in each.
+  // CHECK: meld.literal #meld.dict_string<"product", "ALGERIA">
+  %product = meld.literal #meld.dict_string<"product", "ALGERIA">
+  // CHECK: meld.literal #meld.dict_string<"country", "">
+  %empty = meld.literal #meld.dict_string<"country", "">
+}
+
 // NULL is its own operation, at whatever nullable type it stands in for.
 // CHECK-LABEL: nulls
 module @nulls {
