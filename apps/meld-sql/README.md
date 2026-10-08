@@ -103,10 +103,16 @@ no row equals rather than a query that cannot be asked. Which domain a
 constant belongs to is read off the column on the other side of the
 comparison, since nothing else in the query says.
 
+`ORDER BY` such a column works, and orders the strings: the answer is
+decoded before it is put in order, so what is compared is the text. The
+one target that cannot is `cudf`, which orders the rows while they are
+still its own columns and still codes.
+
 What is turned down is what a code cannot answer: `<` and `>` between
-strings, because codes are not ordered the way the strings they stand for
-are, and a comparison of two columns of different domains, where the same
-code means two things.
+strings in a predicate, because codes are not ordered the way the strings
+they stand for are and there is nothing to decode mid-query, and a
+comparison of two columns of different domains, where the same code means
+two things.
 
 ### `--optimize`
 

@@ -104,6 +104,16 @@
 // GROUPS-NEXT: 110
 // GROUPS-NEXT: ]
 
+// A key stored as codes, which the card has nothing to do with either: it
+// answers with the codes, the answer is decoded, and the strings are what
+// Arrow puts in order. The dictionary here stored 'N' first, so the codes
+// run the other way from the strings and the order is the strings'.
+//
+// RUN: meld-run %S/sort-dict-string.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --dictionary returnflag=%S/Inputs/returnflag-unsorted.dict \
+// RUN:   | FileCheck %S/sort-dict-string.mlir --check-prefix=STORED-N-FIRST
+
 // A key that is not a field of the rows ordered is refused before anything
 // is compiled, so the card is no more asked to work one out than the CPU
 // is.

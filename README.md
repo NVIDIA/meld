@@ -61,7 +61,9 @@ What is there:
   OFFSET. A sort needs every row before it can place one, so it is no part of a unit: the runtime
   reads the ordering off the plan and applies it to the assembled answer, with Arrow's compute
   kernels or with cuDF's sort. Those are engineered primitives and a sort written here would not
-  be, which is the whole of why this is a call and not a loop.
+  be, which is the whole of why this is a call and not a loop. A key held as dictionary codes is
+  ordered as the strings it stands for, because the answer is decoded before it is ordered —
+  except on cuDF, which orders before there is an answer to decode and says so.
 
 ## Where a plan runs
 

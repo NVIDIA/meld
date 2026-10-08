@@ -25,13 +25,8 @@
 
 -- A string away from a column of codes is a string of no domain, and the
 -- only string Meld has is one of a domain.
--- RUN: not meld-sql --table returns=%t.arrow 2>&1 \
--- RUN:   -c "SELECT CASE WHEN l_quantity > 5 THEN 'A' ELSE 'B' END FROM returns" \
+-- RUN: not meld-sql %s --table returns=%t.arrow 2>&1 \
 -- RUN:   | FileCheck %s --check-prefix=ALONE
 -- ALONE: a string outside a comparison with a column of codes
 
--- RUN: not meld-sql %s --table returns=%t.arrow 2>&1 \
--- RUN:   | FileCheck %s --check-prefix=ORDER
--- ORDER: ordering by dictionary-encoded field 0 not supported yet
-
-SELECT l_returnflag FROM returns ORDER BY l_returnflag
+SELECT CASE WHEN l_quantity > 5 THEN 'A' ELSE 'B' END FROM returns

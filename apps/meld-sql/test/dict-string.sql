@@ -4,8 +4,6 @@
 -- strings come back at the end, which is the only place in the query they
 -- are needed.
 --
--- The groups are ordered by their sum because ordering by the flag itself
--- is not supported yet.
 --
 -- REQUIRES: duckdb-substrait
 --
@@ -38,6 +36,19 @@
 -- RUN:   | FileCheck %s --check-prefix=ABSENT
 -- ABSENT: count_star(): int64
 -- ABSENT: 0
+
+-- The groups put in order of the flag, which is in order of the strings:
+-- the answer is decoded before it is ordered, so what Arrow compares is
+-- the text and not the codes.
+--
+-- RUN: meld-sql --table returns=%t.arrow \
+-- RUN:   -c "SELECT l_returnflag, count(*) AS tally FROM returns \
+-- RUN:        GROUP BY l_returnflag ORDER BY l_returnflag DESC" \
+-- RUN:   | FileCheck %s --check-prefix=ORDER
+-- ORDER: l_returnflag: string
+-- ORDER:      l_returnflag:
+-- ORDER:      "N",
+-- ORDER-NEXT: "A"
 
 -- CHECK: l_returnflag: string
 -- CHECK: qty: double

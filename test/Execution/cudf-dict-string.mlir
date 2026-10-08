@@ -34,6 +34,17 @@
 
 // UNBOUND: error: no dictionary bound to domain 'returnflag'
 
+// The one thing the other backends do with codes and cuDF will not: order
+// by them. They order the answer, which has been decoded by then, and cuDF
+// orders the rows while they are still its own columns and still codes.
+//
+// RUN: not meld-run %S/sort-dict-string.mlir --target cudf \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --dictionary returnflag=%S/Inputs/returnflag.dict 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=ORDER
+
+// ORDER: error: cuDF orders by column 0 while it still holds codes
+
 // CHECK: flag: string not null
 
 // CHECK:      flag:

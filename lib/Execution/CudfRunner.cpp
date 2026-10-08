@@ -647,6 +647,19 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       SmallVector<DecodedColumn> decodedColumns =
           decodedColumnsOf(rootOp.getRelationType(), dictionaries);
 
+      // cuDF orders the rows while they are still its own columns, which
+      // is before the codes have become the strings they stand for, and
+      // codes run in the order the strings were stored. The compiling
+      // backends decode first and order the strings.
+      for (const OrderingStage &stage : *ordering)
+        for (const SortKey &key : stage.keys)
+          for (const DecodedColumn &decoded : decodedColumns)
+            if (decoded.column == key.column)
+              return rootOp.emitError()
+                     << "cuDF orders by column " << key.column
+                     << " while it still holds codes, which are not in the order of the "
+                        "strings they stand for";
+
       auto scanOp = cast<NamedTableOp>(pipeline->front());
       std::string name;
       llvm::raw_string_ostream stream(name);
