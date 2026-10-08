@@ -9,6 +9,7 @@
 #ifndef MELD_EXECUTION_RUNPLAN_H
 #define MELD_EXECUTION_RUNPLAN_H
 
+#include "meld/Execution/Dictionary.h"
 #include "meld/Execution/Target.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -114,6 +115,12 @@ struct RunOptions {
 /// may hold more columns than a root reads, and hold them in another
 /// order: each root is given the columns `inputs` says it reads.
 ///
+/// `dictionaries` binds the domains the plan names, which is what the
+/// strings it compares against are encoded with. It is read while the plan
+/// is compiled rather than while it runs: a code is a constant in the
+/// compiled unit by then, which also means two plans comparing against one
+/// string are the same units only if the same dictionary resolved it.
+///
 /// An input table is read in fragments, and the fragments are dealt out
 /// among the calls of the compiled unit that are to read them: a share
 /// apiece to the CPU threads, or everything a card is to read in the one
@@ -121,7 +128,8 @@ struct RunOptions {
 /// What runs them, and how many at once, `options` says.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runPlan(ModuleOp module, const PlanInputs &inputs,
-        const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables, const RunOptions &options);
+        const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+        const DictionaryMap &dictionaries, const RunOptions &options);
 
 } // namespace mlir::meld
 

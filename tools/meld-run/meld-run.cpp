@@ -13,6 +13,7 @@
 
 #include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/Dictionary.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
@@ -50,6 +51,12 @@ cl::list<std::string> tableBindings("table",
                                     cl::desc("Bind a table the plan reads to a file, "
                                              "as <name>=<path>"),
                                     cl::value_desc("name=path"));
+
+cl::list<std::string>
+    dictionaryBindings("dictionary",
+                       cl::desc("Bind a dictionary domain the plan names to a file of its "
+                                "strings, one to a line, as <domain>=<path>"),
+                       cl::value_desc("domain=path"));
 
 cl::opt<std::string>
     outputFilename("o",
@@ -122,6 +129,34 @@ cl::opt<std::string>
                  cl::value_desc("sm_XX"), cl::init(defaultArchitecture));
 #endif
 
+/// A dictionary read from a file, one string to a line, each string's code
+/// being the line it is on. Enough to run a plan against; a store is where
+/// one comes from otherwise.
+class FileDictionary : public Dictionary {
+public:
+  FileDictionary(StringRef domain, std::vector<std::string> values)
+      : domain_(domain), values_(std::move(values)) {
+    for (auto [code, value] : llvm::enumerate(values_))
+      codes_.try_emplace(value, static_cast<int32_t>(code));
+  }
+
+  StringRef domain() const override { return domain_; }
+
+  int64_t size() const override { return static_cast<int64_t>(values_.size()); }
+
+  int32_t encode(std::string_view value) const override {
+    const auto code = codes_.find(StringRef(value.data(), value.size()));
+    return code == codes_.end() ? notInDictionary : code->second;
+  }
+
+  std::string_view decode(int32_t code) const override { return values_[code]; }
+
+private:
+  std::string domain_;
+  std::vector<std::string> values_;
+  llvm::StringMap<int32_t> codes_;
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -150,11 +185,32 @@ int main(int argc, char **argv) {
   if (!module)
     return 1;
 
+  DictionaryMap dictionaries;
+  for (StringRef binding : dictionaryBindings) {
+    auto [domain, path] = binding.split('=');
+    if (path.empty()) {
+      llvm::errs() << "meld-run: expected --dictionary <domain>=<path>, got '" << binding << "'\n";
+      return 1;
+    }
+
+    std::unique_ptr<llvm::MemoryBuffer> buffer = openInputFile(path, &errorMessage);
+    if (!buffer) {
+      llvm::errs() << "meld-run: could not read the dictionary of '" << domain
+                   << "': " << errorMessage << "\n";
+      return 1;
+    }
+
+    SmallVector<StringRef> lines;
+    buffer->getBuffer().rtrim('\n').split(lines, '\n');
+    dictionaries[domain] = std::make_shared<FileDictionary>(
+        domain, std::vector<std::string>(lines.begin(), lines.end()));
+  }
+
 #if MELD_ENABLE_NVPTX
   // Compiling a plan for a GPU does not need one, and neither does reading
   // what came out, so this happens before any table is opened.
   if (printPtx) {
-    FailureOr<std::string> ptx = compileToPtx(*module, architecture);
+    FailureOr<std::string> ptx = compileToPtx(*module, architecture, &dictionaries);
     if (failed(ptx))
       return 1;
     llvm::outs() << *ptx;
@@ -220,7 +276,7 @@ int main(int argc, char **argv) {
     options.deviceFragmentCacheBytes = gpuFragmentCacheBytes;
 
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(*module, *inputs, tables, options);
+      runPlan(*module, *inputs, tables, dictionaries, options);
   if (failed(outputs))
     return 1;
 

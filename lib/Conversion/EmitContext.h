@@ -57,9 +57,9 @@ struct FieldValue {
 class EmitContext {
 public:
   EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
-              UnitTarget unitTarget)
+              UnitTarget unitTarget, const DictionaryMap *dictionaries)
       : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
-        unitTarget_(unitTarget) {}
+        unitTarget_(unitTarget), dictionaries_(dictionaries) {}
 
   OpBuilder &builder() { return builder_; }
 
@@ -75,6 +75,9 @@ public:
   SymbolTable &planSymbols() const { return planSymbols_; }
 
   bool onGpu() const { return unitTarget_ == UnitTarget::Gpu; }
+
+  /// The dictionary serving `domain`, or null where none is bound to it.
+  const Dictionary *dictionaryFor(StringRef domain) const;
 
   /// The type a field is held in, which is also how Arrow stores it: a date
   /// is a day count, a timestamp a tick count, everything else itself.
@@ -132,6 +135,7 @@ private:
   ModuleOp module_;
   SymbolTable &planSymbols_;
   UnitTarget unitTarget_;
+  const DictionaryMap *dictionaries_;
 
   /// Constants cache, by function.
   DenseMap<std::pair<Block *, Attribute>, Value> constants_;

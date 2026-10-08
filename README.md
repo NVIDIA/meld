@@ -109,6 +109,10 @@ A plan states the type of every column it reads, so an input file only has to su
 works as well as Arrow IPC, which keeps test fixtures readable. A file may hold more columns than
 the plan reads and hold them in another order, and it is read once per `--table` however many of
 the plan's roots read it: each root is handed the columns it names, in the order it names them.
+A plan comparing a dictionary-encoded column against a string needs the dictionary as well, since
+the file holds codes rather than strings: `--dictionary <domain>=<path>` binds one from a file of
+its strings, one to a line.
+
 `--chunk-rows` splits the input into fragments, and `--jobs` says how many calls of a unit the CPU
 target runs a table in, each over a share of them; neither changes the answer. `meld-opt
 --meld-to-execution-unit` prints the code a plan compiles to, and

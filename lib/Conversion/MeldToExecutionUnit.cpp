@@ -554,8 +554,12 @@ struct ConvertMeldToExecutionUnitPass
   ConvertMeldToExecutionUnitPass() = default;
   ConvertMeldToExecutionUnitPass(const ConvertMeldToExecutionUnitPass &other) : PassWrapper(other) {
     target = other.target;
+    dictionaries = other.dictionaries;
   }
-  explicit ConvertMeldToExecutionUnitPass(UnitTarget target) { this->target = target; }
+  ConvertMeldToExecutionUnitPass(UnitTarget target, const DictionaryMap *dictionaries)
+      : dictionaries(dictionaries) {
+    this->target = target;
+  }
 
   StringRef getArgument() const final { return "meld-to-execution-unit"; }
 
@@ -573,6 +577,10 @@ struct ConvertMeldToExecutionUnitPass
       llvm::cl::init(UnitTarget::Cpu),
       llvm::cl::values(clEnumValN(UnitTarget::Cpu, "cpu", "One thread per call"),
                        clEnumValN(UnitTarget::Gpu, "gpu", "One GPU lane per stride"))};
+
+  // Not an option: a dictionary is not something a command line can carry.
+  // Run from `meld-opt`, the pass has none and a plan that needs one fails.
+  const DictionaryMap *dictionaries = nullptr;
 
   void runOnOperation() final;
 };
@@ -597,7 +605,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
       Block *entry = funcOp.addEntryBlock();
 
       OpBuilder bodyBuilder(entry, entry->begin());
-      EmitContext context(bodyBuilder, rootOp.getLoc(), module, planSymbols, target);
+      EmitContext context(bodyBuilder, rootOp.getLoc(), module, planSymbols, target, dictionaries);
       UnitEmitter emitter(context);
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
@@ -610,6 +618,8 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
 } // namespace
 
-std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass(UnitTarget target) {
-  return std::make_unique<ConvertMeldToExecutionUnitPass>(target);
+std::unique_ptr<Pass>
+mlir::meld::createConvertMeldToExecutionUnitPass(UnitTarget target,
+                                                 const DictionaryMap *dictionaries) {
+  return std::make_unique<ConvertMeldToExecutionUnitPass>(target, dictionaries);
 }

@@ -239,8 +239,10 @@ Error run() {
   if (gpuFragmentCacheBytes >= 0)
     options.deviceFragmentCacheBytes = gpuFragmentCacheBytes;
 
+  // No dictionary-encoded column reaches a plan from SQL yet: the binder
+  // has no type to give one, so no domain is named and none is bound.
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(**module, *inputs, tables, options);
+      runPlan(**module, *inputs, tables, DictionaryMap(), options);
   if (failed(outputs))
     return meldsql::fail("could not run the query");
 

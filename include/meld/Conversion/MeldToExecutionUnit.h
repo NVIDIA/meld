@@ -9,6 +9,8 @@
 #ifndef MELD_CONVERSION_MELDTOEXECUTIONUNIT_H
 #define MELD_CONVERSION_MELDTOEXECUTIONUNIT_H
 
+#include "meld/Execution/Dictionary.h"
+
 #include <memory>
 
 namespace mlir {
@@ -33,7 +35,13 @@ enum class UnitTarget {
 /// over the rows of the root's scan, with its filters and projections fused
 /// into the body. See `meld/Execution/ExecutionUnitABI.h` for how the
 /// function is called.
-std::unique_ptr<Pass> createConvertMeldToExecutionUnitPass(UnitTarget target = UnitTarget::Cpu);
+///
+/// `dictionaries` is what the plan's domains are resolved against, and has
+/// to outlive the pass. A plan with no dictionary-encoded literal needs
+/// none, which is why it may be null.
+std::unique_ptr<Pass>
+createConvertMeldToExecutionUnitPass(UnitTarget target = UnitTarget::Cpu,
+                                     const DictionaryMap *dictionaries = nullptr);
 
 } // namespace meld
 } // namespace mlir

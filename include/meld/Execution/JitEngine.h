@@ -9,6 +9,7 @@
 #ifndef MELD_EXECUTION_JITENGINE_H
 #define MELD_EXECUTION_JITENGINE_H
 
+#include "meld/Execution/Dictionary.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -27,13 +28,15 @@ namespace meld {
 class JitEngine {
 public:
   /// Compiles the plans in `module`, which is consumed: the plans are
-  /// replaced by the code that runs them. `optimise` is LLVM's -O level.
+  /// replaced by the code that runs them. `optimise` is LLVM's -O level,
+  /// and `dictionaries` is what the plans' domains are resolved against.
   ///
   /// The machine code is kept and handed out again to anything that asks for
   /// the same units at the same level, so an engine is shared rather than
   /// owned: two plans that lower to the same units are compiled once in a
   /// process. Optimization level is part of the key.
-  static FailureOr<std::shared_ptr<JitEngine>> compile(ModuleOp module, unsigned optimise = 3);
+  static FailureOr<std::shared_ptr<JitEngine>>
+  compile(ModuleOp module, const DictionaryMap *dictionaries = nullptr, unsigned optimise = 3);
 
   ~JitEngine();
 

@@ -20,6 +20,7 @@
 #define MELD_EXECUTION_PTXCOMPILER_H
 
 #include "meld/Config.h"
+#include "meld/Execution/Dictionary.h"
 
 #if MELD_ENABLE_NVPTX
 
@@ -37,12 +38,15 @@ void registerPtxDialects(DialectRegistry &registry);
 
 /// Compiles the plans in `module` into PTX for `architecture`, which names
 /// a compute capability the way the toolchain does, as in `sm_80`.
-/// `module` is consumed.
+/// `module` is consumed, and `dictionaries` is what the plans' domains are
+/// resolved against.
 ///
 /// The PTX is kept and handed out again to anything that asks for the same
 /// units at the same architecture and level, so two plans that lower to the
 /// same units go through the backend once in a process.
-FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture, unsigned optimise = 3);
+FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture,
+                                    const DictionaryMap *dictionaries = nullptr,
+                                    unsigned optimise = 3);
 
 /// The architecture to compile for when nothing says otherwise. Every GPU
 /// Meld is likely to meet can load PTX built for this and assemble it for

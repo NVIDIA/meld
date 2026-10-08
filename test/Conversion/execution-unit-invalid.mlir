@@ -299,7 +299,7 @@ meld.plan version "0.99.0" {
     %t = meld.named_table ["t"] columns ["a"] : !meld.relation<!meld.dict_string<"country">>
     %kept = meld.filter %t {
     ^bb0(%a: !meld.dict_string<"country">):
-      // expected-error @+1 {{no lowering for a dictionary-encoded string literal yet}}
+      // expected-error @+1 {{no dictionary bound to domain 'country'}}
       %algeria = meld.literal #meld.dict_string<"country", "ALGERIA">
       %keep = meld.call @eq(%a, %algeria)
           : (!meld.dict_string<"country">, !meld.dict_string<"country">) -> i1

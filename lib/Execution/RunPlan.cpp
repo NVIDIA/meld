@@ -661,10 +661,11 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
   return outputs;
 }
 
-FailureOr<CompiledPlan> compilePlan(ModuleOp module, const RunOptions &options) {
+FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictionaries,
+                                    const RunOptions &options) {
   CompiledPlan compiledPlan;
   if (options.target == Target::Cpu) {
-    FailureOr<std::shared_ptr<JitEngine>> compiled = JitEngine::compile(module);
+    FailureOr<std::shared_ptr<JitEngine>> compiled = JitEngine::compile(module, &dictionaries);
     if (failed(compiled))
       return failure();
     compiledPlan.engine = std::move(*compiled);
@@ -674,7 +675,8 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const RunOptions &options) 
     if (!opened.ok())
       return emitError(module.getLoc()) << opened.status().message();
     compiledPlan.gpuDevice = std::move(*opened);
-    FailureOr<std::string> ptx = compileToPtx(module, compiledPlan.gpuDevice->architecture());
+    FailureOr<std::string> ptx =
+        compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries);
     if (failed(ptx))
       return failure();
     if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())
@@ -753,7 +755,7 @@ FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &in
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
                     const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
-                    const RunOptions &options) {
+                    const DictionaryMap &dictionaries, const RunOptions &options) {
   if (!isAvailable(options.target))
     return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
                                       << " target: " << unavailableBecause(options.target);
@@ -779,7 +781,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   if (failed(shapes))
     return failure();
 
-  const auto compiledPlan = compilePlan(module, options);
+  const auto compiledPlan = compilePlan(module, dictionaries, options);
   if (failed(compiledPlan))
     return failure();
 

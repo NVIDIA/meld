@@ -67,9 +67,10 @@ JitEngine::JitEngine(std::unique_ptr<ExecutionEngine> engine) : engine(std::move
 
 JitEngine::~JitEngine() = default;
 
-FailureOr<std::shared_ptr<JitEngine>> JitEngine::compile(ModuleOp module, unsigned optimise) {
+FailureOr<std::shared_ptr<JitEngine>>
+JitEngine::compile(ModuleOp module, const DictionaryMap *dictionaries, unsigned optimise) {
   PassManager passManager(module.getContext());
-  buildCompilationPipeline(passManager, UnitTarget::Cpu);
+  buildCompilationPipeline(passManager, UnitTarget::Cpu, dictionaries);
   if (failed(passManager.run(module)))
     return failure();
 

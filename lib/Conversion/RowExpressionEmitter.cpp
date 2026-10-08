@@ -341,9 +341,16 @@ FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
     // A date is represented as the count of days from 1970-01-01.
     if (auto dateValue = dyn_cast<DateAttr>(value))
       value = builder_.getI32IntegerAttr(dateValue.getDays());
-    // A code takes the dictionary bound to the domain to arrive at.
-    if (isa<DictStringAttr>(value))
-      return literalOp.emitError() << "no lowering for a dictionary-encoded string literal yet";
+    // A string is encoded against the dictionary bound to its domain. One
+    // the dictionary does not hold gets `notInDictionary`, which no code
+    // equals, so a comparison against it finds nothing.
+    if (auto dictValue = dyn_cast<DictStringAttr>(value)) {
+      const Dictionary *dictionary = context_.dictionaryFor(dictValue.getDomain());
+      if (!dictionary)
+        return literalOp.emitError()
+               << "no dictionary bound to domain '" << dictValue.getDomain() << "'";
+      value = builder_.getI32IntegerAttr(dictionary->encode(dictValue.getValue()));
+    }
     return FieldValue{context_.constantOf(value), Value()};
   }
 

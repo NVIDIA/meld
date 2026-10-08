@@ -23,12 +23,13 @@
 using namespace mlir;
 using namespace mlir::meld;
 
-void mlir::meld::buildCompilationPipeline(OpPassManager &passManager, UnitTarget target) {
+void mlir::meld::buildCompilationPipeline(OpPassManager &passManager, UnitTarget target,
+                                          const DictionaryMap *dictionaries) {
   // Meld's own lowering leaves a mixture of arith, scf and llvm, which the
   // standard conversions finish. Nothing after the first pass is specific to
   // Meld, which is the point: the units are ordinary code by the time LLVM
   // sees them, and the target only decides what that first pass builds.
-  passManager.addPass(createConvertMeldToExecutionUnitPass(target));
+  passManager.addPass(createConvertMeldToExecutionUnitPass(target, dictionaries));
   passManager.addPass(createInlinerPass());
   passManager.addPass(createCanonicalizerPass());
   passManager.addPass(createCSEPass());

@@ -84,12 +84,13 @@ void mlir::meld::registerPtxDialects(DialectRegistry &registry) {
 }
 
 FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef architecture,
+                                                const DictionaryMap *dictionaries,
                                                 unsigned optimise) {
   // The same conversions as the CPU runs, over a body that differs only in
   // where a lane's rows come from. The NVVM operations the lowering leaves
   // pass through them untouched, to be translated further down.
   PassManager passManager(module.getContext());
-  buildCompilationPipeline(passManager, UnitTarget::Gpu);
+  buildCompilationPipeline(passManager, UnitTarget::Gpu, dictionaries);
   if (failed(passManager.run(module)))
     return failure();
 

@@ -11,9 +11,11 @@
 
 #include "mlir/Support/LLVM.h"
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
+#include <memory>
 #include <string_view>
 
 namespace mlir::meld {
@@ -42,6 +44,9 @@ public:
   /// Returns a view since the dictionary owns the string.
   virtual std::string_view decode(int32_t code) const = 0;
 };
+
+/// The dictionaries a plan is run against, by domain.
+using DictionaryMap = llvm::StringMap<std::shared_ptr<Dictionary>>;
 
 } // namespace mlir::meld
 

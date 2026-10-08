@@ -34,6 +34,13 @@ Type EmitContext::payloadType(Type fieldType) const {
   return fieldType;
 }
 
+const Dictionary *EmitContext::dictionaryFor(StringRef domain) const {
+  if (!dictionaries_)
+    return nullptr;
+  auto found = dictionaries_->find(domain);
+  return found == dictionaries_->end() ? nullptr : found->second.get();
+}
+
 bool EmitContext::isBitPacked(Type payloadType) {
   auto intType = dyn_cast<IntegerType>(payloadType);
   return intType && intType.getWidth() == 1;

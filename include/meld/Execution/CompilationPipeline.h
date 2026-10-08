@@ -28,7 +28,10 @@ namespace meld {
 
 /// Adds to `passManager` the passes that turn the plans in a module into
 /// execution units in the LLVM dialect, ready to be translated to LLVM IR.
-void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target);
+/// `dictionaries` is what the plans' domains are resolved against, and has
+/// to outlive the run.
+void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target,
+                              const DictionaryMap *dictionaries = nullptr);
 
 /// The execution units of `module` as text, which is everything the code
 /// compiled from them is decided by once the pipeline above has had them.
