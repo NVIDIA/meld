@@ -1,4 +1,5 @@
 set(MELD_EXECUTION_SOURCES
+  AnswerDecode.cpp
   AnswerOrdering.cpp
   ArrowTable.cpp
   ChunkReduction.cpp

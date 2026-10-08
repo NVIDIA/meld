@@ -1,27 +1,24 @@
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
-// RUN:   | FileCheck %s
+// RUN:   --dictionary returnflag=%S/Inputs/returnflag.dict | FileCheck %s
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --dictionary returnflag=%S/Inputs/returnflag.dict \
 // RUN:   --chunk-rows 3 --jobs 4 | FileCheck %s
 
 // Grouping by a dictionary-encoded column, whose ten codes are
 // 0 0 1 0 1 1 0 1 0 1.
 //
-// The codes are the whole of what is in the file: the column is an
-// ordinary int32 one, and the strings the codes stand for are not in
-// there. So the answer is codes too, and saying which strings they are is
-// somebody else's turn.
-//
-// What is being tested is that a code is a group key like any other.
 // Equality of codes is equality of strings, which is what a dictionary is
-// for, so grouping needs the strings for nothing.
+// for, so grouping itself needs no dictionary: a code is a group key like
+// any other. The dictionary is needed at the end, where the two keys that
+// came out are answered with as the strings they stand for.
 
-// CHECK: flag: int32 not null
+// CHECK: flag: string not null
 // CHECK: quantity: double
 // CHECK: lines: int64 not null
 
 // CHECK:      flag:
-// CHECK:      0,
-// CHECK-NEXT: 1
+// CHECK:      "A",
+// CHECK-NEXT: "N"
 
 // Code 0 takes 10, 20, 7, 1 and 4; code 1 takes 5, NULL, 3, 2 and 6.
 // CHECK:      quantity:

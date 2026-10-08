@@ -9,11 +9,12 @@
 #include "meldstore/FixtureDictionary.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include <arrow/array/builder_binary.h>
 #include <arrow/status.h>
 
-#include <cassert>
 #include <iterator>
 #include <utility>
 
@@ -55,7 +56,10 @@ int32_t FixtureDictionary::encode(std::string_view value) const {
 }
 
 std::string_view FixtureDictionary::decode(int32_t code) const {
-  assert(code >= 0 && code < size() && "the dictionary has no such code");
+  if (code < 0 || code >= size())
+    llvm::report_fatal_error(llvm::Twine("the dictionary of '") + domain_ + "' has no code " +
+                                 llvm::Twine(code),
+                             /*GenCrashDiag=*/false);
   return values_->GetView(code);
 }
 

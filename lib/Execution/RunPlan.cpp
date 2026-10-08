@@ -10,6 +10,7 @@
 
 #include "meld/Config.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
+#include "meld/Execution/AnswerDecode.h"
 #include "meld/Execution/AnswerOrdering.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/ChunkReduction.h"
@@ -482,13 +483,19 @@ struct RootShape {
   /// together, or nothing much when the root does not aggregate.
   Aggregation aggregation;
 
+  /// The columns of the answer that hold codes, which the strings they
+  /// stand for are read for before the answer leaves. Empty where the
+  /// root answers with no dictionary-encoded column.
+  SmallVector<DecodedColumn> decodedColumns;
+
   /// The order the root's rows are answered in and the window of them it
   /// answers with, applied to the answer once every launch is in. Empty
   /// where the root asks for neither.
   Ordering ordering;
 };
 
-FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input) {
+FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input,
+                                 const DictionaryMap &dictionaries) {
   SmallVector<StringRef> names = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
   arrow::Result<std::shared_ptr<arrow::Schema>> answerSchema =
       toArrowSchema(rootOp.getRelationType(), names);
@@ -509,8 +516,13 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
   if (failed(ordering))
     return failure();
 
-  RootShape shape{input.tableName,     input.schema, *answerSchema,
-                  *answerSchema,       {},           std::move(unit->aggregation),
+  RootShape shape{input.tableName,
+                  input.schema,
+                  *answerSchema,
+                  *answerSchema,
+                  {},
+                  std::move(unit->aggregation),
+                  decodedColumnsOf(rootOp.getRelationType(), dictionaries),
                   std::move(*ordering)};
 
   // Nothing to read differently when the unit's columns are already the
@@ -542,12 +554,14 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
   return shape;
 }
 
-FailureOr<SmallVector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &inputs) {
-  SmallVector<RootShape> shapes;
+FailureOr<std::vector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &inputs,
+                                             const DictionaryMap &dictionaries) {
+  std::vector<RootShape> shapes;
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     SymbolTable planSymbols(planOp);
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      FailureOr<RootShape> shape = rootShapeOf(rootOp, planSymbols, inputs[shapes.size()]);
+      FailureOr<RootShape> shape =
+          rootShapeOf(rootOp, planSymbols, inputs[shapes.size()], dictionaries);
       if (failed(shape))
         return failure();
       shapes.push_back(std::move(*shape));
@@ -557,7 +571,7 @@ FailureOr<SmallVector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &
 }
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
-runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &shapes,
+runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &shapes,
                 ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
                 const RunOptions &options) {
   Location loc = module.getLoc();
@@ -645,6 +659,12 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const SmallVector<RootShape> &
         arrow::Table::FromRecordBatches(shape.answerSchema, *results);
     if (!result.ok())
       return emitError(loc) << "could not assemble the result: " << result.status().message();
+
+    if (!shape.decodedColumns.empty()) {
+      result = decodeAnswer(**result, shape.decodedColumns);
+      if (!result.ok())
+        return emitError(loc) << "could not assemble the result: " << result.status().message();
+    }
 
     // Last of all, and over the answer's own columns: the rows have to be
     // every row the root answers with before any of them can be put in
@@ -777,7 +797,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return runPlanWithCudf(module, tables);
 #endif
 
-  const auto shapes = rootShapes(module, inputs);
+  const auto shapes = rootShapes(module, inputs, dictionaries);
   if (failed(shapes))
     return failure();
 

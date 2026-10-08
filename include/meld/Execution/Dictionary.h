@@ -40,8 +40,14 @@ public:
   /// The code for `value`, or `notInDictionary` when not in the dictionary.
   virtual int32_t encode(std::string_view value) const = 0;
 
-  /// The string `code` stands for. Here, `notInDictionary` would be invalid.
-  /// Returns a view since the dictionary owns the string.
+  /// The string `code` stands for. Returns a view since the dictionary owns
+  /// the string.
+  ///
+  /// A code the dictionary does not hold, `notInDictionary` among them, is
+  /// not an answer it has a wrong one for: the codes of a column come from
+  /// the dictionary of its domain, so one that did not is a column read
+  /// against the wrong dictionary and nothing further is worth computing.
+  /// An implementation ends the process rather than returning.
   virtual std::string_view decode(int32_t code) const = 0;
 };
 

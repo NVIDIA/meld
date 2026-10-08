@@ -28,7 +28,9 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
@@ -149,7 +151,13 @@ public:
     return code == codes_.end() ? notInDictionary : code->second;
   }
 
-  std::string_view decode(int32_t code) const override { return values_[code]; }
+  std::string_view decode(int32_t code) const override {
+    if (code < 0 || code >= size())
+      llvm::report_fatal_error(Twine("the dictionary of '") + domain_ + "' has no code " +
+                                   Twine(code),
+                               /*GenCrashDiag=*/false);
+    return values_[code];
+  }
 
 private:
   std::string domain_;

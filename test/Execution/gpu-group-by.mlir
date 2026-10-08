@@ -255,6 +255,25 @@
 // NULLKEY-NEXT: 8,
 // NULLKEY-NEXT: 11
 
+// A dictionary code is a key the card compares like any other integer, and
+// the strings it stands for are read off afterwards on this machine, where
+// the rows have stopped being a launch's and become the answer.
+//
+// RUN: meld-run %S/group-by-dict-string.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
+// RUN:   --dictionary returnflag=%S/Inputs/returnflag.dict \
+// RUN:   | FileCheck %s --check-prefix=DICT
+
+// DICT: flag: string not null
+
+// DICT:      flag:
+// DICT:      "A",
+// DICT-NEXT: "N"
+
+// DICT:      quantity:
+// DICT:      42,
+// DICT-NEXT: 16
+
 // No row reaches the aggregate, so no slot is ever claimed and the table
 // squeezes down to nothing. A grouped aggregation answers with no rows at
 // all rather than with one group that saw nothing.

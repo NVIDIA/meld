@@ -1,5 +1,5 @@
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
-// RUN:   | FileCheck %s
+// RUN:   --dictionary returnflag=%S/Inputs/returnflag.dict | FileCheck %s
 
 // Equality is the one thing codes answer: two of one domain are equal
 // exactly when their strings are. Both columns are read as the same domain
@@ -8,14 +8,14 @@
 // The ten pairs are (0,0) (0,0) (1,0) (0,1) (1,0) (1,1) (0,0) (1,0) (0,1)
 // (1,1), of which five match.
 
-// CHECK: flag: int32 not null
+// CHECK: flag: string not null
 
 // CHECK:      flag:
-// CHECK:      0,
-// CHECK-NEXT: 0,
-// CHECK-NEXT: 1,
-// CHECK-NEXT: 0,
-// CHECK-NEXT: 1
+// CHECK:      "A",
+// CHECK-NEXT: "A",
+// CHECK-NEXT: "N",
+// CHECK-NEXT: "A",
+// CHECK-NEXT: "N"
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
