@@ -11,6 +11,7 @@
 #if MELD_ENABLE_CUDF
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
+#include "meld/Execution/AnswerDecode.h"
 #include "meld/Execution/AnswerOrdering.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Support/Fatal.h"
@@ -606,7 +607,8 @@ reduceTable(AggregateOp aggregateOp, SymbolTable &planSymbols, cudf::table_view 
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 mlir::meld::runPlanWithCudf(ModuleOp module,
-                            const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
+                            const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                            const DictionaryMap &dictionaries) {
   Location loc = module.getLoc();
   std::vector<std::shared_ptr<arrow::Table>> outputs;
 
@@ -622,6 +624,11 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       FailureOr<Ordering> ordering = orderingOf(rootOrderingOf(rootOp).stages);
       if (failed(ordering))
         return failure();
+
+      // Before the query runs, so that a domain with no dictionary is
+      // found now rather than after the work.
+      SmallVector<DecodedColumn> decodedColumns =
+          decodedColumnsOf(rootOp.getRelationType(), dictionaries);
 
       auto scanOp = cast<NamedTableOp>(pipeline->front());
       std::string name;
@@ -725,6 +732,13 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
       arrow::Result<std::shared_ptr<arrow::Table>> result = toArrow(answered, *outputSchema);
       if (!result.ok())
         return emitError(loc) << result.status().message();
+
+      if (!decodedColumns.empty()) {
+        result = decodeAnswer(**result, decodedColumns);
+        if (!result.ok())
+          return emitError(loc) << result.status().message();
+      }
+
       outputs.push_back(*result);
     }
   }

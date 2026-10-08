@@ -26,6 +26,8 @@
 
 #if MELD_ENABLE_CUDF
 
+#include "meld/Execution/Dictionary.h"
+
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
@@ -45,8 +47,13 @@ namespace mlir::meld {
 /// takes each input table whole rather than in fragments: cuDF is given
 /// columns and finds its own parallelism within them, so splitting them up
 /// first would only get in its way.
+///
+/// `dictionaries` answers for the domains the roots answer with, the same
+/// ones and for the same reason as on the other targets: cuDF groups and
+/// compares the codes, and the strings they stand for are what comes back.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
-runPlanWithCudf(ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables);
+runPlanWithCudf(ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                const DictionaryMap &dictionaries);
 
 } // namespace mlir::meld
 

@@ -792,7 +792,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   // applies to it.
 #if MELD_ENABLE_CUDF
   if (options.target == Target::Cudf)
-    return runPlanWithCudf(module, tables);
+    return runPlanWithCudf(module, tables, dictionaries);
 #endif
 
   const auto shapes = rootShapes(module, inputs, dictionaries);
