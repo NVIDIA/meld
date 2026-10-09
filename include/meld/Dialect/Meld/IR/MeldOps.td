@@ -304,6 +304,52 @@ def Meld_ProjectOp : Meld_Op<"project", [
 }
 
 //===----------------------------------------------------------------------===//
+// meld.cross_join
+//===----------------------------------------------------------------------===//
+
+def Meld_CrossJoinOp : Meld_Op<"cross_join", [
+    Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let summary = "every pairing of a row of one relation with a row of another";
+  let description = [{
+    Substrait's `CrossRel`. A row of the result is a row of `left` followed
+    by a row of `right`, and there is one for each of the pairs the two
+    relations make between them.
+
+    This is the join with no condition, and so the one every other join
+    narrows: an inner join is this with a `meld.filter` above it testing
+    the condition, which is how a `JoinRel` of the inner type is imported.
+    Writing it that way is what keeps a join's condition an ordinary
+    expression over the pair's fields, rather than a second place
+    expressions live. What a backend makes of the filter — reading an
+    equality in it and building a hash table off that rather than pairing
+    every row with every other — is the backend's to decide and changes
+    nothing about what the plan said.
+
+    The outer joins, which answer with a row that found no partner, are
+    not in the dialect yet: they are not a filter over the pairs, because
+    a row dropped by one is still a row the answer has to account for.
+
+    The result type is not written: it is the left's fields followed by
+    the right's, which the operand types already say.
+
+    ```mlir
+    %pairs = meld.cross_join %orders, %customers
+        : !meld.relation<i64, i64>, !meld.relation<i64, !meld.nullable<f64>>
+    ```
+  }];
+
+  let arguments = (ins Meld_RelationType:$left, Meld_RelationType:$right);
+
+  let results = (outs Meld_RelationType:$result);
+
+  // Qualified for the reason a scan's result type is: the constraint names
+  // one type, so the mnemonic would otherwise be stripped.
+  let assemblyFormat = [{
+    $left `,` $right attr-dict `:` qualified(type($left)) `,` qualified(type($right))
+  }];
+}
+
+//===----------------------------------------------------------------------===//
 // Literals
 //===----------------------------------------------------------------------===//
 //

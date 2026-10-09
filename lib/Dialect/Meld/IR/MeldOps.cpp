@@ -416,6 +416,24 @@ LogicalResult ProjectOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// CrossJoinOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult CrossJoinOp::inferReturnTypes(MLIRContext *context, std::optional<Location>,
+                                            ValueRange operands, DictionaryAttr, OpaqueProperties,
+                                            RegionRange,
+                                            SmallVectorImpl<Type> &inferredReturnTypes) {
+  // A pair is one row's fields and then the other's, which is the order
+  // Substrait's `CrossRel` puts them in too.
+  Adaptor adaptor(operands);
+  SmallVector<Type> fieldTypes =
+      llvm::to_vector(cast<RelationType>(adaptor.getLeft().getType()).getFieldTypes());
+  llvm::append_range(fieldTypes, cast<RelationType>(adaptor.getRight().getType()).getFieldTypes());
+  inferredReturnTypes.push_back(RelationType::get(context, fieldTypes));
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // CallOp
 //===----------------------------------------------------------------------===//
 
