@@ -14,7 +14,7 @@
 // CHECK-SAME: ]}
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%{{[^:]*}}: i64, %{{[^:]*}}: i64, %{{[^:]*}}: i64,
+// CHECK-SAME: (%{{[^:]*}}: i64, %{{[^:]*}}: i64, %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %[[LITERALS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
@@ -38,7 +38,7 @@
 
 // The second root is the same function over the same offsets.
 // CHECK-LABEL: func.func @meld_unit_1
-// CHECK-SAME: %[[LITERALS_1:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[LITERALS_1:[^:]*]]: !llvm.ptr,
 // CHECK-DAG: %[[AT_FEE_1:.*]] = llvm.getelementptr inbounds %[[LITERALS_1]][16]
 // CHECK-DAG: %[[FEE_1:.*]] = llvm.load %[[AT_FEE_1]] invariant {{.*}} -> f64
 // CHECK-DAG: %[[AT_PRICE_1:.*]] = llvm.getelementptr inbounds %[[LITERALS_1]][8]

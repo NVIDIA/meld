@@ -26,7 +26,7 @@
 // CHECK: return %[[VALUE]]
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64, %[[FRAGMENTS:[^:]*]]: i64,
+// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64, %[[FRAGMENTS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[IN_ROWS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr,
@@ -36,7 +36,13 @@
 // answered once, above the loop that walks them.
 // CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[START]]
 // CHECK-DAG: %[[STEP:.*]] = arith.index_cast %[[STRIDE]]
-// CHECK-DAG: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENTS]]
+
+// How many fragments the loop walks is read rather than passed in: the
+// unit is handed one count per input it reads, and the fragments of one
+// are a run of the ones it was given.
+// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[FRAGMENTS]]
+// CHECK: %[[FRAGMENT_COUNT:.*]] = llvm.load %[[AT_COUNT]] : !llvm.ptr -> i64
+// CHECK: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENT_COUNT]] : i64 to index
 
 // Both loops carry the output row to write next, which is also the count of
 // rows written once they are done: a fragment goes on writing where the one

@@ -161,6 +161,31 @@ RootOrdering mlir::meld::rootOrderingOf(RootOp rootOp) {
   return ordering;
 }
 
+/// Adds the scans `relation` is computed from to `scans`, left to right.
+static void collectScans(Value relation, SmallVectorImpl<NamedTableOp> &scans) {
+  Operation *definingOp = relation.getDefiningOp();
+  if (!definingOp)
+    return;
+  if (auto scanOp = dyn_cast<NamedTableOp>(definingOp)) {
+    scans.push_back(scanOp);
+    return;
+  }
+  // The relations an operation reads, in the order it takes them, which
+  // for a join is the left before the right. Every other operand is a
+  // value of the enclosing region and reads no table.
+  for (Value operand : definingOp->getOperands())
+    if (isa<RelationType>(operand.getType()))
+      collectScans(operand, scans);
+}
+
+SmallVector<NamedTableOp> mlir::meld::scansOf(RootOp rootOp) {
+  SmallVector<NamedTableOp> scans;
+  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
+  if (!yieldOp.getValues().empty())
+    collectScans(yieldOp.getValues().front(), scans);
+  return scans;
+}
+
 StringRef mlir::meld::domainOfStringConstant(Value value) {
   for (Operation *user : value.getUsers()) {
     auto callOp = dyn_cast<CallOp>(user);

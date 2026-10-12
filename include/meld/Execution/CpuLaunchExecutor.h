@@ -60,6 +60,7 @@ public:
   /// zero.
   static arrow::Result<CpuLaunchExecutor>
   prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
+                        ArrayRef<int64_t> fragmentCounts,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {});
 

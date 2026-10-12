@@ -30,7 +30,7 @@
 // CHECK: return %[[FIRST]], %[[STEP64]]
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64, %[[FRAGMENTS:[^:]*]]: i64,
+// CHECK-SAME: (%[[START:[^:]*]]: i64, %[[STRIDE:[^:]*]]: i64, %[[FRAGMENTS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[IN_ROWS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr,
@@ -43,7 +43,12 @@
 
 // CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[RANGE]]#0
 // CHECK-DAG: %[[STEP:.*]] = arith.index_cast %[[RANGE]]#1
-// CHECK-DAG: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENTS]]
+
+// How many fragments the loop walks is read out of the counts the unit
+// was handed, one per input it reads.
+// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[FRAGMENTS]]
+// CHECK: %[[FRAGMENT_COUNT:.*]] = llvm.load %[[AT_COUNT]] : !llvm.ptr -> i64
+// CHECK: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENT_COUNT]] : i64 to index
 
 // Neither loop carries anything: every lane shares the output, so there is
 // no running position for one of them to hold, and nothing for a fragment

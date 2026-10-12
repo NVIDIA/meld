@@ -146,10 +146,24 @@ private:
   std::pair<Value, Value> threadRows(Value start, Value stride);
   func::FuncOp threadRowsFunc();
 
-  /// How many rows the `fragment`th of them holds, read from the counts
-  /// the unit was handed. Nothing about a fragment's buffers says how far
-  /// they run, so this is the only thing that does.
-  Value fragmentRows(Value inputRows, Value fragment);
+  /// Which of the fragments the unit was handed belong to one input: the
+  /// first of them, and the one past its last.
+  ///
+  /// They arrive as one array, an input's after the ones of the inputs
+  /// before it, so an input is a run of that array: it starts where the
+  /// counts before it add up to. Asked once per input, above the loops
+  /// that read it.
+  struct InputFragments {
+    Value first;
+    Value limit;
+  };
+  InputFragments fragmentsOf(Value fragmentCounts, unsigned input);
+
+  /// The `which`th of an array of counts the unit was handed. How many
+  /// rows a fragment holds is one, since nothing about its buffers says
+  /// how far they run, and how many fragments an input was given is the
+  /// other.
+  Value loadCount(Value counts, Value which);
 
   /// The index of the output row this thread may write, and a claim on it.
   ///
@@ -237,12 +251,29 @@ func::FuncOp UnitEmitter::threadRowsFunc() {
       });
 }
 
-Value UnitEmitter::fragmentRows(Value inputRows, Value fragment) {
+Value UnitEmitter::loadCount(Value counts, Value which) {
   Type i64 = builder_.getI64Type();
-  Value count =
-      builder_.create<LLVM::GEPOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()), i64,
-                                   inputRows, ValueRange{context_.asOffset(fragment)});
-  return builder_.create<LLVM::LoadOp>(loc_, i64, count);
+  Value slot = builder_.create<LLVM::GEPOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
+                                            i64, counts, ValueRange{context_.asOffset(which)});
+  return builder_.create<LLVM::LoadOp>(loc_, i64, slot);
+}
+
+UnitEmitter::InputFragments UnitEmitter::fragmentsOf(Value fragmentCounts, unsigned input) {
+  Type index = builder_.getIndexType();
+  SmallVector<Value> counts;
+  for (unsigned which = 0; which <= input; ++which)
+    counts.push_back(builder_.create<arith::IndexCastOp>(
+        loc_, index, loadCount(fragmentCounts, context_.constantIndex(which))));
+
+  auto sumOf = [&](ArrayRef<Value> terms) -> Value {
+    if (terms.empty())
+      return context_.constantIndex(0);
+    Value total = terms.front();
+    for (Value term : terms.drop_front())
+      total = builder_.create<arith::AddIOp>(loc_, total, term);
+    return total;
+  };
+  return {sumOf(ArrayRef(counts).drop_back()), sumOf(counts)};
 }
 
 Value UnitEmitter::claimOutputRow() {
@@ -420,7 +451,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   outputFieldTypes_ = llvm::to_vector(aggregateOp_ ? aggregates_.unitFieldTypes()
                                                    : rootOp.getRelationType().getFieldTypes());
 
-  Value start = arguments[0], stride = arguments[1], numFragments = arguments[2];
+  Value start = arguments[0], stride = arguments[1], fragmentCounts = arguments[2];
   context_.setLiteralsBuffer(arguments[3]);
   Value inputs = arguments[4];
   Value inputRows = arguments[5];
@@ -463,8 +494,10 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   if (tracksRows)
     initial.push_back(context_.constantFalse());
 
-  Value fragmentCount = builder_.create<arith::IndexCastOp>(loc_, index, numFragments);
-  auto fragmentLoop = builder_.create<scf::ForOp>(loc_, context_.constantIndex(0), fragmentCount,
+  // The scan's own fragments, which are a run of the ones the unit was
+  // handed rather than all of them once a join reads a second table.
+  InputFragments scanned = fragmentsOf(fragmentCounts, /*input=*/0);
+  auto fragmentLoop = builder_.create<scf::ForOp>(loc_, scanned.first, scanned.limit,
                                                   context_.constantIndex(1), initial);
   {
     OpBuilder::InsertionGuard guard(builder_);
@@ -474,8 +507,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     // A fragment is its own columns and its own row count, and nothing
     // else about it differs: the row loop is unchanged.
     Value inputTable = columns_.loadBufferPointer(inputs, fragment);
-    Value upper =
-        builder_.create<arith::IndexCastOp>(loc_, index, fragmentRows(inputRows, fragment));
+    Value upper = builder_.create<arith::IndexCastOp>(loc_, index, loadCount(inputRows, fragment));
 
     ValueRange carried = fragmentLoop.getRegionIterArgs();
     Value metRows = tracksRows ? carried.back() : Value();
@@ -598,7 +630,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
   Type i64 = builder.getI64Type();
   Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
   FunctionType signature = builder.getFunctionType(
-      {i64, i64, i64, pointer, pointer, pointer, pointer, pointer, pointer}, {});
+      {i64, i64, pointer, pointer, pointer, pointer, pointer, pointer, pointer}, {});
 
   SmallVector<Attribute> unitLiterals;
 

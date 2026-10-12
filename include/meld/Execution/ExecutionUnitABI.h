@@ -28,13 +28,13 @@ namespace mlir::meld {
 /// An execution unit is one compiled function, fusing everything between two
 /// points where rows have to be written out. It is called as
 ///
-///     void unit(int64_t start, int64_t stride, int64_t numFragments,
+///     void unit(int64_t start, int64_t stride, const int64_t *fragmentCounts,
 ///               const void *literals,
 ///               void **inputs, const int64_t *inputRows,
 ///               void **outputs, int64_t *outputRows, MeldStatus *status);
 ///
-/// and runs, in every one of the `numFragments` fragments it is handed, the
-/// rows `start`, `start + stride`, ... below that fragment's row count.
+/// and runs, in every one of the fragments of its first input, the rows
+/// `start`, `start + stride`, ... below that fragment's row count.
 ///
 /// `start` and `stride` are what make one body serve both targets: a CPU
 /// thread passes its own index and the number of threads, a GPU lane passes
@@ -62,6 +62,11 @@ namespace mlir::meld {
 ///
 /// `inputRows` has one row count per fragment, in the same order, because
 /// nothing about a fragment's buffers says how far they run.
+///
+/// `fragmentCounts` says how many fragments each input was given,
+/// in the order `scansOf` counts the scans, and `inputs` and `inputRows`
+/// hold those fragments one input after another in that same order.
+/// Only the first input can be fragmented, for now.
 ///
 /// Arrow's array offset is not part of this: the runtime hands over buffers
 /// that start at row zero, copying the rare sliced array rather than making
@@ -188,7 +193,7 @@ struct GroupShape {
 };
 
 /// The type of a compiled execution unit, as the runtime calls it.
-using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, int64_t numFragments,
+using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, const int64_t *fragmentCounts,
                                  const void *literals, void **inputs, const int64_t *inputRows,
                                  void **outputs, int64_t *outputRows, MeldStatus *status);
 

@@ -75,6 +75,9 @@ struct RootOrdering {
 /// operation.
 RootOrdering rootOrderingOf(RootOp rootOp);
 
+/// The tables `rootOp` reads, leftmost scan first.
+SmallVector<NamedTableOp> scansOf(RootOp rootOp);
+
 /// The domain the string constant `value` turns out to be a string of:
 /// inherits it from `!meld.dict_string` which is compared against.
 llvm::StringRef domainOfStringConstant(Value value);

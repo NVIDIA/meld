@@ -3,7 +3,7 @@
 // is the plan that is wrong, and it is said before anything is read.
 // RUN: not meld-run %s --table t=%S/Inputs/lineitem.csv 2>&1 | FileCheck %s
 
-// CHECK: two roots read column 'l_quantity' of table 't' at different types, double and int64
+// CHECK: two scans read column 'l_quantity' of table 't' at different types, double and int64
 
 meld.plan version "0.99.0" {
   meld.root names ["quantity"] {

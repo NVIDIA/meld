@@ -157,6 +157,7 @@ public:
   /// of memory, and that launches a kernel.
   arrow::Result<CudaLaunchExecutor>
   prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
+                        ArrayRef<int64_t> fragmentCounts,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {});
 

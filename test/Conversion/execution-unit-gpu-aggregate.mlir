@@ -18,15 +18,20 @@
 // CHECK: nvvm.read.ptx.sreg.tid.x
 
 // CHECK-LABEL: func.func @meld_unit_0
-// CHECK-SAME: (%{{[^:]*}}: i64, %{{[^:]*}}: i64, %[[FRAGMENTS:[^:]*]]: i64,
+// CHECK-SAME: (%{{[^:]*}}: i64, %{{[^:]*}}: i64, %[[FRAGMENTS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr)
 
 // CHECK: %[[RANGE:.*]]:2 = call @meld_thread_rows
-// CHECK-DAG: %[[LOWER:.*]] = arith.index_cast %[[RANGE]]#0
-// CHECK-DAG: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENTS]]
+// CHECK: %[[LOWER:.*]] = arith.index_cast %[[RANGE]]#0
+
+// How many fragments the loop walks is read out of the counts the unit
+// was handed, one per input it reads.
+// CHECK: %[[AT_COUNT:.*]] = llvm.getelementptr %[[FRAGMENTS]]
+// CHECK: %[[FRAGMENT_COUNT:.*]] = llvm.load %[[AT_COUNT]] : !llvm.ptr -> i64
+// CHECK: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENT_COUNT]] : i64 to index
 
 // A lane's running totals are three values over the fragments: the sum,
 // whether a value has reached it, and whether the lane had any row to run

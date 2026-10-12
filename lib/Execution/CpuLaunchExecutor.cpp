@@ -85,7 +85,8 @@ struct CpuLaunchExecutor::State {
   std::vector<std::shared_ptr<arrow::ArrayData>> outputData;
 
   /// What a unit is handed: a fragment at a time, two pointers per column
-  /// of it and the rows those columns run to, and then the output columns
+  /// of it and the rows those columns run to, how many of the fragments
+  /// each of the unit's inputs was given, and then the output columns
   /// with the group table after them when the unit groups.
   ///
   /// A fragment's own pointers are held where nothing moves them, because
@@ -93,6 +94,7 @@ struct CpuLaunchExecutor::State {
   std::vector<SmallVector<void *>> fragmentColumns;
   SmallVector<void *> inputPointers;
   SmallVector<int64_t> inputRows;
+  SmallVector<int64_t> fragmentCounts;
   SmallVector<void *> outputPointers;
 
   /// The table over the output buffers, its columns, and the slots it is
@@ -112,14 +114,14 @@ CpuLaunchExecutor &CpuLaunchExecutor::operator=(CpuLaunchExecutor &&) noexcept =
 
 CpuLaunchExecutor::~CpuLaunchExecutor() = default;
 
-arrow::Result<CpuLaunchExecutor>
-CpuLaunchExecutor::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
-                                         const std::shared_ptr<arrow::Schema> &outputSchema,
-                                         int64_t outputCapacity, GroupShape groups) {
+arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
+    ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
+    const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups) {
   auto prepared = std::make_unique<State>();
   prepared->outputSchema = outputSchema;
   prepared->capacity = outputCapacity;
   prepared->groups = groups;
+  prepared->fragmentCounts = llvm::to_vector(fragmentCounts);
 
   prepared->fragmentColumns.reserve(fragments.size());
   for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
@@ -185,7 +187,7 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
                                                    ArrayRef<uint8_t> literals) {
   int64_t written = 0;
   state->status = meldStatusOk;
-  code(/*start=*/0, /*stride=*/1, static_cast<int64_t>(state->inputRows.size()), literals.data(),
+  code(/*start=*/0, /*stride=*/1, state->fragmentCounts.data(), literals.data(),
        state->inputPointers.data(), state->inputRows.data(), state->outputPointers.data(), &written,
        &state->status);
   if (!state->groups.groups() && written > state->capacity)

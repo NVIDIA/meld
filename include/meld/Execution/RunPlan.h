@@ -26,15 +26,19 @@
 
 namespace mlir::meld {
 
-/// What one root reads, and what it needs to be told to read it.
-struct RootInput {
-  /// The table the root names.
+/// What one scan reads, and what it needs to be told to read it.
+struct ScanInput {
+  /// The table the scan names.
   std::string tableName;
 
   /// The schema it is read with. A plan states the type of every column it
   /// reads, so this is known before any data is.
   std::shared_ptr<arrow::Schema> schema;
 };
+
+/// What one root reads: one entry per scan in it, in the order a unit
+/// counts its inputs, which `scansOf` decides.
+using RootInput = std::vector<ScanInput>;
 
 /// One entry per root, in the order the roots read. Two roots may name the
 /// same table, and each still says how it reads it.
@@ -51,17 +55,17 @@ struct TableInput {
 };
 
 /// What a caller has to bind: one entry per table the plan names, in the
-/// order it first names them, holding the union of the columns its roots
+/// order it first names them, holding the union of the columns its scans
 /// read.
 ///
-/// A table is bound once however many roots read it, so what is bound has
-/// to cover all of them rather than being any one root's own schema — and
-/// `runPlan` picks each root's columns back out of what it was given, in
-/// that root's own order. Where two roots name the same column the field
-/// admits NULL if either of them reads it as nullable; each root's own
+/// A table is bound once however many scans read it, so what is bound has
+/// to cover all of them rather than being any one scan's own schema — and
+/// `runPlan` picks each scan's columns back out of what it was given, in
+/// that scan's own order. Where two scans name the same column the field
+/// admits NULL if either of them reads it as nullable; each scan's own
 /// promise about NULLs is tested against the values when it reads.
 ///
-/// Fails where two roots read one column of one table at different types,
+/// Fails where two scans read one column of one table at different types,
 /// which no single bound table could satisfy, reporting it against `loc`.
 FailureOr<std::vector<TableInput>> tablesToBind(const PlanInputs &inputs, Location loc);
 
@@ -112,8 +116,8 @@ struct RunOptions {
 ///
 /// `inputs` is what `planInputs` read off this same module, which the caller
 /// has already needed in order to produce `tables` at all. A bound table
-/// may hold more columns than a root reads, and hold them in another
-/// order: each root is given the columns `inputs` says it reads.
+/// may hold more columns than a scan reads, and hold them in another
+/// order: each scan is given the columns `inputs` says it reads.
 ///
 /// `dictionaries` binds the domains the plan names, which is what the
 /// strings it compares against are encoded with. It is read while the plan
@@ -122,11 +126,15 @@ struct RunOptions {
 /// like any other value, so two plans are the same units whichever
 /// strings they name and whichever dictionary resolved them.
 ///
-/// An input table is read in fragments, and the fragments are dealt out
-/// among the calls of the compiled unit that are to read them: a share
-/// apiece to the CPU threads, or everything a card is to read in the one
-/// launch. The calls are independent, which is where the parallelism is.
-/// What runs them, and how many at once, `options` says.
+/// An input table is read in fragments, and the fragments of the table a
+/// root reads first are dealt out among the calls of the compiled unit
+/// that are to read them: a share apiece to the CPU threads, or everything
+/// a card is to read in the one launch. The calls are independent, which
+/// is where the parallelism is. What runs them, and how many at once,
+/// `options` says.
+///
+/// Every other table a root reads goes to each of those calls whole,
+/// because a row of it may pair with a row of any fragment of the first.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runPlan(ModuleOp module, const PlanInputs &inputs,
         const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,

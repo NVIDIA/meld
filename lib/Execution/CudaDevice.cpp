@@ -340,7 +340,10 @@ struct DeviceFragments {
 
   DeviceBuffer inputs;
   DeviceBuffer inputRows;
-  int64_t count = 0;
+
+  /// How many of the fragments each of the unit's inputs was given, which
+  /// is what tells one input's run of them from the next's.
+  DeviceBuffer fragmentCounts;
 };
 
 /// The card's copy of `host`, taken from what it is already holding or
@@ -393,9 +396,9 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
 /// Puts every fragment of a launch on the device, along with the two
 /// arrays that say where each one's columns are and how far they run.
 arrow::Result<DeviceFragments>
-inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, CardResidency &card) {
+inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
+               ArrayRef<int64_t> fragmentCounts, CardResidency &card) {
   DeviceFragments copied;
-  copied.count = static_cast<int64_t>(fragments.size());
 
   llvm::SmallVector<CUdeviceptr> columnTablePointers;
   llvm::SmallVector<int64_t> rows;
@@ -417,6 +420,10 @@ inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, CardResi
   ARROW_ASSIGN_OR_RAISE(
       copied.inputRows,
       DeviceBuffer::copyOf(rows.data(), static_cast<int64_t>(rows.size() * sizeof(int64_t))));
+  ARROW_ASSIGN_OR_RAISE(
+      copied.fragmentCounts,
+      DeviceBuffer::copyOf(fragmentCounts.data(),
+                           static_cast<int64_t>(fragmentCounts.size() * sizeof(int64_t))));
   return copied;
 }
 
@@ -554,7 +561,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   // told is the whole range: start at nothing, step by one lane.
   int64_t start = 0;
   int64_t stride = 1;
-  int64_t fragments = inputs.count;
+  CUdeviceptr fragmentCountsPointer = inputs.fragmentCounts.get();
   CUdeviceptr literalPointer = literalBuffer.get();
   CUdeviceptr inputTablePointer = inputs.inputs.get();
   CUdeviceptr inputRowsPointer = inputs.inputRows.get();
@@ -563,7 +570,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   CUdeviceptr statusPointer = status.get();
   void *arguments[] = {&start,
                        &stride,
-                       &fragments,
+                       &fragmentCountsPointer,
                        &literalPointer,
                        &inputTablePointer,
                        &inputRowsPointer,
@@ -902,10 +909,9 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
   return arrow::Status::OK();
 }
 
-arrow::Result<CudaLaunchExecutor>
-CudaDevice::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
-                                  const std::shared_ptr<arrow::Schema> &outputSchema,
-                                  int64_t outputCapacity, GroupShape groups) {
+arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
+    ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
+    const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
   auto prepared = std::make_unique<CudaLaunchExecutor::State>();
@@ -918,7 +924,8 @@ CudaDevice::prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> 
   // back, which is what keeps the device memory it works over. The columns
   // it reads it holds alongside the card's cache, so this is a copy only
   // of what the card has not got.
-  ARROW_ASSIGN_OR_RAISE(prepared->inputs, inputsToDevice(fragments, *state->columns));
+  ARROW_ASSIGN_OR_RAISE(prepared->inputs,
+                        inputsToDevice(fragments, fragmentCounts, *state->columns));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->table, groupTableToDevice(*outputSchema, prepared->outputs,

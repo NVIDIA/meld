@@ -55,31 +55,35 @@ std::string tableName(NamedTableOp scanOp) {
   return name;
 }
 
-/// The scan a root reads, or null if it reads none. The pipeline has already
-/// been checked by the lowering; this only has to find the bottom of it.
-NamedTableOp scanOf(RootOp rootOp) {
-  NamedTableOp found;
-  rootOp.walk([&](NamedTableOp scanOp) { found = scanOp; });
-  return found;
-}
-
-/// The fragments of one call of a unit, and the rows they hold between
-/// them. One launch on a GPU, one thread's work on the CPU.
+/// What one call of a unit reads, laid out as the ABI hands it over: every
+/// fragment of every input, one input's after the ones before it, and how
+/// many of them each input was given. One launch on a GPU, one thread's
+/// work on the CPU.
 struct Launch {
   SmallVector<std::shared_ptr<arrow::RecordBatch>> fragments;
+  SmallVector<int64_t> fragmentCounts;
 
-  void add(const Fragment &fragment) { fragments.push_back(fragment.rows); }
+  /// Adds `input`'s fragments after the ones already here, which is what
+  /// makes it the next input the unit reads.
+  void addInput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> input) {
+    llvm::append_range(fragments, input);
+    fragmentCounts.push_back(static_cast<int64_t>(input.size()));
+  }
 
-  int64_t rows() const {
+  /// The rows this call runs: every row of every fragment of the table it
+  /// reads first, which is the one the launches were cut from. There is
+  /// always a first, a root that reads no table being no root at all.
+  int64_t drivingRows() const {
     int64_t total = 0;
-    for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments)
+    for (const std::shared_ptr<arrow::RecordBatch> &fragment :
+         ArrayRef(fragments).take_front(fragmentCounts.front()))
       total += fragment->num_rows();
     return total;
   }
 };
 
-/// Which fragments are run together, and so how many calls of a unit there
-/// are and what each of them sees.
+/// Which fragments of the driving table are run together, and so how many
+/// calls of a unit there are and what each of them sees.
 ///
 /// On a GPU a fragment's origin decides, and nothing else: the fragments
 /// of one origin always land on the same device, so what a device is given
@@ -94,33 +98,62 @@ struct Launch {
 /// contiguous shares and each thread reads its own. Fewer, larger calls
 /// than there are fragments, which is also fewer rows of running totals
 /// left for the folding.
-std::vector<Launch> launchesOf(ArrayRef<Fragment> fragments, Target target, unsigned devices,
-                               unsigned threads) {
+std::vector<SmallVector<std::shared_ptr<arrow::RecordBatch>>>
+sharesOf(ArrayRef<Fragment> fragments, Target target, unsigned devices, unsigned threads) {
   if (fragments.empty())
     return {};
 
+  std::vector<SmallVector<std::shared_ptr<arrow::RecordBatch>>> shares;
   if (target != Target::Cpu) {
     // Hashing the origin rather than counting the fragments off is what
     // ties a file to a device: the same file is read by the same card
     // whichever fragments it turns out to hold, and whatever else is being
     // read beside it.
     unsigned deviceCount = std::max(1u, devices);
-    std::vector<Launch> launches(deviceCount);
+    shares.resize(deviceCount);
     for (const Fragment &fragment : fragments)
-      launches[llvm::hash_value(fragment.origin) % deviceCount].add(fragment);
-    llvm::erase_if(launches, [](const Launch &launch) { return launch.fragments.empty(); });
-    return launches;
+      shares[llvm::hash_value(fragment.origin) % deviceCount].push_back(fragment.rows);
+  } else {
+    unsigned workers = std::max(1u, std::min<unsigned>(threads, fragments.size()));
+    shares.resize(workers);
+    for (auto [index, fragment] : llvm::enumerate(fragments)) {
+      // Contiguous shares, the first few a fragment longer where the
+      // fragments do not divide evenly among the threads.
+      shares[index * workers / fragments.size()].push_back(fragment.rows);
+    }
+  }
+  llvm::erase_if(shares,
+                 [](ArrayRef<std::shared_ptr<arrow::RecordBatch>> share) { return share.empty(); });
+  return shares;
+}
+
+/// The calls of a unit that reads `inputs`, in the order the unit counts
+/// them: one per share the first of them is cut into, each also handed
+/// every fragment of all the others.
+///
+/// Only the first is cut up. It is the table the unit's outermost loop
+/// runs, so cutting it is what makes the calls independent; a row of any
+/// other may pair with a row of any fragment of it, so every call needs
+/// the whole of it.
+std::vector<Launch> launchesOf(ArrayRef<std::vector<Fragment>> inputs, Target target,
+                               unsigned devices, unsigned threads) {
+  if (inputs.empty())
+    return {};
+
+  std::vector<Launch> launches;
+  for (SmallVector<std::shared_ptr<arrow::RecordBatch>> &share :
+       sharesOf(inputs.front(), target, devices, threads)) {
+    Launch launch;
+    launch.addInput(share);
+    launches.push_back(std::move(launch));
   }
 
-  unsigned workers = std::max(1u, std::min<unsigned>(threads, fragments.size()));
-  std::vector<Launch> launches(workers);
-  for (auto [index, fragment] : llvm::enumerate(fragments)) {
-    // Contiguous shares, the first few a fragment longer where the
-    // fragments do not divide evenly among the threads.
-    size_t worker = index * workers / fragments.size();
-    launches[worker].add(fragment);
+  for (const std::vector<Fragment> &input : inputs.drop_front()) {
+    SmallVector<std::shared_ptr<arrow::RecordBatch>> whole =
+        llvm::map_to_vector(input, [](const Fragment &fragment) { return fragment.rows; });
+    for (Launch &launch : launches)
+      launch.addInput(whole);
   }
-  llvm::erase_if(launches, [](const Launch &launch) { return launch.fragments.empty(); });
   return launches;
 }
 
@@ -217,12 +250,13 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
   // One thread runs the whole of a launch, so it is the one lane there is.
   return runOverRoomEnough(
-      unit, launch.rows(), /*lanes=*/1,
+      unit, launch.drivingRows(), /*lanes=*/1,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
-        ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared,
-                              CpuLaunchExecutor::prepareInputAndOutput(
-                                  launch.fragments, outputSchema, capacity, groups));
+        ARROW_ASSIGN_OR_RAISE(
+            CpuLaunchExecutor prepared,
+            CpuLaunchExecutor::prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
+                                                     outputSchema, capacity, groups));
         return prepared.run(unit.code, unit.literals);
       });
 }
@@ -237,16 +271,17 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
   // Enough lanes for the rows of every fragment, because one launch runs
   // all of them.
-  int64_t rows = launch.rows();
+  int64_t rows = launch.drivingRows();
   GpuLaunchShape shape = unit.gpuLaunchShape.resolve(rows);
 
   return runOverRoomEnough(
       unit, rows, shape.lanes(),
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
-        ARROW_ASSIGN_OR_RAISE(
-            CudaLaunchExecutor prepared,
-            unit.device->prepareInputAndOutput(launch.fragments, outputSchema, capacity, groups));
+        ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
+                              unit.device->prepareInputAndOutput(launch.fragments,
+                                                                 launch.fragmentCounts,
+                                                                 outputSchema, capacity, groups));
         return prepared.run(unit.kernel, shape, unit.literals);
       });
 }
@@ -469,12 +504,11 @@ readAnswer(const arrow::RecordBatch &rows, ArrayRef<SourceColumn> columns,
 // because compiling replaces the plan with its code. What each root reads
 // is in `inputs`, which the caller read off it for the same reason.
 struct RootShape {
-  std::string tableName;
-
-  /// The columns the root reads of that table, in its own order. The table
-  /// is bound once for every root that names it, so this is how one root's
-  /// reading of it is taken out of what covers them all.
-  std::shared_ptr<arrow::Schema> inputSchema;
+  /// Each table the root reads and the columns it reads of it, in the
+  /// order a unit counts its inputs. A table is bound once for every scan
+  /// that names it, so this is how one scan's reading of it is taken out
+  /// of what covers them all.
+  RootInput inputs;
 
   /// The columns the compiled unit writes, and so the ones a launch's
   /// running totals are combined in. They are the root's own, except
@@ -529,8 +563,7 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
   if (failed(ordering))
     return failure();
 
-  RootShape shape{input.tableName,
-                  input.schema,
+  RootShape shape{input,
                   *answerSchema,
                   *answerSchema,
                   {},
@@ -594,24 +627,28 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
 
-    auto table = tables.find(shape.tableName);
-    if (table == tables.end())
-      fatal(Twine("no table bound to '") + shape.tableName + "'");
-
-    // One table is bound per name, and two roots may read different
+    // One table is bound per name, and two scans may read different
     // columns of it, in different orders. The unit was compiled to read
-    // the columns of this root in this root's order, so the table it is
-    // given has to be that and nothing else. Nothing is copied to do it:
-    // the columns picked out are the bound table's own, which is also
-    // how the fragment caches recognise them across roots.
-    std::shared_ptr<arrow::Table> read =
-        selectColumns(*table->second, shape.inputSchema, Twine("table '") + shape.tableName + "'");
+    // the columns of each of its inputs in that input's order, so the
+    // table it is given has to be that and nothing else. Nothing is
+    // copied to do it: the columns picked out are the bound table's own,
+    // which is also how the fragment caches recognise them across scans.
+    std::vector<std::vector<Fragment>> inputs;
+    for (const ScanInput &input : shape.inputs) {
+      auto table = tables.find(input.tableName);
+      if (table == tables.end())
+        fatal(Twine("no table bound to '") + input.tableName + "'");
 
-    arrow::Result<std::vector<Fragment>> fragments =
-        HostFragmentCache::fragmentsOf(*read, shape.tableName, options.chunkRows);
-    if (!fragments.ok())
-      return emitError(loc) << "could not read '" << shape.tableName
-                            << "' in fragments: " << fragments.status().message();
+      std::shared_ptr<arrow::Table> read =
+          selectColumns(*table->second, input.schema, Twine("table '") + input.tableName + "'");
+
+      arrow::Result<std::vector<Fragment>> fragments =
+          HostFragmentCache::fragmentsOf(*read, input.tableName, options.chunkRows);
+      if (!fragments.ok())
+        return emitError(loc) << "could not read '" << input.tableName
+                              << "' in fragments: " << fragments.status().message();
+      inputs.push_back(std::move(*fragments));
+    }
 
     // The launches are independent, so they are the unit of parallelism:
     // each produces its own output rows, and the results concatenate
@@ -619,7 +656,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // targets part — a thread's share of the fragments on the CPU, a
     // device's on a GPU, whose parallelism is within a launch rather than
     // across them.
-    std::vector<Launch> launches = launchesOf(*fragments, options.target,
+    std::vector<Launch> launches = launchesOf(inputs, options.target,
                                               /*devices=*/1, options.threads);
 
     arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
@@ -731,18 +768,23 @@ FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
 
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      NamedTableOp scanOp = scanOf(rootOp);
-      if (!scanOp)
+      SmallVector<NamedTableOp> scans = scansOf(rootOp);
+      if (scans.empty())
         return rootOp.emitError() << "the root does not read a table";
 
-      SmallVector<StringRef> columns =
-          llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
-      arrow::Result<std::shared_ptr<arrow::Schema>> schema =
-          toArrowSchema(scanOp.getResult().getType(), columns);
-      if (!schema.ok())
-        return scanOp.emitError() << "the table has no Arrow schema: " << schema.status().message();
+      RootInput root;
+      for (NamedTableOp scanOp : scans) {
+        SmallVector<StringRef> columns =
+            llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
+        arrow::Result<std::shared_ptr<arrow::Schema>> schema =
+            toArrowSchema(scanOp.getResult().getType(), columns);
+        if (!schema.ok())
+          return scanOp.emitError()
+                 << "the table has no Arrow schema: " << schema.status().message();
 
-      inputs.push_back({tableName(scanOp), *schema});
+        root.push_back({tableName(scanOp), *schema});
+      }
+      inputs.push_back(std::move(root));
     }
   }
   return inputs;
@@ -754,35 +796,37 @@ FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &in
   llvm::StringMap<size_t> byName;
 
   for (const RootInput &root : inputs) {
-    auto [found, isNew] = byName.try_emplace(root.tableName, tableInputs.size());
-    if (isNew) {
-      tableInputs.push_back({root.tableName, root.schema});
-      continue;
-    }
-
-    // Another root of the same table. Its columns join the ones already
-    // asked for, and a column both roots read is read once: the field is
-    // the one already there, except that a root reading it as nullable
-    // makes it nullable for the reading, whatever the other promised.
-    // Each root's own promise is tested when it reads.
-    arrow::FieldVector fields = tableInputs[found->second].schema->fields();
-    for (const std::shared_ptr<arrow::Field> &wanted : root.schema->fields()) {
-      auto same = llvm::find_if(fields, [&](const std::shared_ptr<arrow::Field> &field) {
-        return field->name() == wanted->name();
-      });
-      if (same == fields.end()) {
-        fields.push_back(wanted);
+    for (const ScanInput &scan : root) {
+      auto [found, isNew] = byName.try_emplace(scan.tableName, tableInputs.size());
+      if (isNew) {
+        tableInputs.push_back({scan.tableName, scan.schema});
         continue;
       }
-      if (!(*same)->type()->Equals(*wanted->type()))
-        return emitError(loc) << "two roots read column '" << wanted->name() << "' of table '"
-                              << root.tableName << "' at different types, "
-                              << (*same)->type()->ToString() << " and "
-                              << wanted->type()->ToString();
-      if (wanted->nullable() && !(*same)->nullable())
-        *same = (*same)->WithNullable(true);
+
+      // Another scan of the same table. Its columns join the ones already
+      // asked for, and a column both scans read is read once: the field is
+      // the one already there, except that a scan reading it as nullable
+      // makes it nullable for the reading, whatever the other promised.
+      // Each scan's own promise is tested when it reads.
+      arrow::FieldVector fields = tableInputs[found->second].schema->fields();
+      for (const std::shared_ptr<arrow::Field> &wanted : scan.schema->fields()) {
+        auto same = llvm::find_if(fields, [&](const std::shared_ptr<arrow::Field> &field) {
+          return field->name() == wanted->name();
+        });
+        if (same == fields.end()) {
+          fields.push_back(wanted);
+          continue;
+        }
+        if (!(*same)->type()->Equals(*wanted->type()))
+          return emitError(loc) << "two scans read column '" << wanted->name() << "' of table '"
+                                << scan.tableName << "' at different types, "
+                                << (*same)->type()->ToString() << " and "
+                                << wanted->type()->ToString();
+        if (wanted->nullable() && !(*same)->nullable())
+          *same = (*same)->WithNullable(true);
+      }
+      tableInputs[found->second].schema = arrow::schema(std::move(fields));
     }
-    tableInputs[found->second].schema = arrow::schema(std::move(fields));
   }
   return tableInputs;
 }
