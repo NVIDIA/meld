@@ -142,6 +142,10 @@ LogicalResult RootOp::verify() {
                             "relation, got "
                          << counted(getNames().size(), "name") << " for "
                          << counted(fieldCount, "field");
+  DenseSet<Operation *> seen;
+  for (NamedTableOp scanOp : scansOf(*this))
+    if (!seen.insert(scanOp).second)
+      return scanOp.emitOpError() << "is read twice by one root, so inputs would be ambiguous";
   return success();
 }
 

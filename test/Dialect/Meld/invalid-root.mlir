@@ -84,3 +84,36 @@ meld.plan version "0.99.0" {
     meld.yield %t : !meld.relation<i32>
   }
 }
+
+// -----
+
+// One scan on both sides of a pairing. Which input a scan is, is where it
+// stands among them, so this scan is two inputs and neither. Write it as
+// a table paired with itself instead — two scans of the one table, which
+// is what SQL says and what the two ends of a unit can both count.
+meld.plan version "0.99.0" {
+  meld.root names ["x", "y"] {
+    // expected-error @+1 {{is read twice by one root}}
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
+    %paired = meld.cross_join %t, %t : !meld.relation<i32>, !meld.relation<i32>
+    meld.yield %paired : !meld.relation<i32, i32>
+  }
+}
+
+// -----
+
+// And the same scan reached through something, which is the shape a
+// backend would otherwise meet after sharing a subtree rather than
+// writing one twice.
+meld.plan version "0.99.0" {
+  meld.root names ["x", "y"] {
+    // expected-error @+1 {{is read twice by one root}}
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
+    %some = meld.project %t {
+    ^bb0(%x: i32):
+      meld.yield %x : i32
+    } : !meld.relation<i32>
+    %paired = meld.cross_join %some, %t : !meld.relation<i32>, !meld.relation<i32>
+    meld.yield %paired : !meld.relation<i32, i32>
+  }
+}
