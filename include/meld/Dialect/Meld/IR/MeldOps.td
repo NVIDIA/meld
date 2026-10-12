@@ -175,7 +175,7 @@ def Meld_RootOp : Meld_Op<"root", [
 // meld.named_table
 //===----------------------------------------------------------------------===//
 
-def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
+def Meld_NamedTableOp : Meld_Op<"named_table"> {
   let summary = "read named columns of a named table";
   let description = [{
     Substrait's `ReadRel` over a `NamedTable`. The scan is logical: it names
@@ -197,6 +197,14 @@ def Meld_NamedTableOp : Meld_Op<"named_table", [Pure]> {
 
     Filters pushed into the scan are not in the dialect yet; they arrive with
     the expression operations.
+
+    Alone among the relational operations this one is not `Pure`, which
+    would say that two scans of the same table reading the same columns may
+    be replaced by one. They may not: a root names its inputs by where they
+    stand among its scans, so merging two leaves one scan standing in two
+    places, which `meld.root` refuses. The relations are equal and the scans
+    are still not interchangeable, and withholding the trait is what keeps
+    CSE from acting on the first and ignoring the second.
   }];
 
   let arguments = (ins StrArrayAttr:$table, StrArrayAttr:$columns);
