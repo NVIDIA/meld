@@ -139,9 +139,16 @@ private:
   Expected<Relation> importAggregate(const json::Object &aggregate);
   Expected<Relation> importSort(const json::Object &sort);
   Expected<Relation> importFetch(const json::Object &fetch);
+  Expected<Relation> importCross(const json::Object &cross);
+  Expected<Relation> importJoin(const json::Object &join);
 
   /// The input of a relation that has one.
   Expected<Relation> importInput(const json::Object &rel, StringRef what);
+
+  /// The pairing of the `left` and `right` of a relation that has two,
+  /// whose fields are the left's and then the right's. Both Substrait
+  /// relations Meld reads this way start here.
+  Expected<Relation> importPairing(const json::Object &rel, StringRef what);
 
   /// `relation` with the `emit` of `rel` applied, which re-orders and
   /// drops among the fields it already has.
@@ -1087,6 +1094,77 @@ Expected<Relation> Importer::importFetch(const json::Object &fetch) {
   return applyEmit(Relation{fetchOp.getResult(), input->emit}, fetch);
 }
 
+Expected<Relation> Importer::importPairing(const json::Object &rel, StringRef what) {
+  const json::Object *left = rel.getObject("left");
+  const json::Object *right = rel.getObject("right");
+  if (!left || !right)
+    return meldsql::fail("a " + what + " of fewer than two relations");
+
+  Expected<Relation> leftInput = importRel(*left);
+  if (!leftInput)
+    return leftInput.takeError();
+  Expected<Relation> rightInput = importRel(*right);
+  if (!rightInput)
+    return rightInput.takeError();
+
+  // The plan counts the pairing's fields as the left's and then the
+  // right's, which is also the order the dialect's result holds them in.
+  // So the two emits laid end to end are the pairing's, the right's
+  // shifted past however many fields the left's value really has —
+  // which is not how many the plan counts, an emit being free to drop.
+  SmallVector<unsigned> emit = leftInput->emit;
+  unsigned leftWidth = leftInput->physicalTypes().size();
+  for (unsigned field : rightInput->emit)
+    emit.push_back(leftWidth + field);
+
+  auto joinOp = builder_.create<CrossJoinOp>(loc_, leftInput->value, rightInput->value);
+  return Relation{joinOp.getResult(), std::move(emit)};
+}
+
+Expected<Relation> Importer::importCross(const json::Object &cross) {
+  Expected<Relation> paired = importPairing(cross, "cross join");
+  if (!paired)
+    return paired.takeError();
+  return applyEmit(std::move(*paired), cross);
+}
+
+Expected<Relation> Importer::importJoin(const json::Object &join) {
+  // An inner join is a pairing with a condition, and that is the only
+  // join Meld has: an outer one answers with rows no pairing holds, so
+  // it needs a relation of its own rather than a filter over this one.
+  std::optional<StringRef> type = join.getString("type");
+  if (type != "JOIN_TYPE_INNER")
+    return meldsql::fail("a join of type '" + Twine(type.value_or("none given")) +
+                         "', and Meld has only the inner join");
+  if (join.get("postJoinFilter"))
+    return meldsql::fail("a join with a filter after it, which DuckDB does not produce for an "
+                         "inner join and Meld has not been taught to read");
+
+  const json::Object *condition = join.getObject("expression");
+  if (!condition)
+    return meldsql::fail("an inner join with no condition");
+
+  Expected<Relation> paired = importPairing(join, "join");
+  if (!paired)
+    return paired.takeError();
+
+  // The condition reads a paired row, so it is the filter the dialect
+  // already has, over the fields of both sides at once. Keeping it out
+  // of the join is what lets the one lowering serve both: the loops
+  // pair the rows and the filter fuses into them, as it fuses into a
+  // scan's.
+  auto filterOp = builder_.create<FilterOp>(loc_, paired->value.getType(), paired->value);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    Scope scope = openRegion(filterOp.getCondition(), *paired);
+    Expected<Value> kept = importExpression(*condition, scope);
+    if (!kept)
+      return kept.takeError();
+    builder_.create<YieldOp>(loc_, *kept);
+  }
+  return applyEmit(Relation{filterOp.getResult(), paired->emit}, join);
+}
+
 Expected<Relation> Importer::importRel(const json::Object &rel) {
   if (const json::Object *read = rel.getObject("read")) {
     Expected<Relation> scan = importRead(*read);
@@ -1104,6 +1182,10 @@ Expected<Relation> Importer::importRel(const json::Object &rel) {
     return importSort(*sort);
   if (const json::Object *fetch = rel.getObject("fetch"))
     return importFetch(*fetch);
+  if (const json::Object *cross = rel.getObject("cross"))
+    return importCross(*cross);
+  if (const json::Object *join = rel.getObject("join"))
+    return importJoin(*join);
 
   if (rel.size() == 1)
     return meldsql::fail("Meld has no relation for Substrait's '" + StringRef(rel.begin()->first) +

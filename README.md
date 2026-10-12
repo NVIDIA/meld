@@ -14,19 +14,27 @@ Could use some editing / trimming.
 Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
 it, aggregates it with grouping or without, and puts the answer in order and takes a page of it,
 runs over Arrow inputs by three routes that agree — TPC-H Q6 in
-[test/Execution](./test/Execution) answers the same on all of them. Joins and the Substrait
-importer are still to come.
+[test/Execution](./test/Execution) answers the same on all of them. Joins run as nested loops,
+which is the join that always works and never the fast one; the hash join is still to come.
 
 What is there:
 
 - the `meld` dialect: types, a plan with its declarations and roots, a logical scan, a filter, a
-  projection, an aggregation, a sort and a fetch, and the expressions that go inside them —
-  literals, function calls, casts, conditionals and measures;
+  projection, an aggregation, a cross join, a sort and a fetch, and the expressions that go inside
+  them — literals, function calls, casts, conditionals and measures;
 - a lowering that fuses a scan, its filters, its projections and an aggregation into one function
   over rows, taking a start and a stride so that the same body serves a CPU thread and a GPU lane.
   One call of it reads many fragments of an input table rather than one, so a table is a launch and
   not a launch per record batch: the rows go on landing after one another and the running totals go
   on adding up, which is what leaves nothing to reduce afterwards where one call saw everything;
+- a join, as the loops that pair the rows: the second table's fragments and rows inside the first's,
+  so that the body sees every pairing exactly once. An inner join is that with the condition as a
+  filter above it, fusing into the innermost loop as any other filter fuses into a scan's, so there
+  is no join lowering to speak of and nothing in the generated code marks these loops as a join's.
+  Only the first table is cut up between the calls of a unit; every other goes to each call whole,
+  because a row of it may pair with a row of any fragment of the first. Nested loops are the join
+  that always works and never the fast one, which is the point of starting here: a hash join is a
+  backend recognising an equality in that filter, and everything above it already runs;
 - a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
   answer, its key columns hold the group's keys and its measure columns the running totals, and
   what a call answers with is the table with the free slots squeezed out. The loop says what a

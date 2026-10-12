@@ -1,12 +1,15 @@
--- Meld has no join, so neither has this. What matters is that the query is
--- turned down by name rather than planned into something else.
+-- Meld has the inner join and no other. An outer join answers with rows
+-- no pairing of the two tables holds — an order with no customer, padded
+-- out with NULLs — so it is not a pairing with a condition over it and
+-- cannot be read as one. What matters is that it is turned down by name
+-- rather than planned into the inner join it is not.
 --
 -- REQUIRES: duckdb-substrait
 --
--- RUN: not meld-sql %s --table lineitem=%inputs/lineitem.csv \
--- RUN:   --table returns=%inputs/lineitem-returns.csv 2>&1 | FileCheck %s
+-- RUN: not meld-sql %s --table orders=%inputs/orders.csv \
+-- RUN:   --table customer=%inputs/customer.csv 2>&1 | FileCheck %s
 
--- CHECK: Meld has no relation for Substrait's 'cross'
+-- CHECK: a join of type 'JOIN_TYPE_LEFT', and Meld has only the inner join
 
-SELECT lineitem.l_quantity, returns.l_returnflag
-FROM lineitem, returns
+SELECT o.o_orderkey, c.c_acctbal
+FROM orders o LEFT JOIN customer c ON o.o_custkey = c.c_custkey

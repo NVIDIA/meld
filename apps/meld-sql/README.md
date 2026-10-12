@@ -127,11 +127,18 @@ would do, not for running a query faster.
 
 Meld's dialect covers one shape of query, and that shape is what this will
 run. A query outside it is turned down and named, never approximated. The
-shape is: one table, filtered, projected, grouped, sorted, and cut down to a
-range of rows.
+shape is: tables paired with one another, filtered, projected, grouped,
+sorted, and cut down to a range of rows.
 
-So there are no joins, no subqueries, no `UNION`, no `WITH`, no window
-functions, and no `ROLLUP`, `CUBE` or `GROUPING SETS`. Within one table:
+A pairing is every row of one table against every row of another, and an
+inner join is that with the condition as the filter above it, so both run.
+Every other join does not: an outer one answers with rows no pairing holds.
+The pairing is nested loops, which is the join that always works and never
+the fast one, so a join of two large tables will be slow in the way that
+implies.
+
+So there are no outer joins, no subqueries, no `UNION`, no `WITH`, no window
+functions, and no `ROLLUP`, `CUBE` or `GROUPING SETS`. Within what does run:
 
 * **No string or decimal constants, and no timestamp ones.** `meld.literal`
   carries a typed attribute, and the dialect has one for a date but not for
