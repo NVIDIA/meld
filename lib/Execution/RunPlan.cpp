@@ -30,12 +30,14 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/ThreadPool.h"
 
 #include <arrow/api.h>
 
 #include <algorithm>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -70,14 +72,38 @@ struct Launch {
     fragmentCounts.push_back(static_cast<int64_t>(input.size()));
   }
 
-  /// The rows this call runs: every row of every fragment of the table it
-  /// reads first, which is the one the launches were cut from. There is
-  /// always a first, a root that reads no table being no root at all.
-  int64_t drivingRows() const {
+  /// The rows of one of the inputs, every fragment of it counted.
+  int64_t rowsOf(unsigned input) const {
+    int64_t first = 0;
+    for (int64_t count : ArrayRef(fragmentCounts).take_front(input))
+      first += count;
+
     int64_t total = 0;
     for (const std::shared_ptr<arrow::RecordBatch> &fragment :
-         ArrayRef(fragments).take_front(fragmentCounts.front()))
+         ArrayRef(fragments).slice(first, fragmentCounts[input]))
       total += fragment->num_rows();
+    return total;
+  }
+
+  /// The rows this call is cut out to run: the table it reads first, which
+  /// is the one the launches were cut from, and the one its outermost loop
+  /// walks. There is always a first, a root that reads no table being no
+  /// root at all.
+  int64_t drivingRows() const { return rowsOf(0); }
+
+  /// The rows the innermost loop runs, which is one for every way of
+  /// choosing a row of each input, and so the most rows this call can
+  /// answer with.
+  arrow::Result<int64_t> cartesianProductCount() const {
+    int64_t total = 1;
+    for (unsigned input = 0, inputs = fragmentCounts.size(); input < inputs; ++input) {
+      int64_t rows = rowsOf(input);
+      int64_t paired = 0;
+      if (llvm::MulOverflow(total, rows, paired))
+        return arrow::Status::ExecutionError("pairing ", total, " rows with an input of ", rows,
+                                             " makes more rows than a count of them holds");
+      total = paired;
+    }
     return total;
   }
 };
@@ -186,30 +212,57 @@ struct CompiledUnit {
 };
 
 /// The room one launch's output buffers are given: enough rows for
-/// whatever a unit may write there, running `rows` rows over `lanes`
-/// lanes.
+/// The slots a launch's group table is never grown past: twice its pairs,
+/// or the largest table there is where the pairs are more than a count of
+/// rows holds.
+///
+/// A pairing too big to count is not a pairing too big to group. The
+/// groups are the distinct keys and there are no more of them than the
+/// rows that went in, so what a count running out says here is only that
+/// it is not the thing deciding how big the table may get.
+int64_t groupTableCeiling(const Launch &launch) {
+  arrow::Result<int64_t> pairs = launch.cartesianProductCount();
+  return pairs.ok() ? maxGroupTableCapacity(*pairs) : maxGroupTableSlots;
+}
+
+/// The room one launch's output buffers are given: enough rows for
+/// whatever a unit may write there, running `launch` over `lanes` lanes.
 ///
 /// A lane that aggregates leaves one row and a lane with no rows leaves
-/// none, so there are as many rows as the smaller of the two. Anything
-/// else passes rows through at most, since nothing widens a launch. A unit
-/// that groups reads its buffers as one hash table shared by every lane
+/// none, so there are as many rows as the smaller of the lanes and the
+/// rows that start one. Anything else passes rows through at most, since
+/// nothing widens a launch past the pairs a join makes of it. A unit that
+/// groups reads its buffers as one hash table shared by every lane
 /// instead, and its room is the table's slots rather than a row per lane.
 ///
-/// `rows` is every row of every fragment the launch covers, which is what
-/// one set of buffers across them means: the rows go on landing after one
-/// another, and a group met in two fragments is one group of one table.
-int64_t outputCapacity(const CompiledUnit &unit, int64_t rows, int64_t lanes) {
+/// A launch covers every fragment of its share, which is what one set of
+/// buffers across them means: the rows go on landing after one another,
+/// and a group met in two fragments is one group of one table.
+arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &launch,
+                                      int64_t lanes) {
   if (unit.aggregation.groups()) {
-    // Past the table that cannot be outgrown are slots no group can reach,
-    // however many were asked for.
+    // A join multiplies the rows but not the groups, which are the
+    // distinct keys of whatever the rows are made of, so the guess is of
+    // the table the launch was cut from. The ceiling is of the pairs,
+    // because that is what a group cannot be more numerous than, and it
+    // is also what the doubling has to be allowed to reach.
     int64_t slots = unit.groupTableSlots > 0 ? roundedGroupTableCapacity(unit.groupTableSlots)
-                                             : initialGroupTableCapacity(rows);
-    return std::min(slots, maxGroupTableCapacity(rows));
+                                             : initialGroupTableCapacity(launch.drivingRows());
+    return std::min(slots, groupTableCeiling(launch));
   }
 
   // Never nothing: an aggregating unit leaves a row behind whether it saw
   // one or not, so a launch of no rows is still written to.
-  return std::max<int64_t>(unit.aggregation.aggregates ? std::min(lanes, rows) : rows, 1);
+  if (unit.aggregation.aggregates)
+    return std::max<int64_t>(std::min(lanes, launch.drivingRows()), 1);
+
+  // A unit that passes its rows on writes one per pair, so here the
+  // pairs are the buffer and not a bound on it. Where there are more of
+  // them than a count holds there is no buffer to allocate and nothing
+  // to do but say so — which is the launch refused before anything is
+  // written rather than after.
+  ARROW_ASSIGN_OR_RAISE(int64_t pairs, launch.cartesianProductCount());
+  return std::max<int64_t>(pairs, 1);
 }
 
 /// Runs one launch over room enough for what it turns out to hold, and
@@ -222,11 +275,12 @@ int64_t outputCapacity(const CompiledUnit &unit, int64_t rows, int64_t lanes) {
 /// the query.
 template <typename Attempt>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runOverRoomEnough(const CompiledUnit &unit, int64_t rows, int64_t lanes, Attempt attempt) {
-  int64_t capacity = outputCapacity(unit, rows, lanes);
+runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Attempt attempt) {
+  int64_t mostSlots = groupTableCeiling(launch);
+  ARROW_ASSIGN_OR_RAISE(int64_t capacity, outputCapacity(unit, launch, lanes));
   for (;;) {
     ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered,
-                          attempt(capacity, groupProbeLimit(capacity, rows)));
+                          attempt(capacity, groupProbeLimit(capacity, mostSlots)));
 
     const MeldStatus *code = std::get_if<MeldStatus>(&answered);
     if (!code)
@@ -235,10 +289,10 @@ runOverRoomEnough(const CompiledUnit &unit, int64_t rows, int64_t lanes, Attempt
       return arrow::Status::ExecutionError("a compiled unit reported status ", *code);
 
     // Checked rather than relied upon: the alternative is looping for ever.
-    int64_t wider = nextGroupTableCapacity(capacity, rows);
+    int64_t wider = nextGroupTableCapacity(capacity, mostSlots);
     if (wider <= capacity)
       return arrow::Status::ExecutionError("a group table of ", capacity,
-                                           " slots had no room for the groups of ", rows, " rows");
+                                           " slots had no room for the groups the launch met");
     capacity = wider;
   }
 }
@@ -250,7 +304,7 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
   // One thread runs the whole of a launch, so it is the one lane there is.
   return runOverRoomEnough(
-      unit, launch.drivingRows(), /*lanes=*/1,
+      unit, launch, /*lanes=*/1,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
         ARROW_ASSIGN_OR_RAISE(
@@ -270,12 +324,12 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
   // Enough lanes for the rows of every fragment, because one launch runs
-  // all of them.
-  int64_t rows = launch.drivingRows();
-  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(rows);
+  // all of them. Of the table the launch was cut from: a lane is a row of
+  // that one, and the pairs a join makes of it are the lane's to run.
+  GpuLaunchShape shape = unit.gpuLaunchShape.resolve(launch.drivingRows());
 
   return runOverRoomEnough(
-      unit, rows, shape.lanes(),
+      unit, launch, shape.lanes(),
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
         ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,

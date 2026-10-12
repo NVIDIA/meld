@@ -73,10 +73,10 @@ namespace mlir::meld {
 /// every generated load pay for one.
 ///
 /// A unit writes its rows from index zero of each output buffer and stores
-/// how many it wrote through `outputRows`. Output buffers hold room for as
-/// many rows as the fragments hold between them, which is what a unit
-/// produces when nothing filters, and they arrive zeroed so that a bitmap
-/// only ever has bits set into it.
+/// how many it wrote through `outputRows`. Output buffers hold room for
+/// every pairing of a row of each input, which is what a unit produces
+/// when nothing filters — the rows of the one input there usually is — and
+/// they arrive zeroed so that a bitmap only ever has bits set into it.
 ///
 /// A unit that groups is given room for a hash table instead, which is
 /// what `initialGroupTableCapacity` below is about.
@@ -126,19 +126,28 @@ struct ExecutionUnitABI {
 /// TODO(asuhan): guess from a count distinct sketch (for example
 ///               HyperLogLog) rather than from the rows alone.
 
-/// `slots` rounded up to a power of two, and never nothing. A power of
-/// two, because the slot a hash lands in is its low bits.
+/// The most slots any table is given, which is the largest power of two
+/// an int64 holds. Nothing is allocated anywhere near it; it is what a
+/// table that cannot be outgrown comes to when nothing bounds it.
+inline constexpr int64_t maxGroupTableSlots = int64_t{1} << 62;
+
+/// `slots` rounded up to a power of two, and never nothing or more than
+/// `mostGroupTableSlots`. A power of two, because the slot a hash lands
+/// in is its low bits.
 inline int64_t roundedGroupTableCapacity(int64_t slots) {
-  return static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(std::max<int64_t>(slots, 1))));
+  return static_cast<int64_t>(
+      std::bit_ceil(static_cast<uint64_t>(std::clamp<int64_t>(slots, 1, maxGroupTableSlots))));
 }
 
 /// The most slots a table over `numRows` rows is ever given: twice the
 /// rows, rounded up.
 ///
 /// A call meets no more groups than it has rows, so a table this size is
-/// at most half full however distinct the keys turn out to be.
+/// at most half full however distinct the keys turn out to be. The rows
+/// are clamped first because they are a pairing's as well as a scan's,
+/// and twice a number near the top of an int64 is not a number.
 inline int64_t maxGroupTableCapacity(int64_t numRows) {
-  return roundedGroupTableCapacity(std::max<int64_t>(numRows, 1) * 2);
+  return roundedGroupTableCapacity(std::clamp<int64_t>(numRows, 1, maxGroupTableSlots / 2) * 2);
 }
 
 /// The slots a table over `numRows` rows is given to start with: a tenth
@@ -156,20 +165,30 @@ inline int64_t initialGroupTableCapacity(int64_t numRows) {
                   maxGroupTableCapacity(numRows));
 }
 
-/// The slots to try after a table of `slots` over `numRows` rows turned
-/// out too small: twice as many, up to the table that cannot be outgrown.
-inline int64_t nextGroupTableCapacity(int64_t slots, int64_t numRows) {
-  return std::min(roundedGroupTableCapacity(slots * 2), maxGroupTableCapacity(numRows));
+/// The slots to try after a table of `slots` turned out too small: twice
+/// as many, up to `mostSlots`, the table it cannot be grown past.
+///
+/// `mostSlots` is `maxGroupTableCapacity` of the rows where they are
+/// known, and `mostGroupTableSlots` where they are not — a pairing can
+/// make more rows than a count of them holds, and a bound that is not a
+/// number bounds nothing.
+inline int64_t nextGroupTableCapacity(int64_t slots, int64_t mostSlots) {
+  // Doubled only where doubling stays under the ceiling, which also
+  // keeps it a number: `mostSlots` is at most half of what an int64 has
+  // room for, so twice anything below it is still one.
+  if (slots >= mostSlots / 2)
+    return mostSlots;
+  return std::min(roundedGroupTableCapacity(slots * 2), mostSlots);
 }
 
-/// What `MeldGroupTable::probeLimit` is given for a table of `slots` slots
-/// over `numRows` rows. Far enough that linear probing only walks it out
-/// on a table that is nearly full.
-inline int64_t groupProbeLimit(int64_t slots, int64_t numRows) {
+/// What `MeldGroupTable::probeLimit` is given for a table of `slots`
+/// slots that cannot be grown past `mostSlots`. Far enough that linear
+/// probing only walks it out on a table that is nearly full.
+inline int64_t groupProbeLimit(int64_t slots, int64_t mostSlots) {
   constexpr int64_t probeSlots = 256;
 
   // Nowhere to retry to, so the walk runs to the end where a slot is free.
-  if (slots >= maxGroupTableCapacity(numRows))
+  if (slots >= mostSlots)
     return slots;
   return std::min<int64_t>(slots, probeSlots);
 }

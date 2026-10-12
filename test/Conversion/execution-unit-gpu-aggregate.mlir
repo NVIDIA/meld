@@ -14,6 +14,19 @@
 // CHECK-LABEL: func.func private @meld_claim_row
 // CHECK: llvm.atomicrmw add
 
+// Whether this lane had a row to run at all is a question of the
+// fragment, not of the call — a grid wide enough for one may overshoot
+// the next — so no single comparison answers it and a loop of its own
+// asks every fragment.
+// CHECK-LABEL: func.func private @meld_lane_has_rows
+// CHECK-SAME: (%{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %[[FIRST_ROW:[^:]*]]: index) -> i1
+// CHECK: %[[EVER:.*]] = scf.for %{{[^ ]*}} = %{{[^ ]*}} to %{{[^ ]*}} step %{{[^ ]*}} iter_args(%[[SO_FAR:[^ ]*]] = %false) -> (i1)
+// CHECK: %[[ROWS:.*]] = arith.index_cast %{{.*}} : i64 to index
+// CHECK: %[[HERE:.*]] = arith.cmpi slt, %[[FIRST_ROW]], %[[ROWS]] : index
+// CHECK: %[[BY_NOW:.*]] = arith.ori %[[SO_FAR]], %[[HERE]] : i1
+// CHECK: scf.yield %[[BY_NOW]] : i1
+// CHECK: return %[[EVER]] : i1
+
 // CHECK-LABEL: func.func private @meld_thread_rows
 // CHECK: nvvm.read.ptx.sreg.tid.x
 
@@ -33,34 +46,27 @@
 // CHECK: %[[FRAGMENT_COUNT:.*]] = llvm.load %[[AT_COUNT]] : !llvm.ptr -> i64
 // CHECK: %[[COUNT:.*]] = arith.index_cast %[[FRAGMENT_COUNT]] : i64 to index
 
-// A lane's running totals are three values over the fragments: the sum,
-// whether a value has reached it, and whether the lane had any row to run
-// at all. The third is new to the fragment loop and the reason it exists.
-// Whether this lane has rows is a question of the fragment, not of the
-// call — a grid wide enough for one may overshoot the next — so no single
-// comparison answers it and the loop has to carry the answer.
-// CHECK: %[[TOTALS:.*]]:3 = scf.for %{{[^ ]*}} = %{{[^ ]*}} to %[[COUNT]] step %{{[^ ]*}}
-// CHECK-SAME: iter_args({{[^)]*}}) -> (i64, i1, i1)
-
-// The inner loop carries the two the fold needs and nothing more.
+// Both loops carry the two values the fold needs and nothing more: the
+// sum and whether a value has reached it.
+// CHECK: %[[TOTALS:.*]]:2 = scf.for %{{[^ ]*}} = %{{[^ ]*}} to %[[COUNT]] step %{{[^ ]*}}
+// CHECK-SAME: iter_args({{[^)]*}}) -> (i64, i1)
 // CHECK: %[[UPPER:.*]] = arith.index_cast %{{.*}} : i64 to index
 // CHECK: %[[WITHIN:.*]]:2 = scf.for %{{[^ ]*}} = %[[LOWER]] to %[[UPPER]] step %{{[^ ]*}}
 // CHECK-SAME: iter_args({{[^)]*}}) -> (i64, i1)
 // CHECK: func.call @meld_fold_sum_i64
 // CHECK: scf.yield
+// CHECK: scf.yield %[[WITHIN]]#0, %[[WITHIN]]#1
 
-// This fragment had a row for the lane if the rows it walked were not
-// empty, and the lane had one if any fragment gave it one.
-// CHECK: %[[HERE:.*]] = arith.cmpi slt, %[[LOWER]], %[[UPPER]] : index
-// CHECK: %[[EVER:.*]] = arith.ori %{{.*}}, %[[HERE]] : i1
-// CHECK: scf.yield %[[WITHIN]]#0, %[[WITHIN]]#1, %[[EVER]]
+// The lane asks after the rows it was dealt, so the row it starts at is
+// what it asks about.
+// CHECK: %[[EVER:.*]] = call @meld_lane_has_rows(%{{[^,]*}}, %{{[^,]*}}, %[[LOWER]])
 
 // A lane that ran no row in any fragment writes nothing, so a grid wider
 // than the rows does not leave rows of the identity behind for the runtime
 // to fold in. The lanes that did run write one row each, at the index each
 // claimed. Claiming it is also how it is counted, so nothing stores the
 // count.
-// CHECK: scf.if %[[TOTALS]]#2 {
+// CHECK: scf.if %[[EVER]] {
 // CHECK: func.call @meld_claim_row(%[[WRITTEN]])
 // CHECK: func.call @meld_store_field_nullable_i64(%{{.*}}, %{{.*}}, %{{.*}}, %[[TOTALS]]#0,
 // CHECK-NOT: llvm.store %{{.*}}, %[[WRITTEN]]

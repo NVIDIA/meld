@@ -23,6 +23,21 @@
 // running totals so far, passed from the end of one fragment to the start
 // of the next.
 //
+// A join is two more of those loops, inside the ones reading the table it
+// pairs with: the left's rows run once and the right's once per row of
+// them, so the body sees every pair exactly once. That is the whole of a
+// cross join, and the whole of an inner join too, the condition being a
+// `meld.filter` above the pairing that fuses into the body as any other
+// filter fuses into a scan's. Nothing in the generated code marks these
+// loops as a join's — only the first table a root reads is cut up between
+// the calls of a unit, and every other goes to each call whole, because a
+// row of it may pair with a row of any fragment of the first.
+//
+// So what a unit computes is a tree and not a chain, and `emitRelation`
+// walks it: each stage is handed a row and what the rest of the unit is
+// to do with it, which is what lets a stage answer with two rows where it
+// was given one, or none, without the stages above it knowing.
+//
 // A projection above the aggregation is not a stage of that loop and is not
 // lowered here at all. By the time it runs there are no rows left to run it
 // over, and what it reads are not the measures but the running totals of
@@ -97,6 +112,7 @@ namespace {
 
 constexpr StringLiteral claimRowName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
+constexpr StringLiteral laneHasRowsName = "meld_lane_has_rows";
 
 /// Checks that `above`, the operations standing between an aggregation and
 /// what the root yields, do no more than choose which of the aggregation's
@@ -113,6 +129,17 @@ LogicalResult verifyAnswerIsChosen(ArrayRef<Operation *> above) {
   }
   return success();
 }
+
+/// What the rest of a unit does with a row one of its stages produced:
+/// runs over it, and answers with the state the loops around it carry on
+/// to the next row. A row that is dropped is the state handed straight
+/// back.
+///
+/// Every stage is written this way — it is handed a row and what to do
+/// with it — so a stage that produces two rows where it was given one, or
+/// none, is written without any of the stages above it knowing.
+using RowSink =
+    function_ref<FailureOr<SmallVector<Value>>(ArrayRef<FieldValue> row, ValueRange carried)>;
 
 //===----------------------------------------------------------------------===//
 // UnitEmitter
@@ -165,6 +192,11 @@ private:
   /// other.
   Value loadCount(Value counts, Value which);
 
+  /// Whether the lane running this unit has any row of the driving input
+  /// to run at all.
+  Value laneHasRows();
+  func::FuncOp laneHasRowsFunc();
+
   /// The index of the output row this thread may write, and a claim on it.
   ///
   /// One CPU thread owns its output buffer, so the loop carries where the
@@ -175,16 +207,25 @@ private:
   Value claimOutputRow();
   func::FuncOp claimOutputRowFunc();
 
-  /// The chain of relational operations between a root's scan and what it
-  /// yields, scan first, with any aggregation at the top left out of it and
-  /// put in `aggregateOp` instead.
-  FailureOr<SmallVector<Operation *>> collectPipeline(RootOp rootOp);
+  /// The relation a unit's loops compute: what the root yields, with any
+  /// aggregation at the top of it taken out and put in `aggregateOp_`.
+  FailureOr<Value> pipelineOf(RootOp rootOp);
 
-  /// Emits the pipeline from `stage` onwards for one row, and returns the
-  /// state the loop carries on to the next row. A filter that drops a row
-  /// returns the state it was given, untouched.
-  FailureOr<SmallVector<Value>> emitStage(ArrayRef<Operation *> pipeline, size_t stage,
-                                          ArrayRef<FieldValue> row, ValueRange carried);
+  /// Emits the rows `relation` produces, runs `sink` over each of them,
+  /// and answers with the state the loops it wrote carry out.
+  FailureOr<SmallVector<Value>> emitRelation(Value relation, ValueRange carried, RowSink sink);
+
+  FailureOr<SmallVector<Value>> emitScan(NamedTableOp scanOp, ValueRange carried, RowSink sink);
+  FailureOr<SmallVector<Value>> emitCrossJoin(CrossJoinOp joinOp, ValueRange carried, RowSink sink);
+
+  /// Runs `sink` over `row` where `filterOp`'s condition holds of it.
+  FailureOr<SmallVector<Value>> emitFiltered(FilterOp filterOp, ArrayRef<FieldValue> row,
+                                             ValueRange carried, RowSink sink);
+
+  /// What the unit does with a row that has come through every stage:
+  /// writes it, or folds it into the running totals the loops carry, or
+  /// into the group table.
+  FailureOr<SmallVector<Value>> emitAnswer(ArrayRef<FieldValue> row, ValueRange carried);
 
   /// Writes the row of running totals this thread arrived at.
   void storeAggregate(ValueRange carried);
@@ -201,12 +242,25 @@ private:
   OpBuilder &builder_;
   Location &loc_;
 
+  /// What the unit was handed about the tables it reads, and which input
+  /// each of its scans is among them; see `scansOf`.
+  Value fragmentCounts_;
+  Value inputs_;
+  Value inputRows_;
+  DenseMap<Operation *, unsigned> scanInputs_;
+
+  /// The rows of the driving input this call runs, which is the one
+  /// place `start` and `stride` are read. Every other input is read
+  /// whole by every call, a row of it pairing with any row of this one.
+  Value firstDrivingRow_;
+  Value drivingRowStride_;
+
   Value outputTable_;
   Value outputRowsPointer_;
   Value statusPointer_;
   SmallVector<Type> outputFieldTypes_;
 
-  /// Null unless the root aggregates, in which case the loop carries
+  /// Null unless the root aggregates, in which case the loops carry
   /// running totals rather than writing a row per row.
   AggregateOp aggregateOp_;
 };
@@ -276,6 +330,46 @@ UnitEmitter::InputFragments UnitEmitter::fragmentsOf(Value fragmentCounts, unsig
   return {sumOf(ArrayRef(counts).drop_back()), sumOf(counts)};
 }
 
+Value UnitEmitter::laneHasRows() {
+  return builder_
+      .create<func::CallOp>(loc_, laneHasRowsFunc(),
+                            ValueRange{fragmentCounts_, inputRows_, firstDrivingRow_})
+      .getResult(0);
+}
+
+// Resulting function signature:
+//     @meld_lane_has_rows(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: index) -> i1
+func::FuncOp UnitEmitter::laneHasRowsFunc() {
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Type index = builder_.getIndexType();
+  Type i1 = builder_.getI1Type();
+  return context_.emitOrLookupFunc(
+      laneHasRowsName, builder_.getFunctionType({pointer, pointer, index}, {i1}),
+      [&](Block *entry) {
+        Value fragmentCounts = entry->getArgument(0);
+        Value inputRows = entry->getArgument(1);
+        Value firstRow = entry->getArgument(2);
+
+        InputFragments driving = fragmentsOf(fragmentCounts, /*input=*/0);
+        auto loop =
+            builder_.create<scf::ForOp>(loc_, driving.first, driving.limit,
+                                        context_.constantIndex(1), context_.constantFalse());
+        {
+          OpBuilder::InsertionGuard guard(builder_);
+          builder_.setInsertionPointToStart(loop.getBody());
+
+          Value rows = builder_.create<arith::IndexCastOp>(
+              loc_, index, loadCount(inputRows, loop.getInductionVar()));
+          Value here =
+              builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::slt, firstRow, rows);
+          context_.yieldState(
+              builder_.create<arith::OrIOp>(loc_, loop.getRegionIterArgs().front(), here)
+                  .getResult());
+        }
+        builder_.create<func::ReturnOp>(loc_, loop.getResult(0));
+      });
+}
+
 Value UnitEmitter::claimOutputRow() {
   return builder_.create<func::CallOp>(loc_, claimOutputRowFunc(), ValueRange{outputRowsPointer_})
       .getResult(0);
@@ -300,86 +394,65 @@ func::FuncOp UnitEmitter::claimOutputRowFunc() {
 // The pipeline
 //===----------------------------------------------------------------------===//
 
-FailureOr<SmallVector<Operation *>> UnitEmitter::collectPipeline(RootOp rootOp) {
-  SmallVector<Operation *> pipeline;
-
+FailureOr<Value> UnitEmitter::pipelineOf(RootOp rootOp) {
   // The ordering a root ends in is not part of its unit: putting rows in
   // order needs them all at once, and a unit sees one row at a time and
   // only the fragments it was handed. So a unit computes the rows under
   // the ordering, and the runtime orders what every call left behind —
   // which is also why the unit's output type is the ordering's, the two
   // being the same relation: neither a sort nor a fetch touches a field.
-  Value relation = rootOrderingOf(rootOp).rows;
-  while (Operation *definingOp = relation.getDefiningOp()) {
-    if (isa<NamedTableOp>(definingOp)) {
-      pipeline.push_back(definingOp);
-      std::reverse(pipeline.begin(), pipeline.end());
-      return pipeline;
-    }
-    if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
-      pipeline.push_back(definingOp);
-      relation = filterOp.getInput();
-      continue;
-    }
-    if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
-      pipeline.push_back(definingOp);
-      relation = projectOp.getInput();
-      continue;
-    }
-    // An aggregation ends the pipeline: it is not a stage a row passes
-    // through but what the rows add up to, and the loop carries it. What
-    // was collected above it is no stage either — there is no row left
-    // for it to run over — so it has to be a choice among the
-    // aggregation's columns, which the unit does nothing about. A second
-    // aggregation is a second loop, so only the one nearest the yield is
-    // this unit's.
-    if (auto found = dyn_cast<AggregateOp>(definingOp); found && !aggregateOp_) {
-      if (failed(verifyAnswerIsChosen(pipeline)))
+  Value yielded = rootOrderingOf(rootOp).rows;
+
+  // An aggregation is not a stage a row passes through but what the rows
+  // add up to, so it ends the pipeline and the loops carry it. Finding
+  // it is a walk down the stages a row does pass through; a second one
+  // below it is a second loop over rows that are no longer there, which
+  // the walk below leaves to report.
+  SmallVector<Operation *> above;
+  for (Value relation = yielded; Operation *definingOp = relation.getDefiningOp();) {
+    if (auto aggregateOp = dyn_cast<AggregateOp>(definingOp)) {
+      // What was collected above it is no stage either — there is no row
+      // left for it to run over — so it has to be a choice among the
+      // aggregation's columns, which the unit does nothing about.
+      if (failed(verifyAnswerIsChosen(above)))
         return failure();
-      pipeline.clear();
-      aggregateOp_ = found;
-      relation = found.getInput();
-      continue;
+      aggregateOp_ = aggregateOp;
+      return aggregateOp.getInput();
     }
-    return definingOp->emitError() << "no lowering for this relational operation";
+    if (!isa<FilterOp, ProjectOp>(definingOp))
+      break;
+    above.push_back(definingOp);
+    relation = definingOp->getOperand(0);
   }
-  return rootOp.emitError() << "the root does not read a table";
+  return yielded;
 }
 
-FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipeline, size_t stage,
-                                                     ArrayRef<FieldValue> row, ValueRange carried) {
-  if (stage == pipeline.size()) {
-    if (aggregateOp_) {
-      if (!aggregates_.grouped())
-        return aggregates_.updateAccumulators(row, carried);
-      // The table holds what a grouped aggregation has worked out so far,
-      // so the loop has nothing to carry from one row to the next.
-      if (failed(groups_.emitUpdate(aggregateOp_, row)))
-        return failure();
-      return SmallVector<Value>{};
-    }
-
-    // On a GPU the row is claimed here and the loop carries nothing; on the
-    // CPU it is what the loop carries, and carrying the next one on is how
-    // a kept row is told from a dropped one.
-    Value outputRow = context_.onGpu() ? claimOutputRow() : carried.front();
-    for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
-      columns_.storeField(outputTable_, column, fieldType, outputRow, row[column]);
-    if (context_.onGpu())
-      return SmallVector<Value>{};
-    return SmallVector<Value>{
-        builder_.create<arith::AddIOp>(loc_, outputRow, context_.constantIndex(1))};
-  }
-
-  if (auto projectOp = dyn_cast<ProjectOp>(pipeline[stage])) {
-    FailureOr<SmallVector<FieldValue>> projected =
-        expressions_.emitRegion(projectOp.getExpressions(), row);
-    if (failed(projected))
+FailureOr<SmallVector<Value>> UnitEmitter::emitAnswer(ArrayRef<FieldValue> row,
+                                                      ValueRange carried) {
+  if (aggregateOp_) {
+    if (!aggregates_.grouped())
+      return aggregates_.updateAccumulators(row, carried);
+    // The table holds what a grouped aggregation has worked out so far,
+    // so the loops have nothing to carry from one row to the next.
+    if (failed(groups_.emitUpdate(aggregateOp_, row)))
       return failure();
-    return emitStage(pipeline, stage + 1, *projected, carried);
+    return SmallVector<Value>{};
   }
 
-  auto filterOp = cast<FilterOp>(pipeline[stage]);
+  // On a GPU the row is claimed here and the loops carry nothing; on the
+  // CPU it is what they carry, and carrying the next one on is how a kept
+  // row is told from a dropped one.
+  Value outputRow = context_.onGpu() ? claimOutputRow() : carried.front();
+  for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
+    columns_.storeField(outputTable_, column, fieldType, outputRow, row[column]);
+  if (context_.onGpu())
+    return SmallVector<Value>{};
+  return SmallVector<Value>{
+      builder_.create<arith::AddIOp>(loc_, outputRow, context_.constantIndex(1))};
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitFiltered(FilterOp filterOp, ArrayRef<FieldValue> row,
+                                                        ValueRange carried, RowSink sink) {
   FailureOr<FieldValue> condition = expressions_.emitScalarRegion(filterOp.getCondition(), row);
   if (failed(condition))
     return failure();
@@ -393,7 +466,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    FailureOr<SmallVector<Value>> advanced = emitStage(pipeline, stage + 1, row, carried);
+    FailureOr<SmallVector<Value>> advanced = sink(row, carried);
     if (failed(advanced))
       ok = false;
     else
@@ -405,6 +478,108 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitStage(ArrayRef<Operation *> pipel
   if (!ok)
     return failure();
   return SmallVector<Value>(ifOp.getResults());
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitScan(NamedTableOp scanOp, ValueRange carried,
+                                                    RowSink sink) {
+  Type index = builder_.getIndexType();
+  unsigned input = scanInputs_.lookup(scanOp);
+  InputFragments fragments = fragmentsOf(fragmentCounts_, input);
+
+  // Only the driving input is cut up between the calls of a unit, so it
+  // is the only one whose rows `start` and `stride` say anything about.
+  // Every other is read whole by every call: the pairings a row of the
+  // driving input is in are this call's, whichever row they are with.
+  bool drives = input == 0;
+  Value lower = drives ? firstDrivingRow_ : context_.constantIndex(0);
+  Value step = drives ? drivingRowStride_ : context_.constantIndex(1);
+
+  auto fragmentLoop = builder_.create<scf::ForOp>(loc_, fragments.first, fragments.limit,
+                                                  context_.constantIndex(1), carried);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(fragmentLoop.getBody());
+    Value fragment = fragmentLoop.getInductionVar();
+
+    // A fragment is its own columns and its own row count, and nothing
+    // else about it differs: the row loop is unchanged.
+    Value table = columns_.loadBufferPointer(inputs_, fragment);
+    Value upper = builder_.create<arith::IndexCastOp>(loc_, index, loadCount(inputRows_, fragment));
+
+    auto rowLoop =
+        builder_.create<scf::ForOp>(loc_, lower, upper, step, fragmentLoop.getRegionIterArgs());
+    {
+      OpBuilder::InsertionGuard rowGuard(builder_);
+      builder_.setInsertionPointToStart(rowLoop.getBody());
+
+      SmallVector<FieldValue> scanned;
+      for (auto [column, fieldType] : llvm::enumerate(scanOp.getResult().getType().getFieldTypes()))
+        scanned.push_back(columns_.loadField(table, column, fieldType, rowLoop.getInductionVar()));
+
+      FailureOr<SmallVector<Value>> advanced = sink(scanned, rowLoop.getRegionIterArgs());
+      if (failed(advanced))
+        return failure();
+      context_.yieldState(*advanced);
+    }
+    context_.yieldState(rowLoop.getResults());
+  }
+  return SmallVector<Value>(fragmentLoop.getResults());
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitCrossJoin(CrossJoinOp joinOp, ValueRange carried,
+                                                         RowSink sink) {
+  // The right's rows inside the left's, which is the whole of the
+  // pairing: the left's loops run once and the right's once per row of
+  // them, so the body sees every pair exactly once. Nothing says these
+  // are a join's loops rather than any others, which is why a filter
+  // above this fuses into them as it would into a scan's.
+  return emitRelation(
+      joinOp.getLeft(), carried,
+      [&](ArrayRef<FieldValue> leftRow, ValueRange carried) -> FailureOr<SmallVector<Value>> {
+        // Held rather than referred to: the right's loops are written
+        // between here and the sink that reads it.
+        SmallVector<FieldValue> left(leftRow);
+        return emitRelation(joinOp.getRight(), carried,
+                            [&](ArrayRef<FieldValue> rightRow,
+                                ValueRange carried) -> FailureOr<SmallVector<Value>> {
+                              SmallVector<FieldValue> pair = left;
+                              llvm::append_range(pair, rightRow);
+                              return sink(pair, carried);
+                            });
+      });
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitRelation(Value relation, ValueRange carried,
+                                                        RowSink sink) {
+  // A root's region takes no arguments, so every relation in it is some
+  // operation's result.
+  Operation *definingOp = relation.getDefiningOp();
+
+  if (auto scanOp = dyn_cast<NamedTableOp>(definingOp))
+    return emitScan(scanOp, carried, sink);
+
+  if (auto joinOp = dyn_cast<CrossJoinOp>(definingOp))
+    return emitCrossJoin(joinOp, carried, sink);
+
+  if (auto projectOp = dyn_cast<ProjectOp>(definingOp))
+    return emitRelation(
+        projectOp.getInput(), carried,
+        [&](ArrayRef<FieldValue> row, ValueRange carried) -> FailureOr<SmallVector<Value>> {
+          FailureOr<SmallVector<FieldValue>> projected =
+              expressions_.emitRegion(projectOp.getExpressions(), row);
+          if (failed(projected))
+            return failure();
+          return sink(*projected, carried);
+        });
+
+  if (auto filterOp = dyn_cast<FilterOp>(definingOp))
+    return emitRelation(
+        filterOp.getInput(), carried,
+        [&](ArrayRef<FieldValue> row, ValueRange carried) -> FailureOr<SmallVector<Value>> {
+          return emitFiltered(filterOp, row, carried, sink);
+        });
+
+  return definingOp->emitError() << "no lowering for this relational operation";
 }
 
 //===----------------------------------------------------------------------===//
@@ -432,12 +607,18 @@ void UnitEmitter::storeAggregate(ValueRange carried) {
 //===----------------------------------------------------------------------===//
 
 LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
-  FailureOr<SmallVector<Operation *>> pipeline = collectPipeline(rootOp);
+  // Which input each scan reads is its place among them, and whoever
+  // runs the unit binds the tables in that same order; `scansOf` is
+  // where the two ends agree on what the order is.
+  SmallVector<NamedTableOp> scans = scansOf(rootOp);
+  if (scans.empty())
+    return rootOp.emitError() << "the root does not read a table";
+  for (auto [input, scanOp] : llvm::enumerate(scans))
+    scanInputs_[scanOp] = input;
+
+  FailureOr<Value> pipeline = pipelineOf(rootOp);
   if (failed(pipeline))
     return failure();
-
-  auto scanOp = cast<NamedTableOp>(pipeline->front());
-  ArrayRef<Type> inputFieldTypes = scanOp.getResult().getType().getFieldTypes();
 
   if (aggregateOp_ && failed(aggregates_.collectAccumulators(aggregateOp_)))
     return failure();
@@ -451,10 +632,11 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   outputFieldTypes_ = llvm::to_vector(aggregateOp_ ? aggregates_.unitFieldTypes()
                                                    : rootOp.getRelationType().getFieldTypes());
 
-  Value start = arguments[0], stride = arguments[1], fragmentCounts = arguments[2];
+  Value start = arguments[0], stride = arguments[1];
+  fragmentCounts_ = arguments[2];
   context_.setLiteralsBuffer(arguments[3]);
-  Value inputs = arguments[4];
-  Value inputRows = arguments[5];
+  inputs_ = arguments[4];
+  inputRows_ = arguments[5];
   outputTable_ = arguments[6];
   outputRowsPointer_ = arguments[7];
   statusPointer_ = arguments[8];
@@ -468,8 +650,8 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
 
   Type index = builder_.getIndexType();
   auto [firstRow, rowStride] = threadRows(start, stride);
-  Value lower = builder_.create<arith::IndexCastOp>(loc_, index, firstRow);
-  Value step = builder_.create<arith::IndexCastOp>(loc_, index, rowStride);
+  firstDrivingRow_ = builder_.create<arith::IndexCastOp>(loc_, index, firstRow);
+  drivingRowStride_ = builder_.create<arith::IndexCastOp>(loc_, index, rowStride);
 
   // What the loops carry is the running totals, or where the next row
   // goes, or nothing at all: nothing on a GPU, because a lane claims each
@@ -477,69 +659,22 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // the table is where the totals are. Either way a filter that drops a
   // row passes the state on untouched.
   //
-  // Both loops carry it: a fragment picks up where the one before it left
-  // off, so rows keep landing after the rows before them and running
-  // totals keep adding up.
+  // Every loop carries it, however many a join leaves nested: a fragment
+  // picks up where the one before it left off, so rows keep landing after
+  // the rows before them and running totals keep adding up.
   SmallVector<Value> initial;
   if (aggregateOp_ && !aggregates_.grouped())
     initial = aggregates_.initialAccumulators();
   else if (!aggregateOp_ && !context_.onGpu())
     initial = SmallVector<Value>{context_.constantIndex(0)};
 
-  // Whether a lane ran any row at all decides whether it writes its
-  // totals, and the row count that answers it is now loop-local. So the
-  // answer leaves the loop as carried state instead: one flag past the
-  // totals, true if any fragment gave the lane a row.
-  bool tracksRows = aggregateOp_ && !aggregates_.grouped() && context_.onGpu();
-  if (tracksRows)
-    initial.push_back(context_.constantFalse());
-
-  // The scan's own fragments, which are a run of the ones the unit was
-  // handed rather than all of them once a join reads a second table.
-  InputFragments scanned = fragmentsOf(fragmentCounts, /*input=*/0);
-  auto fragmentLoop = builder_.create<scf::ForOp>(loc_, scanned.first, scanned.limit,
-                                                  context_.constantIndex(1), initial);
-  {
-    OpBuilder::InsertionGuard guard(builder_);
-    builder_.setInsertionPointToStart(fragmentLoop.getBody());
-    Value fragment = fragmentLoop.getInductionVar();
-
-    // A fragment is its own columns and its own row count, and nothing
-    // else about it differs: the row loop is unchanged.
-    Value inputTable = columns_.loadBufferPointer(inputs, fragment);
-    Value upper = builder_.create<arith::IndexCastOp>(loc_, index, loadCount(inputRows, fragment));
-
-    ValueRange carried = fragmentLoop.getRegionIterArgs();
-    Value metRows = tracksRows ? carried.back() : Value();
-    if (tracksRows)
-      carried = carried.drop_back();
-
-    auto rowLoop = builder_.create<scf::ForOp>(loc_, lower, upper, step, carried);
-    {
-      OpBuilder::InsertionGuard rowGuard(builder_);
-      builder_.setInsertionPointToStart(rowLoop.getBody());
-      Value row = rowLoop.getInductionVar();
-
-      SmallVector<FieldValue> scanned;
-      for (auto [column, fieldType] : llvm::enumerate(inputFieldTypes))
-        scanned.push_back(columns_.loadField(inputTable, column, fieldType, row));
-
-      FailureOr<SmallVector<Value>> advanced =
-          emitStage(*pipeline, 1, scanned, rowLoop.getRegionIterArgs());
-      if (failed(advanced))
-        return failure();
-      context_.yieldState(*advanced);
-    }
-
-    SmallVector<Value> advanced(rowLoop.getResults());
-    if (tracksRows) {
-      Value hasRows = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::slt, lower, upper);
-      advanced.push_back(builder_.create<arith::OrIOp>(loc_, metRows, hasRows));
-    }
-    context_.yieldState(advanced);
-  }
-
-  ValueRange results = fragmentLoop.getResults();
+  FailureOr<SmallVector<Value>> finished =
+      emitRelation(*pipeline, initial, [&](ArrayRef<FieldValue> row, ValueRange carried) {
+        return emitAnswer(row, carried);
+      });
+  if (failed(finished))
+    return failure();
+  ValueRange results = *finished;
 
   if (aggregateOp_) {
     // A unit that groups leaves its table as it stands, and says nothing
@@ -565,10 +700,10 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     // sound because the empty running value is the identity of every
     // combination: a sum of nothing adds nothing, a count of nothing
     // counts nothing.
-    auto ifOp = builder_.create<scf::IfOp>(loc_, results.back());
+    auto ifOp = builder_.create<scf::IfOp>(loc_, laneHasRows());
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    storeAggregate(results.drop_back());
+    storeAggregate(results);
     return success();
   }
 
