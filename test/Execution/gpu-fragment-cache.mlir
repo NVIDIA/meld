@@ -3,7 +3,7 @@
 // What a card holds, over the two roots of fragment-cache.mlir: the same
 // two queries, and the same rows asked for twice.
 //
-// A column goes over the bus once. Cut into fragments of two rows there
+// A column goes over the bus once. In fragments of two rows there
 // are five buffers to a root — the chunk's own, which the fragment at row
 // zero is a window on, and the four laid out in host memory for the rest —
 // so the first root copies five over and the second finds all five there.

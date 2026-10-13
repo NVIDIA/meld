@@ -8,7 +8,7 @@
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   | FileCheck %S/per-root-columns.mlir
 
-// Cut into fragments, which is where a card's cache sees the columns. The
+// Fragmented, which is where a card's cache sees the columns. The
 // third root reads both columns and so finds what the first two put there,
 // in the positions it reads them in rather than the ones they were copied
 // for.
@@ -16,7 +16,7 @@
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   --print-fragment-cache | FileCheck %s --check-prefix=CACHED
 
-// Ten rows cut by three is four fragments. What a card holds is buffers
+// Ten rows in fragments of three is four fragments. What a card holds is buffers
 // rather than columns: l_extendedprice has no NULLs and so goes over as
 // one buffer a fragment, and l_quantity has one and goes over as two, its
 // values and the bitmap saying which of them are there. So the first root

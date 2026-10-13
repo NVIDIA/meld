@@ -3,8 +3,8 @@
 // The joins on the GPU, over the plans the CPU runs. A lane is a row of
 // the table the join reads first and runs that row against the whole of
 // the other, so the pairs are dealt out between lanes exactly as rows
-// are. That is also why only the first table is cut up between launches:
-// a lane has to be able to reach every row it might pair with.
+// are. That is also why only the first table is fragmented between
+// launches: a lane has to be able to reach every row it might pair with.
 //
 // A lane claims its output row as it writes it and nothing decides which
 // lane gets there first, so what a pairing comes back in is not an order.

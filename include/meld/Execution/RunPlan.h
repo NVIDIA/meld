@@ -84,8 +84,8 @@ struct RunOptions {
   /// arrived with. Zero takes them as they are.
   ///
   /// It no longer says how many calls of a unit there are: the fragments a
-  /// call is to read go over to it together, so cutting a table finer is
-  /// only about how its rows are reached.
+  /// call is to read go over to it together, so fragmenting a table finer
+  /// is only about how its rows are reached.
   int64_t chunkRows = 0;
 
   /// The launch shape for the GPU target. Zero picks one from the number of

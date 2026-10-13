@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // Meld copies a fragment's columns into two memories: this machine's, for
-// a fragment cut out of the middle of a chunk, which a unit may only read
+// a fragment from the middle of a chunk, which a unit may only read
 // laid out afresh, and a card's, for every column a kernel reads. Both
 // copies are worth keeping for the next query and neither may grow without
 // bound. The policy is written here once — hold what was asked for most

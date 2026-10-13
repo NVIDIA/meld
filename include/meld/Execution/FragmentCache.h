@@ -10,9 +10,9 @@
 // that costs is kept.
 //
 // A unit reads a column from row zero — the ABI says so, so that no
-// generated load pays for an offset — and a table cut into fragments does
-// not give one: every fragment but the first of a chunk starts partway
-// into it, and a bitmap cannot even be pointed at partway through. Those
+// generated load pays for an offset — and a fragmented table does not
+// give one: every fragment but the first of a chunk starts partway into
+// it, and a bitmap cannot even be pointed at partway through. Those
 // fragments are copied, and the copy is kept here for the next query over
 // the same rows.
 //
@@ -42,8 +42,8 @@ namespace mlir::meld {
 
 /// One record batch of an input table, and where it came from.
 ///
-/// A table is rarely one batch: it may be backed by a file apiece, or cut
-/// into batches to be read. The origin says which of those a fragment
+/// A table is rarely one batch: it may be backed by a file apiece, or
+/// fragmented to be read. The origin says which of those a fragment
 /// belongs to, and it is what decides where the fragment runs: fragments
 /// of one origin are read by one card. It is an opaque label, so what
 /// derives it is no concern of a run's.
@@ -70,7 +70,7 @@ public:
                                                           StringRef origin, int64_t cap);
 
   /// Holds at most `bytes` of copies from here on. The default is half
-  /// of what the machine has: a copy kept here keeps the rows it was cut
+  /// of what the machine has: a copy kept here keeps the rows it was made
   /// from alive beside it, so the cache is never the only claim on
   /// memory that its own size suggests.
   static void setBudget(int64_t bytes);

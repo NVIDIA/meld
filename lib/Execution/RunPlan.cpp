@@ -85,10 +85,10 @@ struct Launch {
     return total;
   }
 
-  /// The rows this call is cut out to run: the table it reads first, which
-  /// is the one the launches were cut from, and the one its outermost loop
-  /// walks. There is always a first, a root that reads no table being no
-  /// root at all.
+  /// The rows this call was given to run: the table it reads first, which
+  /// is the one fragmented between the launches, and the one its outermost
+  /// loop walks. There is always a first, a root that reads no table being
+  /// no root at all.
   int64_t drivingRows() const { return rowsOf(0); }
 
   /// The rows the innermost loop runs, which is one for every way of
@@ -154,13 +154,13 @@ sharesOf(ArrayRef<Fragment> fragments, Target target, unsigned devices, unsigned
 }
 
 /// The calls of a unit that reads `inputs`, in the order the unit counts
-/// them: one per share the first of them is cut into, each also handed
-/// every fragment of all the others.
+/// them: one per share the fragments of the first are dealt out in, each
+/// also handed every fragment of all the others.
 ///
-/// Only the first is cut up. It is the table the unit's outermost loop
-/// runs, so cutting it is what makes the calls independent; a row of any
-/// other may pair with a row of any fragment of it, so every call needs
-/// the whole of it.
+/// Only the first is fragmented. It is the table the unit's outermost loop
+/// runs, so fragmenting it is what makes the calls independent; a row of
+/// any other may pair with a row of any fragment of it, so every call
+/// needs the whole of it.
 std::vector<Launch> launchesOf(ArrayRef<std::vector<Fragment>> inputs, Target target,
                                unsigned devices, unsigned threads) {
   if (inputs.empty())
@@ -243,7 +243,7 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
   if (unit.aggregation.groups()) {
     // A join multiplies the rows but not the groups, which are the
     // distinct keys of whatever the rows are made of, so the guess is of
-    // the table the launch was cut from. The ceiling is of the pairs,
+    // the table the launch reads first. The ceiling is of the pairs,
     // because that is what a group cannot be more numerous than, and it
     // is also what the doubling has to be allowed to reach.
     int64_t slots = unit.groupTableSlots > 0 ? roundedGroupTableCapacity(unit.groupTableSlots)
@@ -324,7 +324,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
   // Enough lanes for the rows of every fragment, because one launch runs
-  // all of them. Of the table the launch was cut from: a lane is a row of
+  // all of them. Of the table the launch reads first: a lane is a row of
   // that one, and the pairs a join makes of it are the lane's to run.
   GpuLaunchShape shape = unit.gpuLaunchShape.resolve(launch.drivingRows());
 

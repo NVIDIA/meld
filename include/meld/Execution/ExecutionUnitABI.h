@@ -46,7 +46,7 @@ namespace mlir::meld {
 ///
 /// A fragment is one record batch of an input table, and a unit is handed
 /// several because a table is rarely one: it may be backed by a file
-/// apiece, or cut into batches to be read. They go over together so that a
+/// apiece, or fragmented to be read. They go over together so that a
 /// call is not per batch — on a GPU that would be a kernel launch, a set of
 /// buffers and a row of running totals for each — and they share the output
 /// buffers and the group table of the call that reads them.

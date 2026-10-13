@@ -20,7 +20,7 @@
 // CHECK: %[[LEFT_COUNT:.*]] = llvm.load %[[AT_LEFT]] : !llvm.ptr -> i64
 // CHECK: %[[LEFT_LIMIT:.*]] = arith.index_cast %[[LEFT_COUNT]] : i64 to index
 
-// The left table's fragments, which are the ones this call was cut out to
+// The left table's fragments, which are the ones this call was given to
 // run, and its rows, which are the ones this thread's stride steps over.
 // CHECK: scf.for %[[LEFT_FRAGMENT:[^ ]*]] = %{{[^ ]*}} to %[[LEFT_LIMIT]]
 // CHECK: %[[LEFT_TABLE:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.ptr

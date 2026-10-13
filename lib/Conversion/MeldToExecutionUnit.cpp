@@ -29,9 +29,9 @@
 // cross join, and the whole of an inner join too, the condition being a
 // `meld.filter` above the pairing that fuses into the body as any other
 // filter fuses into a scan's. Nothing in the generated code marks these
-// loops as a join's — only the first table a root reads is cut up between
-// the calls of a unit, and every other goes to each call whole, because a
-// row of it may pair with a row of any fragment of the first.
+// loops as a join's — only the first table a root reads is fragmented
+// between the calls of a unit, and every other goes to each call whole,
+// because a row of it may pair with a row of any fragment of the first.
 //
 // So what a unit computes is a tree and not a chain, and `emitRelation`
 // walks it: each stage is handed a row and what the rest of the unit is
@@ -489,10 +489,10 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitScan(NamedTableOp scanOp, ValueRa
   unsigned input = scanInputs_.lookup(scanOp);
   InputFragments fragments = fragmentsOf(fragmentCounts_, input);
 
-  // Only the driving input is cut up between the calls of a unit, so it
-  // is the only one whose rows `start` and `stride` say anything about.
-  // Every other is read whole by every call: the pairings a row of the
-  // driving input is in are this call's, whichever row they are with.
+  // Only the driving input is fragmented between the calls of a unit, so
+  // it is the only one whose rows `start` and `stride` say anything
+  // about. Every other is read whole by every call: the pairings a row of
+  // the driving input is in are this call's, whichever row they are with.
   bool drives = input == 0;
   Value lower = drives ? firstDrivingRow_ : context_.constantIndex(0);
   Value step = drives ? drivingRowStride_ : context_.constantIndex(1);

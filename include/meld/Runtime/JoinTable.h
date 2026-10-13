@@ -43,7 +43,7 @@ inline constexpr int32_t meldMaxJoinKeys = 64;
 /// The fragment is counted from the build input's first and not from the
 /// unit's, so that a table says nothing about how many fragments the
 /// inputs before it were given. That is what lets one table serve every
-/// call of a unit, whatever share of the driving table each was cut.
+/// call of a unit, whatever share of the driving table each was given.
 inline constexpr int32_t meldJoinFragmentShift = 32;
 
 /// The rows one fragment of a build side may hold, which is what the

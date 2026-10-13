@@ -10,7 +10,7 @@
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   --jobs 1 | FileCheck %s
 
-// The same with the table cut into fragments, which is where the caches
+// The same with the table fragmented, which is where the caches
 // see it. Two roots read l_extendedprice and hold it in different
 // positions, so a cache that answered by position rather than by the
 // buffer asked for would cross them.

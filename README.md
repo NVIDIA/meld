@@ -31,10 +31,10 @@ What is there:
   so that the body sees every pairing exactly once. An inner join is that with the condition as a
   filter above it, fusing into the innermost loop as any other filter fuses into a scan's, so there
   is no join lowering to speak of and nothing in the generated code marks these loops as a join's.
-  Only the first table is cut up between the calls of a unit; every other goes to each call whole,
-  because a row of it may pair with a row of any fragment of the first. Nested loops are the join
-  that always works and never the fast one, which is the point of starting here: a hash join is a
-  backend recognising an equality in that filter, and everything above it already runs;
+  Only the first table is fragmented between the calls of a unit; every other goes to each call
+  whole, because a row of it may pair with a row of any fragment of the first. Nested loops are the
+  join that always works and never the fast one, which is the point of starting here: a hash join
+  is a backend recognising an equality in that filter, and everything above it already runs;
 - a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
   answer, its key columns hold the group's keys and its measure columns the running totals, and
   what a call answers with is the table with the free slots squeezed out. The loop says what a

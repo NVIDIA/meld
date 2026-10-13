@@ -2,7 +2,7 @@
 // far as the caches are concerned: the second asks for every fragment
 // column the first one asked for.
 //
-// Ten rows cut into fragments of two. A fragment that starts at row zero
+// Ten rows in fragments of two. A fragment that starts at row zero
 // is Arrow's own buffer and is handed straight on, so it is never asked
 // for here; the other four of each root have to be laid out, which is four
 // copies made for the first root and four found again for the second.
