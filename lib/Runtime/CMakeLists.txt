@@ -27,6 +27,8 @@ if(MELD_ENABLE_DEVICE_RUNTIME)
             -o ${device_ptx} ${CMAKE_CURRENT_SOURCE_DIR}/GroupTable.cpp
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/GroupTable.cpp
             ${MELD_SOURCE_DIR}/include/meld/Runtime/GroupTable.h
+            ${MELD_SOURCE_DIR}/include/meld/Runtime/Column.h
+            ${MELD_SOURCE_DIR}/include/meld/Runtime/Hash.h
             ${MELD_SOURCE_DIR}/include/meld/Runtime/Status.h
     COMMENT "Compiling Meld's runtime for ${MELD_DEVICE_RUNTIME_ARCH}")
 

@@ -42,38 +42,15 @@
 #ifndef MELD_RUNTIME_GROUPTABLE_H
 #define MELD_RUNTIME_GROUPTABLE_H
 
+#include "meld/Runtime/Column.h"
 #include "meld/Runtime/Status.h"
 
 #include <cstdint>
-
-/// Marks a function the runtime is compiled twice over, once for each kind
-/// of machine that calls it. A device compiler has to be told, and a host
-/// compiler has never heard of the question.
-#if defined(__CUDACC__)
-#define MELD_RT __host__ __device__
-#else
-#define MELD_RT
-#endif
 
 /// What one slot's claim takes where the table is shared and a slot has to
 /// be taken with a single atomic: 16 bits, the narrowest a card will
 /// compare and exchange.
 using MeldSlotClaim = uint16_t;
-
-/// One column of the table, which is one column of the answer.
-struct MeldColumn {
-  /// The values buffer, laid out as Arrow lays it out: one element per
-  /// slot, except a boolean column, which is a bitmap.
-  void *values;
-
-  /// The validity bitmap, or null when the column's type admits no NULL.
-  uint8_t *validity;
-
-  /// How many bytes one value takes in `values`, or zero when the column
-  /// is the bitmap a boolean is held in. It is the width and not the type,
-  /// because moving a value is all that is done with one here.
-  int32_t bytes;
-};
 
 /// The table a grouped unit fills in, as the runtime that allocated it
 /// describes it. A unit is handed this and passes it back unread.
