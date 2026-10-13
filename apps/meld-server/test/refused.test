@@ -1,0 +1,45 @@
+# A query the service cannot answer is refused, and the service goes on
+# serving.
+#
+# This is the behaviour the whole thing turns on. A query arrives from
+# somewhere that is not the operator, so a query nobody can run is a
+# request to turn down and not a reason to stop: what is wrong is the
+# query, and the client is the only one who can do anything about it. So
+# the reason goes back down the wire, and the query after it is answered
+# as though nothing had happened.
+#
+# The first names a table nothing is bound to, which DuckDB refuses while
+# planning, so it is refused before a schema is ever described. The second
+# asks for something Meld has no reading of -- a value computed from an
+# aggregate's result -- which is only found when the plan is lowered: its
+# schema is described happily and the refusal arrives at DoGet instead.
+# That is what describing a query without running it costs, and a client
+# sees it as a FlightInfo it cannot then read. Both are errors on the wire,
+# and the third query answers as though neither had happened.
+#
+# REQUIRES: duckdb-substrait
+#
+# RUN: not meld-flight-roundtrip --table tpch.lineitem=%inputs/lineitem.csv \
+# RUN:   -c "SELECT sum(l_quantity) FROM nosuchtable" \
+# RUN:   -c "SELECT sum(l_quantity) / count(*) FROM tpch.lineitem" \
+# RUN:   -c "SELECT count(*) AS tally FROM tpch.lineitem" \
+# RUN:   | FileCheck %s
+
+# CHECK: asking: SELECT sum(l_quantity) FROM nosuchtable
+# CHECK: refused:
+
+# CHECK: asking: SELECT sum(l_quantity) / count(*) FROM tpch.lineitem
+# CHECK: refused:
+
+# CHECK: asking: SELECT count(*) AS tally FROM tpch.lineitem
+# CHECK: GetFlightInfo says:
+# CHECK: tally: int64
+# CHECK: DoGet sent:
+
+# The ten rows of the file, counted. Matched with the brackets around it
+# because a bare number is matched inside a type name too: `int64` holds a
+# `6`, and an earlier version of this test passed on that rather than on
+# the answer.
+# CHECK: tally:
+# CHECK: [
+# CHECK: 10

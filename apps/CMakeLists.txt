@@ -11,3 +11,7 @@
 
 add_subdirectory(meld-sql)
 add_subdirectory(meld-store)
+
+# After meld-sql, whose front end it serves and whose DuckDB it finds by
+# the property that one sets.
+add_subdirectory(meld-server)

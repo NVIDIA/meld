@@ -1,0 +1,22 @@
+# TPC-H Q6, asked over a socket.
+#
+# The same number `meld-sql` answers with and the same number
+# `test/Execution/tpch-q6.mlir` computes from a hand-written plan, which is
+# the whole claim this program makes: the protocol is in front of the
+# engine and changes nothing about the answer.
+#
+# REQUIRES: duckdb-substrait
+#
+# RUN: meld-flight-roundtrip --table tpch.lineitem=%inputs/lineitem.csv \
+# RUN:   -c "SELECT sum(l_extendedprice * l_discount) AS revenue FROM tpch.lineitem WHERE l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24" \
+# RUN:   | FileCheck %s
+
+# The schema is answered before the query runs, out of the plan rather than
+# out of an answer, and it is the schema the rows then arrive under: the
+# tool fails if the two differ, so this checking it once is checking both.
+# CHECK: GetFlightInfo says:
+# CHECK: revenue: double
+
+# 17954.55 * 0.06 + 10210.96 * 0.05 + 2618.42 * 0.05
+# CHECK: DoGet sent:
+# CHECK: 1718.742

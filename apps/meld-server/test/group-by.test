@@ -1,0 +1,28 @@
+# Grouping and ordering, over a socket: more than one row and more than one
+# column of answer, so that what comes back is a table and not a number.
+#
+# REQUIRES: duckdb-substrait
+#
+# RUN: meld-flight-roundtrip --table returns=%inputs/lineitem-returns.csv \
+# RUN:   -c "SELECT l_returnflag, sum(l_quantity) AS qty, count(*) AS tally FROM returns GROUP BY l_returnflag ORDER BY l_returnflag" \
+# RUN:   | FileCheck %s
+
+# CHECK: GetFlightInfo says:
+# CHECK: l_returnflag: int64
+# CHECK: qty: double
+# CHECK: tally: int64
+
+# CHECK: DoGet sent:
+
+# CHECK: l_returnflag:
+# CHECK: 0,
+# CHECK: 1
+
+# 10 + 20 + 1 + 7 + 4, and 5 + 2 with one missing + 3 + 6
+# CHECK: qty:
+# CHECK: 42,
+# CHECK: 16
+
+# CHECK: tally:
+# CHECK: 5,
+# CHECK: 5
