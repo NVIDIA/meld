@@ -728,13 +728,29 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       std::shared_ptr<arrow::Table> read =
           selectColumns(*table->second, input.schema, Twine("table '") + input.tableName + "'");
 
+      // Fragmenting a table finer only buys anything for the one that is
+      // dealt out between the calls, which is the first. The others are
+      // read whole by every call however they arrive, so they are left
+      // as they came.
+      int64_t cap = inputs.empty() ? options.chunkRows : 0;
       arrow::Result<std::vector<Fragment>> fragments =
-          HostFragmentCache::fragmentsOf(*read, input.tableName, options.chunkRows);
+          HostFragmentCache::fragmentsOf(*read, input.tableName, cap);
       if (!fragments.ok())
         return emitError(loc) << "could not read '" << input.tableName
                               << "' in fragments: " << fragments.status().message();
       inputs.push_back(std::move(*fragments));
     }
+
+    // Only the first input is dealt out between the calls; every other
+    // goes to each of them whole, so a call reads all of an inner table
+    // however many fragments it came in. Turned away until that is shown
+    // to hold wherever a call may run.
+    for (auto [input, fragments] : llvm::drop_begin(llvm::enumerate(inputs)))
+      if (fragments.size() > 1)
+        return emitError(loc) << "no support for reading '" << shape.inputs[input].tableName
+                              << "' in " << fragments.size()
+                              << " fragments: a table a root reads after its first is read whole "
+                                 "by every call, which is only done for a single fragment";
 
     // Built before any launch and read by all of them.
     std::vector<BuildSideTable> built;

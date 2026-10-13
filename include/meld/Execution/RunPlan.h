@@ -86,6 +86,10 @@ struct RunOptions {
   /// It no longer says how many calls of a unit there are: the fragments a
   /// call is to read go over to it together, so fragmenting a table finer
   /// is only about how its rows are reached.
+  ///
+  /// Only the table a root reads first is fragmented. Every other is read
+  /// whole by every call, so fragmenting it would make fragments without
+  /// making anything of them.
   int64_t chunkRows = 0;
 
   /// The launch shape for the GPU target. Zero picks one from the number of
