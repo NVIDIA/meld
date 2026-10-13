@@ -1,0 +1,76 @@
+//===- BuildSideTable.h - A join's build side, as a table -------*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// The Arrow end of `Runtime/JoinTable.h`: one pass over the rows of the
+// side a join pairs against, sorting them into buckets by their keys.
+//
+// On the host, once per run of a plan. The build side goes to every call
+// of a unit whole, so one table serves all of them.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_EXECUTION_BUILDSIDETABLE_H
+#define MELD_EXECUTION_BUILDSIDETABLE_H
+
+#include "meld/Runtime/JoinTable.h"
+
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <arrow/result.h>
+#include <arrow/type_fwd.h>
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace mlir::meld {
+
+/// One join's build side: the descriptor a unit is handed, and the arrays
+/// it points into.
+class BuildSideTable {
+public:
+  BuildSideTable() = default;
+
+  // The descriptor points into the arrays below, which a move keeps.
+  BuildSideTable(BuildSideTable &&) noexcept = default;
+  BuildSideTable &operator=(BuildSideTable &&) noexcept = default;
+  BuildSideTable(const BuildSideTable &) = delete;
+  BuildSideTable &operator=(const BuildSideTable &) = delete;
+
+  /// Sorts every row of `fragments` into buckets by the columns
+  /// `keyColumns` names, in the order a probe hands its keys over.
+  /// `fragments` has to be every fragment of the build input, in the order
+  /// the unit is handed them.
+  static arrow::Result<BuildSideTable>
+  buildOver(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<unsigned> keyColumns);
+
+  /// What a unit is handed.
+  const MeldJoinTable &descriptor() const { return table; }
+
+  /// The most rows any one bucket holds.
+  int64_t mostInABucket() const { return most; }
+
+  /// For a card, which needs its own copy of each.
+  ArrayRef<int64_t> bucketOffsets() const { return offsets; }
+  ArrayRef<int64_t> rowIds() const { return ids; }
+
+private:
+  /// The arrays the descriptor points into.
+  std::vector<int64_t> offsets;
+  std::vector<int64_t> ids;
+
+  MeldJoinTable table{};
+  int64_t most = 0;
+};
+
+} // namespace mlir::meld
+
+#endif // MELD_EXECUTION_BUILDSIDETABLE_H

@@ -2,6 +2,7 @@ set(MELD_EXECUTION_SOURCES
   AnswerDecode.cpp
   AnswerOrdering.cpp
   ArrowTable.cpp
+  BuildSideTable.cpp
   ChunkReduction.cpp
   CompilationPipeline.cpp
   CpuLaunchExecutor.cpp

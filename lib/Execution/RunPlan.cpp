@@ -13,6 +13,7 @@
 #include "meld/Execution/AnswerDecode.h"
 #include "meld/Execution/AnswerOrdering.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/BuildSideTable.h"
 #include "meld/Execution/ChunkReduction.h"
 #include "meld/Execution/CpuLaunchExecutor.h"
 #include "meld/Execution/CudaDevice.h"
@@ -209,6 +210,9 @@ struct CompiledUnit {
 
   /// What `RunOptions::groupTableSlots` asked for, or nothing.
   int64_t groupTableSlots = 0;
+
+  /// The tables the unit pairs by key, in the order it probes them.
+  SmallVector<const MeldJoinTable *> joins;
 };
 
 /// The room one launch's output buffers are given: enough rows for
@@ -310,7 +314,7 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
         ARROW_ASSIGN_OR_RAISE(
             CpuLaunchExecutor prepared,
             CpuLaunchExecutor::prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
-                                                     outputSchema, capacity, groups));
+                                                     outputSchema, capacity, groups, unit.joins));
         return prepared.run(unit.code, unit.literals);
       });
 }
@@ -332,10 +336,10 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
       unit, launch, shape.lanes(),
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
-        ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
-                              unit.device->prepareInputAndOutput(launch.fragments,
-                                                                 launch.fragmentCounts,
-                                                                 outputSchema, capacity, groups));
+        ARROW_ASSIGN_OR_RAISE(
+            CudaLaunchExecutor prepared,
+            unit.device->prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
+                                               outputSchema, capacity, groups, unit.joins));
         return prepared.run(unit.kernel, shape, unit.literals);
       });
 }
@@ -554,6 +558,24 @@ readAnswer(const arrow::RecordBatch &rows, ArrayRef<SourceColumn> columns,
   return arrow::RecordBatch::Make(schema, rows.num_rows(), std::move(chosen));
 }
 
+/// Which of a root's inputs a join's table is built over, and which of
+/// that input's columns its rows are bucketed by.
+struct BuildSide {
+  unsigned input = 0;
+  SmallVector<unsigned> keyColumns;
+};
+
+/// Every one of `rootOp`'s build sides, in the order its unit probes them.
+SmallVector<BuildSide> buildSidesOf(RootOp rootOp) {
+  DenseMap<Operation *, unsigned> scanInputs;
+  for (auto [input, scanOp] : llvm::enumerate(scansOf(rootOp)))
+    scanInputs[scanOp] = input;
+
+  return llvm::map_to_vector(equiJoinsOf(rootOp), [&](const EquiJoin &join) {
+    return BuildSide{scanInputs.lookup(join.buildScan), join.buildColumns};
+  });
+}
+
 // What each root produces has to be read off the plan before compiling,
 // because compiling replaces the plan with its code. What each root reads
 // is in `inputs`, which the caller read off it for the same reason.
@@ -583,6 +605,9 @@ struct RootShape {
   /// What the root's launches leave behind for the runtime to fold
   /// together, or nothing much when the root does not aggregate.
   Aggregation aggregation;
+
+  /// The joins its unit pairs by key.
+  SmallVector<BuildSide> joins;
 
   /// The columns of the answer that hold codes, which the strings they
   /// stand for are read for before the answer leaves. Empty where the
@@ -622,6 +647,7 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
                   *answerSchema,
                   {},
                   std::move(unit->aggregation),
+                  buildSidesOf(rootOp),
                   decodedColumnsOf(rootOp.getRelationType(), dictionaries),
                   std::move(*ordering)};
 
@@ -703,6 +729,22 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
                               << "' in fragments: " << fragments.status().message();
       inputs.push_back(std::move(*fragments));
     }
+
+    // Built before any launch and read by all of them.
+    std::vector<BuildSideTable> built;
+    for (const BuildSide &side : shape.joins) {
+      SmallVector<std::shared_ptr<arrow::RecordBatch>> rows = llvm::map_to_vector(
+          inputs[side.input], [](const Fragment &fragment) { return fragment.rows; });
+
+      arrow::Result<BuildSideTable> table = BuildSideTable::buildOver(rows, side.keyColumns);
+      if (!table.ok())
+        return emitError(loc) << "could not build a join's table: " << table.status().message();
+      built.push_back(std::move(*table));
+    }
+
+    // Addresses taken only once the vector has stopped growing.
+    for (const BuildSideTable &table : built)
+      unit->joins.push_back(&table.descriptor());
 
     // The launches are independent, so they are the unit of parallelism:
     // each produces its own output rows, and the results concatenate
