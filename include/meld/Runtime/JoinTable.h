@@ -104,12 +104,6 @@ extern "C" {
 /// bit each, low bit first. A probe with a NULL among its keys pairs with
 /// nothing and is told so here: equality answers false beside a NULL
 /// whatever stands on the other side, so there is no row it could reach.
-///
-/// Two keys that are to count as one value have to arrive spelled the
-/// same way, here and in the build, which is what keeps float keys out of
-/// a table — `-0.0` and `0.0` are one value with two spellings, and the
-/// build reads the bytes a column holds rather than a canonical form of
-/// them.
 MELD_RT const int64_t *meld_join_rows(const MeldJoinTable *table, const uint64_t *keyWords,
                                       uint64_t keyNulls, int64_t *count);
 

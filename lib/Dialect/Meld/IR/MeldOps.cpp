@@ -219,13 +219,9 @@ static void collectRequiredEqualities(Value condition, SmallVectorImpl<CallOp> &
     collectRequiredEqualities(argument, equalities);
 }
 
-/// Whether a key of this type is spelled the same way by both ends of a
-/// table, which is what it takes to pair on one.
-///
-/// A float is not: `-0.0` and `0.0` are one value with two spellings, and
-/// `NaN` is a value equal to nothing including itself, so a table built
-/// from the bytes a column holds would miss pairs an equality makes.
-/// Neither is a string, which has no fixed width to hash.
+/// Whether a key of this type is spelled one way in the bytes a column
+/// holds, which is what pairing on it takes. A float is not, and a string
+/// has no fixed width to hash.
 static bool isPairableKeyType(Type fieldType) {
   return isa<IntegerType, DateType, TimestampType, DictStringType>(valueTypeOf(fieldType));
 }
