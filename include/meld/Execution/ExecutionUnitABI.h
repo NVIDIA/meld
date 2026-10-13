@@ -30,7 +30,7 @@ namespace mlir::meld {
 ///
 ///     void unit(int64_t start, int64_t stride, const int64_t *fragmentCounts,
 ///               const void *literals,
-///               void **inputs, const int64_t *inputRows,
+///               void **inputs, const int64_t *inputRows, const void *const *joins,
 ///               void **outputs, int64_t *outputRows, MeldStatus *status);
 ///
 /// and runs, in every one of the fragments of its first input, the rows
@@ -67,6 +67,9 @@ namespace mlir::meld {
 /// in the order `scansOf` counts the scans, and `inputs` and `inputRows`
 /// hold those fragments one input after another in that same order.
 /// Only the first input can be fragmented, for now.
+///
+/// `joins` has one `MeldJoinTable` per join the unit pairs by key, in the
+/// order `equiJoinsOf` counts them, and is null for a unit with none.
 ///
 /// Arrow's array offset is not part of this: the runtime hands over buffers
 /// that start at row zero, copying the rare sliced array rather than making
@@ -214,7 +217,8 @@ struct GroupShape {
 /// The type of a compiled execution unit, as the runtime calls it.
 using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, const int64_t *fragmentCounts,
                                  const void *literals, void **inputs, const int64_t *inputRows,
-                                 void **outputs, int64_t *outputRows, MeldStatus *status);
+                                 const void *const *joins, void **outputs, int64_t *outputRows,
+                                 MeldStatus *status);
 
 /// The name the lowering gives the function it generates for a root.
 inline constexpr const char *executionUnitPrefix = "meld_unit_";

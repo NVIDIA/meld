@@ -10,6 +10,7 @@
 // CHECK-SAME: (%{{[^:]*}}: i64, %{{[^:]*}}: i64, %[[FRAGMENTS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %[[INPUTS:[^:]*]]: !llvm.ptr, %[[ROWS:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr)
 

@@ -25,6 +25,7 @@
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/LaunchAnswer.h"
 #include "meld/Execution/LruCache.h"
+#include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Support/LLVM.h"
 
@@ -159,7 +160,7 @@ public:
   prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                         ArrayRef<int64_t> fragmentCounts,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-                        GroupShape groups = {});
+                        GroupShape groups = {}, ArrayRef<const MeldJoinTable *> joins = {});
 
 private:
   friend class CudaLaunchExecutor;

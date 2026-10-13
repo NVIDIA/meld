@@ -97,6 +97,9 @@ struct CpuLaunchExecutor::State {
   SmallVector<int64_t> fragmentCounts;
   SmallVector<void *> outputPointers;
 
+  /// Borrowed: whoever runs the plan owns the tables.
+  SmallVector<const void *> joinPointers;
+
   /// The table over the output buffers, its columns, and the slots it is
   /// claimed with, when the unit groups. `outputPointers` points into this
   /// state, which is why the state is held where nothing moves it.
@@ -116,12 +119,15 @@ CpuLaunchExecutor::~CpuLaunchExecutor() = default;
 
 arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
     ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
-    const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups) {
+    const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
+    ArrayRef<const MeldJoinTable *> joins) {
   auto prepared = std::make_unique<State>();
   prepared->outputSchema = outputSchema;
   prepared->capacity = outputCapacity;
   prepared->groups = groups;
   prepared->fragmentCounts = llvm::to_vector(fragmentCounts);
+  for (const MeldJoinTable *join : joins)
+    prepared->joinPointers.push_back(join);
 
   prepared->fragmentColumns.reserve(fragments.size());
   for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
@@ -188,8 +194,8 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
   int64_t written = 0;
   state->status = meldStatusOk;
   code(/*start=*/0, /*stride=*/1, state->fragmentCounts.data(), literals.data(),
-       state->inputPointers.data(), state->inputRows.data(), state->outputPointers.data(), &written,
-       &state->status);
+       state->inputPointers.data(), state->inputRows.data(), state->joinPointers.data(),
+       state->outputPointers.data(), &written, &state->status);
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
                                          state->capacity);

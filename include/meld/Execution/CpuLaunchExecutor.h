@@ -22,6 +22,7 @@
 
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/LaunchAnswer.h"
+#include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Support/LLVM.h"
 
@@ -62,7 +63,7 @@ public:
   prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                         ArrayRef<int64_t> fragmentCounts,
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-                        GroupShape groups = {});
+                        GroupShape groups = {}, ArrayRef<const MeldJoinTable *> joins = {});
 
   /// Runs `code` over these buffers and returns the rows it produced, or
   /// the code it reported instead of them. `literals` is the unit's

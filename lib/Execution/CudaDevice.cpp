@@ -529,6 +529,50 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
   return table;
 }
 
+/// The tables a launch pairs by key, on the device: each one's arrays and
+/// descriptor, and the array of pointers a unit reaches them through.
+struct DeviceJoinTables {
+  std::vector<DeviceBuffer> arrays;
+  std::vector<DeviceBuffer> descriptors;
+  DeviceBuffer pointers;
+  bool any = false;
+};
+
+/// Puts every one of `joins` on the device.
+arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable *> joins) {
+  DeviceJoinTables copied;
+  if (joins.empty())
+    return copied;
+  copied.any = true;
+
+  llvm::SmallVector<CUdeviceptr> descriptorPointers;
+  for (const MeldJoinTable *join : joins) {
+    int64_t offsetBytes = (join->buckets + 1) * static_cast<int64_t>(sizeof(int64_t));
+    int64_t idBytes = join->bucketOffsets[join->buckets] * static_cast<int64_t>(sizeof(int64_t));
+
+    ARROW_ASSIGN_OR_RAISE(DeviceBuffer offsets,
+                          DeviceBuffer::copyOf(join->bucketOffsets, offsetBytes));
+    ARROW_ASSIGN_OR_RAISE(DeviceBuffer rowIds, DeviceBuffer::copyOf(join->rowIds, idBytes));
+
+    MeldJoinTable described{reinterpret_cast<const int64_t *>(offsets.get()),
+                            reinterpret_cast<const int64_t *>(rowIds.get()), join->buckets,
+                            join->keyCount};
+    ARROW_ASSIGN_OR_RAISE(DeviceBuffer descriptor,
+                          DeviceBuffer::copyOf(&described, sizeof(described)));
+
+    descriptorPointers.push_back(descriptor.get());
+    copied.arrays.push_back(std::move(offsets));
+    copied.arrays.push_back(std::move(rowIds));
+    copied.descriptors.push_back(std::move(descriptor));
+  }
+
+  ARROW_ASSIGN_OR_RAISE(
+      copied.pointers,
+      DeviceBuffer::copyOf(descriptorPointers.data(),
+                           static_cast<int64_t>(descriptorPointers.size() * sizeof(CUdeviceptr))));
+  return copied;
+}
+
 /// The two words a kernel answers with besides the buffers it filled in.
 struct KernelAnswer {
   int64_t written = 0;
@@ -538,8 +582,8 @@ struct KernelAnswer {
 /// Runs `function` over every fragment of `inputs`, writing into
 /// `outputs` and reading its literals from `literals`.
 arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &inputs,
-                                   const DeviceTable &outputs, GpuLaunchShape shape,
-                                   ArrayRef<uint8_t> literals) {
+                                   const DeviceJoinTables &joins, const DeviceTable &outputs,
+                                   GpuLaunchShape shape, ArrayRef<uint8_t> literals) {
   // The output table is an array of pointers, and a unit reads it the same
   // way it reads anything else, so it has to be on the device too. The
   // input side is already there: its arrays were built as the fragments
@@ -565,6 +609,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   CUdeviceptr literalPointer = literalBuffer.get();
   CUdeviceptr inputTablePointer = inputs.inputs.get();
   CUdeviceptr inputRowsPointer = inputs.inputRows.get();
+  CUdeviceptr joinTablePointer = joins.any ? joins.pointers.get() : 0;
   CUdeviceptr outputTablePointer = outputTable.get();
   CUdeviceptr writtenRowsPointer = writtenRows.get();
   CUdeviceptr statusPointer = status.get();
@@ -574,6 +619,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
                        &literalPointer,
                        &inputTablePointer,
                        &inputRowsPointer,
+                       &joinTablePointer,
                        &outputTablePointer,
                        &writtenRowsPointer,
                        &statusPointer};
@@ -795,6 +841,7 @@ struct CudaLaunchExecutor::State {
   GroupShape groups;
 
   DeviceFragments inputs;
+  DeviceJoinTables joins;
   LaunchOutputs outputs;
 
   /// The table over the output buffers, when the unit groups.
@@ -911,7 +958,8 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
 
 arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
     ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
-    const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups) {
+    const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
+    ArrayRef<const MeldJoinTable *> joins) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
   auto prepared = std::make_unique<CudaLaunchExecutor::State>();
@@ -926,6 +974,7 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
   // of what the card has not got.
   ARROW_ASSIGN_OR_RAISE(prepared->inputs,
                         inputsToDevice(fragments, fragmentCounts, *state->columns));
+  ARROW_ASSIGN_OR_RAISE(prepared->joins, joinTablesToDevice(joins));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->table, groupTableToDevice(*outputSchema, prepared->outputs,
@@ -956,8 +1005,8 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
   MELD_CUDA_RETURN_NOT_OK(cuModuleGetFunction(&function, card.module, kernel.str().c_str()),
                           "find a compiled unit");
 
-  ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
-                        launch(function, state->inputs, state->outputs.device, shape, literals));
+  ARROW_ASSIGN_OR_RAISE(KernelAnswer answer, launch(function, state->inputs, state->joins,
+                                                    state->outputs.device, shape, literals));
   int64_t written = answer.written;
   if (!state->groups.groups() && written > state->capacity)
     return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",

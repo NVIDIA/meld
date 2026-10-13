@@ -252,6 +252,8 @@ private:
   Value inputRows_;
   DenseMap<Operation *, unsigned> scanInputs_;
 
+  Value joins_;
+
   /// The rows of the driving input this call runs, which is the one
   /// place `start` and `stride` are read. Every other input is read
   /// whole by every call, a row of it pairing with any row of this one.
@@ -640,9 +642,10 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   context_.setLiteralsBuffer(arguments[3]);
   inputs_ = arguments[4];
   inputRows_ = arguments[5];
-  outputTable_ = arguments[6];
-  outputRowsPointer_ = arguments[7];
-  statusPointer_ = arguments[8];
+  joins_ = arguments[6];
+  outputTable_ = arguments[7];
+  outputRowsPointer_ = arguments[8];
+  statusPointer_ = arguments[9];
 
   // A grouped aggregation keeps its running totals in a table it builds in
   // the output buffers, which has to be laid out before any row claims a
@@ -768,7 +771,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
   Type i64 = builder.getI64Type();
   Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
   FunctionType signature = builder.getFunctionType(
-      {i64, i64, pointer, pointer, pointer, pointer, pointer, pointer, pointer}, {});
+      {i64, i64, pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer}, {});
 
   SmallVector<Attribute> unitLiterals;
 
