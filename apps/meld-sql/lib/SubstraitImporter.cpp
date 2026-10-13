@@ -397,8 +397,10 @@ Expected<Value> Importer::importLiteralExpression(const json::Object &literal) {
       return nullType.takeError();
     // NULL inhabits the nullable types and no others, whatever the plan
     // says the literal's own nullability is.
-    Type nullable = NullableType::get(builder_.getContext(), meldsql::valueTypeOf(*nullType));
-    return builder_.create<NullOp>(loc_, nullable).getResult();
+    Expected<Type> nullable = meldsql::nullTypeOf(*nullType);
+    if (!nullable)
+      return nullable.takeError();
+    return builder_.create<NullOp>(loc_, *nullable).getResult();
   }
 
   Expected<TypedAttr> value = meldsql::importLiteral(literal, builder_);
@@ -526,11 +528,12 @@ Expected<Value> Importer::importCast(const json::Object &cast, const Scope &scop
   // `CASE` with no `ELSE` is written this way.
   if (const json::Object *literal = input->getObject("literal");
       literal && meldsql::isNullLiteral(*literal))
-    if (const json::Object *untyped = literal->getObject("null"); untyped && untyped->empty())
-      return builder_
-          .create<NullOp>(loc_,
-                          NullableType::get(builder_.getContext(), meldsql::valueTypeOf(*target)))
-          .getResult();
+    if (const json::Object *untyped = literal->getObject("null"); untyped && untyped->empty()) {
+      Expected<Type> nullable = meldsql::nullTypeOf(*target);
+      if (!nullable)
+        return nullable.takeError();
+      return builder_.create<NullOp>(loc_, *nullable).getResult();
+    }
 
   Expected<Value> value = importExpression(*input, scope);
   if (!value)

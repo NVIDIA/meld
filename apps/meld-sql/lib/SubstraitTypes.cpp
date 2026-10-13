@@ -227,7 +227,10 @@ Expected<Type> meldsql::importType(const json::Object &type, Builder &builder,
     return fail("Meld has no type for Substrait's '" + *kind + "'");
   }
 
-  if (!isNullable(*parameters))
+  // A string constant is not a column, so there is no NULL for it to be:
+  // a producer that writes a comparison's string as a cast to a nullable
+  // `string` is saying nothing the dialect has a second spelling for.
+  if (!isNullable(*parameters) || isa<meld::StringType>(valueType))
     return valueType;
   return meld::NullableType::get(builder.getContext(), valueType);
 }
@@ -236,6 +239,14 @@ Type meldsql::valueTypeOf(Type type) {
   if (auto nullableType = dyn_cast<meld::NullableType>(type))
     return nullableType.getValueType();
   return type;
+}
+
+Expected<Type> meldsql::nullTypeOf(Type type) {
+  Type valueType = valueTypeOf(type);
+  if (isa<meld::StringType>(valueType))
+    return fail("a NULL of text, and the only string Meld has is a constant compared "
+                "against a column of codes, which NULL is not");
+  return Type(meld::NullableType::get(type.getContext(), valueType));
 }
 
 //===----------------------------------------------------------------------===//

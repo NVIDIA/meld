@@ -55,6 +55,14 @@ llvm::Expected<mlir::Type> importType(const llvm::json::Object &type, mlir::Buil
 /// and the dialect admits only one of the two spellings.
 mlir::Type valueTypeOf(mlir::Type type);
 
+/// The type a NULL of `type` has, which is the nullable one whatever the
+/// plan said of the literal's own nullability.
+///
+/// There is none for `!meld.string`: the only string Meld has is a constant
+/// standing beside a column of codes, and a constant is text and not the
+/// absence of it.
+llvm::Expected<mlir::Type> nullTypeOf(mlir::Type type);
+
 /// The attribute holding the Substrait literal `literal`, at the dialect
 /// type the literal states for itself.
 ///

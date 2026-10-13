@@ -29,4 +29,12 @@
 -- RUN:   | FileCheck %s --check-prefix=ALONE
 -- ALONE: a string outside a comparison with a column of codes
 
+-- A NULL the planner gives the type of text is not a string a comparison
+-- can be held against: it is the absence of one, and the comparison a row
+-- would be kept by is the equality no code answers.
+-- RUN: not meld-sql --table returns=%t.arrow 2>&1 \
+-- RUN:   -c "SELECT count(*) FROM returns WHERE l_returnflag = CAST(NULL AS VARCHAR)" \
+-- RUN:   | FileCheck %s --check-prefix=NOTEXT
+-- NOTEXT: a NULL of text, and the only string Meld has is a constant
+
 SELECT CASE WHEN l_quantity > 5 THEN 'A' ELSE 'B' END FROM returns
