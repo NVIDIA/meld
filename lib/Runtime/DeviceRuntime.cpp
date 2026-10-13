@@ -19,19 +19,27 @@
 
 #if MELD_ENABLE_DEVICE_RUNTIME
 namespace {
+
 const char groupTablePtx[] =
 #include "meld/Runtime/GroupTablePtx.inc"
     ;
+
+const char joinTablePtx[] =
+#include "meld/Runtime/JoinTablePtx.inc"
+    ;
+
+const char *const modules[] = {groupTablePtx, joinTablePtx};
+
 } // namespace
 #endif
 
-const char *mlir::meld::deviceRuntimePtx() {
+std::span<const char *const> mlir::meld::deviceRuntimePtx() {
 #if MELD_ENABLE_DEVICE_RUNTIME
-  return groupTablePtx;
+  return modules;
 #else
   // This build had no nvcc to compile the runtime with, so a plan that
   // would call it cannot be run on a GPU. The lowering says so rather
   // than leaving it to be found out at load time.
-  return nullptr;
+  return {};
 #endif
 }

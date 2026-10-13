@@ -1,0 +1,156 @@
+//===- JoinTable.h - Pairing rows by key, as the runtime does it -*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// Used by generated code to find the rows one side of a join pairs with.
+//
+// The table is CSR and nothing more: every row of the build side as one
+// array of row ids, sorted into buckets by the hash of its keys, with a
+// second array saying where each bucket's run of ids starts.
+//
+// Nothing is probed and nothing is claimed. The table is built once, by
+// one thread, before any unit reads it, and is read-only from then on, so
+// two keys that collide share a bucket.
+//
+// It costs the table its precision, and that is by design. The filter is
+// still evaluated, since the match could be a false positive.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_RUNTIME_JOINTABLE_H
+#define MELD_RUNTIME_JOINTABLE_H
+
+#include "meld/Runtime/Column.h"
+
+#include <cstdint>
+
+/// How many columns one join may pair on. A probe's NULL flags are handed
+/// over as a word of bits, and this is how many fit.
+inline constexpr int32_t meldMaxJoinKeys = 64;
+
+/// Where the fragment sits in a row id, the row taking the bits below it.
+///
+/// A row of the build side is named by two numbers — which fragment of
+/// the input it is in, and which row of that fragment — and they are
+/// packed into one word because the probe's innermost loop reads one per
+/// candidate: two arrays would be two loads where this is one and a
+/// shift.
+///
+/// The fragment is counted from the build input's first and not from the
+/// unit's, so that a table says nothing about how many fragments the
+/// inputs before it were given. That is what lets one table serve every
+/// call of a unit, whatever share of the driving table each was cut.
+inline constexpr int32_t meldJoinFragmentShift = 32;
+
+/// The rows one fragment of a build side may hold, which is what the
+/// packing above leaves room for.
+inline constexpr int64_t meldMaxJoinFragmentRows = int64_t{1} << meldJoinFragmentShift;
+
+/// Where the row sits in a row id, the fragment being what is left above
+/// it. Generated code takes an id apart with this and the shift, so both
+/// are here rather than written into the lowering.
+inline constexpr int64_t meldJoinRowMask = meldMaxJoinFragmentRows - 1;
+
+MELD_RT inline int64_t meldJoinRowId(int64_t fragment, int64_t row) {
+  return (fragment << meldJoinFragmentShift) | row;
+}
+
+/// The table a probe reads, as whoever built it describes it. A unit is
+/// handed this and passes it back unread.
+struct MeldJoinTable {
+  /// Where each bucket's run of ids starts in `rowIds`, and where the
+  /// last of them ends: `buckets + 1` words, never falling.
+  const int64_t *bucketOffsets;
+
+  /// Every row of the build side that can pair at all, bucket by bucket,
+  /// each a row id as packed above.
+  const int64_t *rowIds;
+
+  /// How many buckets there are, always a power of two, so that the
+  /// bucket a hash lands in is its low bits and no division is needed.
+  int64_t buckets;
+
+  /// How many columns a row is bucketed by.
+  int32_t keyCount;
+};
+
+/// One fragment of a build side, as the build reads it.
+struct MeldJoinFragment {
+  /// The columns the rows are paired by, in the order a probe hands its
+  /// keys over. Not every column of the fragment — the rest are read by
+  /// the unit, which has the types for it, and never here.
+  const MeldColumn *keys;
+
+  /// How far they run, nothing about the buffers themselves saying so.
+  int64_t rows;
+};
+
+extern "C" {
+
+/// The rows of the build side that may pair with the keys in `keyWords`:
+/// where their ids start, with how many of them there are written through
+/// `count`.
+///
+/// They are candidates and not matches, for the reason at the top of this
+/// file, and what weeds them out is the filter the caller runs over each
+/// pair anyway.
+///
+/// A key arrives as the low bits of its value and nothing else, exactly
+/// as a group's key does, and `keyNulls` says which of them are NULL, one
+/// bit each, low bit first. A probe with a NULL among its keys pairs with
+/// nothing and is told so here: equality answers false beside a NULL
+/// whatever stands on the other side, so there is no row it could reach.
+///
+/// Two keys that are to count as one value have to arrive spelled the
+/// same way, here and in the build, which is what keeps float keys out of
+/// a table — `-0.0` and `0.0` are one value with two spellings, and the
+/// build reads the bytes a column holds rather than a canonical form of
+/// them.
+MELD_RT const int64_t *meld_join_rows(const MeldJoinTable *table, const uint64_t *keyWords,
+                                      uint64_t keyNulls, int64_t *count);
+
+} // extern "C"
+
+namespace mlir::meld {
+
+/// The buckets a table over `rows` rows is given: as many as there are
+/// rows, rounded up to a power of two and never nothing, so that a bucket
+/// holds about one row and a collision is the exception rather than the
+/// thing the lookup is built around.
+int64_t joinTableBuckets(int64_t rows);
+
+/// What building a table left behind, which is not something the rows
+/// going into it can say in advance.
+struct JoinTableLayout {
+  /// How many rows went in, which is how many ids `rowIds` holds. Not
+  /// always every row there was: one with a NULL among its keys pairs
+  /// with nothing, so it is left out rather than carried and rejected at
+  /// every probe that meets it.
+  int64_t rows = 0;
+
+  /// The most ids any one bucket holds, which is the most candidates a
+  /// probe can come back with.
+  ///
+  /// It is what the room for a join's answer is worked out from. A
+  /// pairing writes at most this many rows per probing row — rather than
+  /// the whole of the build side per probing row, which is what a cross
+  /// join costs and what sizing an equi join as one would charge it for.
+  int64_t mostInABucket = 0;
+};
+
+/// Sorts the rows of `fragments` into `buckets` buckets by their keys,
+/// writing where each bucket's run starts into `offsets`, which is
+/// `buckets + 1` words, and the ids themselves into `rowIds`, which needs
+/// room for every row of every fragment.
+///
+/// One thread, once, before any unit reads a word of it.
+JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t buckets, int32_t keyCount,
+                               const MeldJoinFragment *fragments, int64_t fragmentCount);
+
+} // namespace mlir::meld
+
+#endif // MELD_RUNTIME_JOINTABLE_H

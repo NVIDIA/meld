@@ -687,7 +687,7 @@ arrow::Result<std::string> linkForDevice(const std::string &ptx) {
   // Meld's runtime, compiled for the device at build time and linked
   // against it here. The driver's own linker does it, so both sides stay
   // PTX until the card they will run on is known, which is now.
-  const char *runtime = deviceRuntimePtx();
+  const auto runtime = deviceRuntimePtx();
 
   // Room for the driver to say why, which it will not otherwise: a link
   // that cannot resolve a call reports a plain error code and keeps the
@@ -710,8 +710,8 @@ arrow::Result<std::string> linkForDevice(const std::string &ptx) {
   };
 
   ARROW_RETURN_NOT_OK(add(ptx.c_str(), "add the compiled plan"));
-  if (runtime)
-    ARROW_RETURN_NOT_OK(add(runtime, "add Meld's runtime"));
+  for (const char *module : runtime)
+    ARROW_RETURN_NOT_OK(add(module, "add Meld's runtime"));
 
   void *cubin = nullptr;
   size_t cubinBytes = 0;

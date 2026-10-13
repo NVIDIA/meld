@@ -9,6 +9,7 @@
 #include "meld/Runtime/RuntimeSymbols.h"
 
 #include "meld/Runtime/GroupTable.h"
+#include "meld/Runtime/JoinTable.h"
 
 using namespace mlir::meld;
 
@@ -16,6 +17,7 @@ namespace {
 
 const RuntimeSymbol symbols[] = {
     {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
+    {"meld_join_rows", reinterpret_cast<void *>(&meld_join_rows)},
 };
 
 } // namespace
