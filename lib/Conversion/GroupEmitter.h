@@ -21,6 +21,7 @@
 #include "ColumnAccess.h"
 #include "EmitContext.h"
 #include "RowExpressionEmitter.h"
+#include "RowKeys.h"
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 
@@ -37,9 +38,9 @@ namespace mlir::meld {
 class GroupEmitter {
 public:
   GroupEmitter(EmitContext &context, ColumnAccess &columns, RowExpressionEmitter &expressions,
-               AggregateEmitter &aggregates)
+               AggregateEmitter &aggregates, RowKeys &keys)
       : context_(context), columns_(columns), expressions_(expressions), aggregates_(aggregates),
-        builder_(context.builder()), loc_(context.loc()) {}
+        keys_(keys), builder_(context.builder()), loc_(context.loc()) {}
 
   /// Reads the output buffers as the table the groups go in, and lays out
   /// what every row's claim on a slot needs. Nothing below runs until this
@@ -50,24 +51,6 @@ public:
   LogicalResult emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row);
 
 private:
-  /// Room for `words` words of a row, in the unit's own frame. One array
-  /// serves every row: it is written and read within the call below it.
-  Value keyBuffer(size_t words);
-
-  /// A key spelled the one way the table is to see it, so that two keys
-  /// standing for one value are the same bits. Only a float needs it.
-  FieldValue canonicalKey(FieldValue key);
-
-  /// A payload as the single word the runtime is handed it in.
-  Value valueBits(Value payload);
-
-  /// Writes `values` into `buffer`, a word each, and answers with the mask
-  /// of which of them are NULL. One function serves every row of a shape,
-  /// so the name carries the types packed and which of them admit NULL,
-  /// that being all the packing depends on.
-  Value packWords(Value buffer, ArrayRef<FieldValue> values);
-  func::FuncOp packWordsFunc(ArrayRef<FieldValue> values);
-
   /// The atomic this accumulator folds with.
   LLVM::AtomicBinOp atomicFold(const Accumulator &accumulator);
 
@@ -82,6 +65,7 @@ private:
   ColumnAccess &columns_;
   RowExpressionEmitter &expressions_;
   AggregateEmitter &aggregates_;
+  RowKeys &keys_;
 
   OpBuilder &builder_;
   Location &loc_;

@@ -5,6 +5,7 @@ add_mlir_library(MLIRMeldConversion
   GroupEmitter.cpp
   MeldToExecutionUnit.cpp
   RowExpressionEmitter.cpp
+  RowKeys.cpp
 
   LINK_LIBS PUBLIC
   MLIRMeldDialect

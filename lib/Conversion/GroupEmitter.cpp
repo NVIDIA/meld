@@ -16,15 +16,12 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
-#include <algorithm>
-
 using namespace mlir;
 using namespace mlir::meld;
 
 namespace {
 
 constexpr StringLiteral foldGroupPrefix = "meld_fold_group_";
-constexpr StringLiteral packWordsPrefix = "meld_pack_words";
 
 } // namespace
 
@@ -43,121 +40,15 @@ void GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, V
       outputTable_,
       context_.constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
                              ExecutionUnitABI::groupTablePointerOffset));
-  keyWords_ = keyBuffer(aggregates_.groupKeys());
+  keyWords_ = keys_.buffer(aggregates_.groupKeys());
 
   // Where every measure of a new group starts. It is the same at every
   // row, so it is written once here and read at every claim.
-  measureIdentities_ = keyBuffer(aggregates_.accumulators().size());
-  packWords(measureIdentities_,
-            llvm::map_to_vector(aggregates_.accumulators(), [&](const Accumulator &accumulator) {
-              return FieldValue{aggregates_.identityOf(accumulator), Value()};
-            }));
-}
-
-Value GroupEmitter::keyBuffer(size_t words) {
-  // Never nothing: an aggregation with no measures still hands the call a
-  // pointer, and a buffer of no words is one nothing is read through.
-  Value count = context_.constantI64(std::max<int64_t>(static_cast<int64_t>(words), 1));
-  return builder_.create<LLVM::AllocaOp>(loc_, LLVM::LLVMPointerType::get(builder_.getContext()),
-                                         builder_.getI64Type(), count);
-}
-
-//===----------------------------------------------------------------------===//
-// Keys as the runtime sees them
-//===----------------------------------------------------------------------===//
-
-FieldValue GroupEmitter::canonicalKey(FieldValue key) {
-  auto floatType = dyn_cast<FloatType>(key.payload.getType());
-  if (!floatType)
-    return key;
-
-  // Grouping asks whether two keys are the same value, which is not the
-  // question floating-point equality answers: to it a NaN is not even
-  // itself, and -0.0 and 0.0 are one value though their bits differ. Both
-  // are the wrong way round for a group, so adding zero settles the
-  // second, which leaves every other value alone, and one NaN is made to
-  // stand for all of them. What is left is a key that says the same thing
-  // as its bits, which is all the table compares.
-  Value isNan =
-      builder_.create<arith::CmpFOp>(loc_, arith::CmpFPredicate::UNO, key.payload, key.payload);
-  Value quietNan = context_.constantOf(
-      builder_.getFloatAttr(floatType, APFloat::getQNaN(floatType.getFloatSemantics())));
-  Value signless = builder_.create<arith::AddFOp>(loc_, key.payload, context_.zeroOf(floatType));
-  return FieldValue{builder_.create<arith::SelectOp>(loc_, isNan, quietNan, signless), key.isNull};
-}
-
-Value GroupEmitter::valueBits(Value payload) {
-  Type i64 = builder_.getI64Type();
-  if (auto floatType = dyn_cast<FloatType>(payload.getType()))
-    payload = builder_.create<arith::BitcastOp>(loc_, builder_.getIntegerType(floatType.getWidth()),
-                                                payload);
-  if (payload.getType() == i64)
-    return payload;
-  return builder_.create<arith::ExtUIOp>(loc_, i64, payload);
-}
-
-Value GroupEmitter::packWords(Value buffer, ArrayRef<FieldValue> values) {
-  // A buffer of no words is one nothing is written to, and nothing is the
-  // NULL of nothing either.
-  if (values.empty())
-    return context_.constantI64(0);
-
-  SmallVector<Value> arguments{buffer};
-  for (const FieldValue &value : values) {
-    arguments.push_back(value.payload);
-    if (value.nullable())
-      arguments.push_back(value.isNull);
-  }
-  return builder_.create<func::CallOp>(loc_, packWordsFunc(values), arguments).getResult(0);
-}
-
-// Resulting function signature, the buffer first and then a value and, where
-// it has one, its flag:
-//   @meld_pack_words_nullable_f64_i64(%arg0: !llvm.ptr, %arg1: f64, %arg2: i1,
-//                                     %arg3: i64) -> i64
-func::FuncOp GroupEmitter::packWordsFunc(ArrayRef<FieldValue> values) {
-  Type i1 = builder_.getI1Type();
-  Type i64 = builder_.getI64Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-
-  // Which word a value goes in is where it stands among them, so the
-  // types in order are the whole of what tells two packings apart.
-  std::string name = packWordsPrefix.str();
-  llvm::raw_string_ostream nameStream(name);
-  SmallVector<Type> argumentTypes{pointer};
-  for (const FieldValue &value : values) {
-    nameStream << "_";
-    if (value.nullable())
-      nameStream << "nullable_";
-    nameStream << value.payload.getType();
-
-    argumentTypes.push_back(value.payload.getType());
-    if (value.nullable())
-      argumentTypes.push_back(i1);
-  }
-
-  return context_.emitOrLookupFunc(
-      name, builder_.getFunctionType(argumentTypes, {i64}), [&](Block *entry) {
-        Value buffer = entry->getArgument(0);
-        unsigned argument = 1;
-
-        Value nulls = context_.constantI64(0);
-        for (auto [position, value] : llvm::enumerate(values)) {
-          Value payload = entry->getArgument(argument++);
-          Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer,
-                                                  ValueRange{context_.constantI64(position)});
-          builder_.create<LLVM::StoreOp>(loc_, valueBits(payload), at);
-
-          if (!value.nullable())
-            continue;
-          Value bit = builder_.create<arith::ShLIOp>(
-              loc_, builder_.create<arith::ExtUIOp>(loc_, i64, entry->getArgument(argument++)),
-              context_.constantI64(position));
-          nulls = builder_.create<arith::OrIOp>(loc_, nulls, bit);
-        }
-
-        builder_.create<func::ReturnOp>(loc_, nulls);
-      });
+  measureIdentities_ = keys_.buffer(aggregates_.accumulators().size());
+  keys_.pack(measureIdentities_,
+             llvm::map_to_vector(aggregates_.accumulators(), [&](const Accumulator &accumulator) {
+               return FieldValue{aggregates_.identityOf(accumulator), Value()};
+             }));
 }
 
 //===----------------------------------------------------------------------===//
@@ -169,7 +60,7 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
   if (failed(keys))
     return failure();
   for (FieldValue &key : *keys)
-    key = canonicalKey(key);
+    key = keys_.canonical(key);
 
   FailureOr<SmallVector<FieldValue>> arguments = aggregates_.measureArguments(row);
   if (failed(arguments))
@@ -185,7 +76,7 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
   LLVM::LLVMFuncOp find =
       context_.runtimeFunction("meld_group_slot", i64, {pointer, pointer, pointer, i64, pointer});
 
-  Value keyNulls = packWords(keyWords_, *keys);
+  Value keyNulls = keys_.pack(keyWords_, *keys);
   auto callOp = builder_.create<LLVM::CallOp>(
       loc_, find, ValueRange{groupTable_, status_, keyWords_, keyNulls, measureIdentities_});
 

@@ -86,6 +86,7 @@
 #include "EmitContext.h"
 #include "GroupEmitter.h"
 #include "RowExpressionEmitter.h"
+#include "RowKeys.h"
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
@@ -148,9 +149,10 @@ using RowSink =
 class UnitEmitter {
 public:
   explicit UnitEmitter(EmitContext &context)
-      : context_(context), columns_(context), expressions_(context),
-        aggregates_(context, expressions_), groups_(context, columns_, expressions_, aggregates_),
-        builder_(context.builder()), loc_(context.loc()) {}
+      : context_(context), columns_(context), expressions_(context), keys_(context),
+        aggregates_(context, expressions_),
+        groups_(context, columns_, expressions_, aggregates_, keys_), builder_(context.builder()),
+        loc_(context.loc()) {}
 
   /// Emits the body of the unit computing `rootOp` at the builder's
   /// insertion point, reading the unit's parameters from `arguments`. An
@@ -233,6 +235,7 @@ private:
   EmitContext &context_;
   ColumnAccess columns_;
   RowExpressionEmitter expressions_;
+  RowKeys keys_;
   AggregateEmitter aggregates_;
   GroupEmitter groups_;
 
