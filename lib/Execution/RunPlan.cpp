@@ -92,16 +92,18 @@ struct Launch {
   /// no root at all.
   int64_t drivingRows() const { return rowsOf(0); }
 
-  /// The rows the innermost loop runs, which is one for every way of
-  /// choosing a row of each input, and so the most rows this call can
-  /// answer with.
-  arrow::Result<int64_t> cartesianProductCount() const {
+  /// The rows the innermost loop runs, and so the most rows this call can
+  /// answer with: one for every way of choosing a row of each input,
+  /// except that `reach` gives an input one bucket of a join's table
+  /// rather than all of its rows. A negative entry is an input reached
+  /// whole.
+  arrow::Result<int64_t> pairedRows(ArrayRef<int64_t> reach = {}) const {
     int64_t total = 1;
     for (unsigned input = 0, inputs = fragmentCounts.size(); input < inputs; ++input) {
-      int64_t rows = rowsOf(input);
+      int64_t reached = input < reach.size() && reach[input] >= 0 ? reach[input] : rowsOf(input);
       int64_t paired = 0;
-      if (llvm::MulOverflow(total, rows, paired))
-        return arrow::Status::ExecutionError("pairing ", total, " rows with an input of ", rows,
+      if (llvm::MulOverflow(total, reached, paired))
+        return arrow::Status::ExecutionError("pairing ", total, " rows with an input of ", reached,
                                              " makes more rows than a count of them holds");
       total = paired;
     }
@@ -213,6 +215,10 @@ struct CompiledUnit {
 
   /// The tables the unit pairs by key, in the order it probes them.
   SmallVector<const MeldJoinTable *> joins;
+
+  /// How many rows of each input a row above it reaches, negative where
+  /// it reaches them all.
+  SmallVector<int64_t> reach;
 };
 
 /// The room one launch's output buffers are given: enough rows for
@@ -224,8 +230,8 @@ struct CompiledUnit {
 /// groups are the distinct keys and there are no more of them than the
 /// rows that went in, so what a count running out says here is only that
 /// it is not the thing deciding how big the table may get.
-int64_t groupTableCeiling(const Launch &launch) {
-  arrow::Result<int64_t> pairs = launch.cartesianProductCount();
+int64_t groupTableCeiling(const Launch &launch, ArrayRef<int64_t> reach = {}) {
+  arrow::Result<int64_t> pairs = launch.pairedRows(reach);
   return pairs.ok() ? maxGroupTableCapacity(*pairs) : maxGroupTableSlots;
 }
 
@@ -252,7 +258,7 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
     // is also what the doubling has to be allowed to reach.
     int64_t slots = unit.groupTableSlots > 0 ? roundedGroupTableCapacity(unit.groupTableSlots)
                                              : initialGroupTableCapacity(launch.drivingRows());
-    return std::min(slots, groupTableCeiling(launch));
+    return std::min(slots, groupTableCeiling(launch, unit.reach));
   }
 
   // Never nothing: an aggregating unit leaves a row behind whether it saw
@@ -265,7 +271,7 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
   // them than a count holds there is no buffer to allocate and nothing
   // to do but say so — which is the launch refused before anything is
   // written rather than after.
-  ARROW_ASSIGN_OR_RAISE(int64_t pairs, launch.cartesianProductCount());
+  ARROW_ASSIGN_OR_RAISE(int64_t pairs, launch.pairedRows(unit.reach));
   return std::max<int64_t>(pairs, 1);
 }
 
@@ -280,7 +286,7 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 template <typename Attempt>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Attempt attempt) {
-  int64_t mostSlots = groupTableCeiling(launch);
+  int64_t mostSlots = groupTableCeiling(launch, unit.reach);
   ARROW_ASSIGN_OR_RAISE(int64_t capacity, outputCapacity(unit, launch, lanes));
   for (;;) {
     ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered,
@@ -739,6 +745,11 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       arrow::Result<BuildSideTable> table = BuildSideTable::buildOver(rows, side.keyColumns);
       if (!table.ok())
         return emitError(loc) << "could not build a join's table: " << table.status().message();
+
+      // A bucket of this table, not the input, is what sizes the answer.
+      unit->reach.resize(std::max<size_t>(unit->reach.size(), side.input + 1), -1);
+      unit->reach[side.input] = table->mostInABucket();
+
       built.push_back(std::move(*table));
     }
 

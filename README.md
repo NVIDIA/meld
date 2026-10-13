@@ -41,7 +41,8 @@ What is there:
   loops over that side become one loop over the bucket the other side's row lands in. The filter
   stays as written and still runs over every pair, so a bucket only has to hold every row that
   could match. The table is built on the host, once a run, and on a GPU crosses the bus rather
-  than being built there;
+  than being built there. An input reached by key is then allowed its fullest bucket rather than
+  its whole length, which is what lets the answer be sized;
 - a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
   answer, its key columns hold the group's keys and its measure columns the running totals, and
   what a call answers with is the table with the free slots squeezed out. The loop says what a

@@ -1178,7 +1178,9 @@ it on the host once a run means that on a GPU it crosses the bus once a launch i
 built there. A row is found again by a packed `(fragment << 32) | row`, the fragment counted from
 the build input's own first, so the table says nothing about which share of the probe side a call
 was given. That also requires the build side to be a scan: a row id names a row only where the row
-sits in a fragment, so a computed relation is declined the same way a float key is.
+sits in a fragment, so a computed relation is declined the same way a float key is. It is also what
+lets the answer be *sized* — §13.3's estimate gives an input reached by key its fullest bucket
+instead of its whole length, where a pairing would have had to make room for the product.
 
 **Sorted runs.** GPU segmented radix sort via CUB (call the library, §7.5); CPU morsel-parallel merge
 sort. Shared by ORDER BY, top-*k*, window partitioning, merge join, and sort-based aggregation
