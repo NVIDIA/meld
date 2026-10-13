@@ -78,6 +78,27 @@ RootOrdering rootOrderingOf(RootOp rootOp);
 /// The tables `rootOp` reads, leftmost scan first.
 SmallVector<NamedTableOp> scansOf(RootOp rootOp);
 
+/// A join a backend may answer by hash rather than loops: a `meld.filter`
+/// whose condition requires keys of one side of a `meld.cross_join` below
+/// it to equal keys of the other.
+///
+/// The hash table can return false positives, so the filter condition is
+/// still evaluated.
+struct EquiJoin {
+  /// The filter the condition lives in, which also identifies the join.
+  FilterOp filterOp;
+  CrossJoinOp joinOp;
+  /// The scan on the right, which is the side a table is built over.
+  NamedTableOp buildScan;
+  /// Which fields of the left side are equated with which columns of
+  /// `buildScan`, in the order the keys are handed over.
+  SmallVector<unsigned> probeFields;
+  SmallVector<unsigned> buildColumns;
+};
+
+/// Reads every join of `rootOp`, outermost first and left to right.
+SmallVector<EquiJoin> equiJoinsOf(RootOp rootOp);
+
 /// The domain the string constant `value` turns out to be a string of:
 /// inherits it from `!meld.dict_string` which is compared against.
 llvm::StringRef domainOfStringConstant(Value value);

@@ -8,6 +8,8 @@
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 
+#include "meld/Runtime/JoinTable.h"
+
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
 
@@ -188,6 +190,112 @@ SmallVector<NamedTableOp> mlir::meld::scansOf(RootOp rootOp) {
   if (!yieldOp.getValues().empty())
     collectScans(yieldOp.getValues().front(), scans);
   return scans;
+}
+
+static StringRef calleeNameOf(CallOp callOp) {
+  auto functionOp =
+      SymbolTable::lookupNearestSymbolFrom<FunctionOp>(callOp, callOp.getCalleeAttr());
+  if (!functionOp)
+    return StringRef();
+  StringRef key = functionOp.getName();
+  return key.take_front(key.find(':'));
+}
+
+/// Extract equalities implied by `condition`.
+static void collectRequiredEqualities(Value condition, SmallVectorImpl<CallOp> &equalities) {
+  auto callOp = condition.getDefiningOp<CallOp>();
+  if (!callOp)
+    return;
+
+  StringRef name = calleeNameOf(callOp);
+  if (name == "equal") {
+    if (callOp.getArguments().size() == 2)
+      equalities.push_back(callOp);
+    return;
+  }
+  if (name != "and")
+    return;
+  for (Value argument : callOp.getArguments())
+    collectRequiredEqualities(argument, equalities);
+}
+
+/// Whether a key of this type is spelled the same way by both ends of a
+/// table, which is what it takes to pair on one.
+///
+/// A float is not: `-0.0` and `0.0` are one value with two spellings, and
+/// `NaN` is a value equal to nothing including itself, so a table built
+/// from the bytes a column holds would miss pairs an equality makes.
+/// Neither is a string, which has no fixed width to hash.
+static bool isPairableKeyType(Type fieldType) {
+  return isa<IntegerType, DateType, TimestampType, DictStringType>(valueTypeOf(fieldType));
+}
+
+/// Reads `filterOp` as a join narrowed by key, or nothing where it is not
+/// one.
+static std::optional<EquiJoin> equiJoinOf(FilterOp filterOp) {
+  auto joinOp = filterOp.getInput().getDefiningOp<CrossJoinOp>();
+  if (!joinOp)
+    return std::nullopt;
+
+  auto buildScan = joinOp.getRight().getDefiningOp<NamedTableOp>();
+  if (!buildScan)
+    return std::nullopt;
+
+  auto leftWidth =
+      static_cast<unsigned>(cast<RelationType>(joinOp.getLeft().getType()).getFieldTypes().size());
+  Block &condition = filterOp.getCondition().front();
+
+  SmallVector<CallOp> equalities;
+  collectRequiredEqualities(cast<YieldOp>(condition.getTerminator()).getValues().front(),
+                            equalities);
+
+  EquiJoin join{filterOp, joinOp, buildScan, {}, {}};
+  for (CallOp callOp : equalities) {
+    auto probe = dyn_cast<BlockArgument>(callOp.getArguments()[0]);
+    auto build = dyn_cast<BlockArgument>(callOp.getArguments()[1]);
+    if (!probe || !build || probe.getOwner() != &condition || build.getOwner() != &condition)
+      continue;
+
+    // Canonicalize the sides so that the left is the one a table is built over.
+    if (probe.getArgNumber() >= leftWidth)
+      std::swap(probe, build);
+    if (probe.getArgNumber() >= leftWidth || build.getArgNumber() < leftWidth)
+      continue;
+
+    if (valueTypeOf(probe.getType()) != valueTypeOf(build.getType()) ||
+        !isPairableKeyType(probe.getType()))
+      continue;
+
+    join.probeFields.push_back(probe.getArgNumber());
+    join.buildColumns.push_back(build.getArgNumber() - leftWidth);
+  }
+
+  if (join.probeFields.empty() || join.probeFields.size() > meldMaxJoinKeys)
+    return std::nullopt;
+  return join;
+}
+
+/// Adds the joins `relation` is computed from to `joins`.
+static void collectEquiJoins(Value relation, SmallVectorImpl<EquiJoin> &joins) {
+  Operation *definingOp = relation.getDefiningOp();
+  if (!definingOp)
+    return;
+
+  if (auto filterOp = dyn_cast<FilterOp>(definingOp))
+    if (std::optional<EquiJoin> join = equiJoinOf(filterOp))
+      joins.push_back(std::move(*join));
+
+  for (Value operand : definingOp->getOperands())
+    if (isa<RelationType>(operand.getType()))
+      collectEquiJoins(operand, joins);
+}
+
+SmallVector<EquiJoin> mlir::meld::equiJoinsOf(RootOp rootOp) {
+  SmallVector<EquiJoin> joins;
+  auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
+  if (!yieldOp.getValues().empty())
+    collectEquiJoins(yieldOp.getValues().front(), joins);
+  return joins;
 }
 
 StringRef mlir::meld::domainOfStringConstant(Value value) {
