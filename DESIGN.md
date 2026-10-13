@@ -840,9 +840,12 @@ most expensive class of bug in a system like this, and it is only cheap to preve
 
 ### 10.1 Where it has actually got to
 
-`meld-rt` exists, as `lib/Runtime`, and holds the group table: a row's keys arrive as one word each,
-and the probe, the slot claim and the compacting scan-out are all there, in plain C++ that can be
-read and stepped through. It is compiled **two** ways, from the one source:
+`meld-rt` exists, as `lib/Runtime`, and holds the two tables. In the group table a row's keys arrive
+as one word each, and the probe, the slot claim and the compacting scan-out are all there, in plain
+C++ that can be read and stepped through. The join table takes the same keys the same way — one
+hash, in one header, because the two ends of a table have to agree and only one of them is in a
+unit — and answers with where a bucket starts and how long it is. It is compiled **two** ways, from
+the one source:
 
 1. **Host native** object code, linked into the binary, with the JIT told the addresses outright
    rather than left to find them by name in the process.
@@ -853,7 +856,9 @@ read and stepped through. It is compiled **two** ways, from the one source:
 The second is the device half §11.1 wanted, reached by a route this toolchain can actually take:
 there is no clang here to build LLVM bitcode with, and the driver links PTX to PTX perfectly well.
 What divides on the target divides inside the source, behind `__CUDA_ARCH__`, and it is one thing:
-**taking a slot**. The probe, the key comparison, the hash and the scan-out are written once.
+**taking a slot**. The probe, the key comparison, the hash and the scan-out are written once, and the
+join table divides on nothing at all — it is read-only by the time a unit sees it, so there is
+nothing in it for a target to disagree about.
 
 The line drawn between the two halves is what a value *means*. The runtime moves bytes between slots
 of buffers whose widths it is told, and nothing it does depends on the plan. Everything that turns
@@ -1154,6 +1159,26 @@ query of a star schema. §13.6 covers the key, the invalidation problem, and why
 decision is cheap for us.
 | Sort-merge | inputs already sorted, or merge cheaper than build |
 | Nested loop (tiled) | non-equi predicates |
+
+**Where it has got to.** The CSR table is built, and what it turned out to be is narrower than a
+strategy: nothing in the plan says *join*, so nothing had to be selected. A filter above a pairing is
+read for the equalities it insists on — `and`-conjuncts only, since an `or` arm need not hold — and
+the rows of the table named on one side go into buckets by those columns. The pairing's loops over
+that side become one loop over a bucket, and the filter is emitted underneath exactly as written, so
+it still tests every pair the table hands up. That one-sidedness is the whole of the correctness
+argument: a bucket has only to be a **superset** of the rows that could match, which makes a
+collision a pair tested and decided rather than a bug, lets a NULL key simply be left out, and makes
+reading only part of a condition a question of speed. Float keys are declined rather than handled —
+`-0.0` and `0.0` are one value with two spellings and a NaN matches nothing — and such a join falls
+back to the pairing it already was.
+
+Where the table is built fell out of §6.5 rather than being decided: only the *first* input a root
+reads is fragmented between calls, so one table over the build side serves every call, and building
+it on the host once a run means that on a GPU it crosses the bus once a launch instead of being
+built there. A row is found again by a packed `(fragment << 32) | row`, the fragment counted from
+the build input's own first, so the table says nothing about which share of the probe side a call
+was given. That also requires the build side to be a scan: a row id names a row only where the row
+sits in a fragment, so a computed relation is declined the same way a float key is.
 
 **Sorted runs.** GPU segmented radix sort via CUB (call the library, §7.5); CPU morsel-parallel merge
 sort. Shared by ORDER BY, top-*k*, window partitioning, merge join, and sort-based aggregation
@@ -2113,7 +2138,9 @@ which is the part that needs a planner rather than a parser.
 ### M5 — Joins (weeks 45–56)
 
 - Equi hash join: perfect-hash and baseline, build and probe as separate units, CSR one-to-many,
-  semi / anti / left / right / full outer, null-aware anti-join.
+  semi / anti / left / right / full outer, null-aware anti-join. The CSR one-to-many inner join is
+  already running on both targets (§11.3), with the build on the host rather than as a unit of its
+  own, which is what the rest of this item is still for.
 - Multi-GPU broadcast and hash-partitioned strategies.
 - **Build-table caching** (§13.6): two-tier host/device with cost-based eviction, and off by default
   unless the caller supplies chunk identity or a version token.

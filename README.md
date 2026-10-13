@@ -14,8 +14,9 @@ Could use some editing / trimming.
 Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
 it, aggregates it with grouping or without, and puts the answer in order and takes a page of it,
 runs over Arrow inputs by three routes that agree — TPC-H Q6 in
-[test/Execution](./test/Execution) answers the same on all of them. Joins run as nested loops,
-which is the join that always works and never the fast one; the hash join is still to come.
+[test/Execution](./test/Execution) answers the same on all of them. A join whose condition makes
+the two sides agree on a key runs off a hash table; any other runs as nested loops, which is the
+join that always works and never the fast one.
 
 What is there:
 
@@ -33,8 +34,14 @@ What is there:
   is no join lowering to speak of and nothing in the generated code marks these loops as a join's.
   Only the first table is fragmented between the calls of a unit; every other goes to each call
   whole, because a row of it may pair with a row of any fragment of the first. Nested loops are the
-  join that always works and never the fast one, which is the point of starting here: a hash join
-  is a backend recognising an equality in that filter, and everything above it already runs;
+  join that always works and never the fast one, and they are what a join falls back to when
+  nothing about its condition can be read as rows agreeing on a key;
+- a hash join as that and nothing more: a filter above a pairing, read for the equalities it
+  insists on. The rows of the table named on one side go into buckets by those columns, and the
+  loops over that side become one loop over the bucket the other side's row lands in. The filter
+  stays as written and still runs over every pair, so a bucket only has to hold every row that
+  could match. The table is built on the host, once a run, and on a GPU crosses the bus rather
+  than being built there;
 - a grouped aggregation over a hash table the output buffers themselves are: a slot is a row of the
   answer, its key columns hold the group's keys and its measure columns the running totals, and
   what a call answers with is the table with the free slots squeezed out. The loop says what a

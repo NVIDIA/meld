@@ -33,6 +33,11 @@
 // between the calls of a unit, and every other goes to each call whole,
 // because a row of it may pair with a row of any fragment of the first.
 //
+// Where the condition says the two sides have to agree on a key, the
+// right's loops become one loop over the rows a table says could agree.
+// `equiJoinsOf` reads a condition that way; `Runtime/JoinTable.h` is the
+// table.
+//
 // So what a unit computes is a tree and not a chain, and `emitRelation`
 // walks it: each stage is handed a row and what the rest of the unit is
 // to do with it, which is what lets a stage answer with two rows where it
@@ -91,6 +96,7 @@
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/LiteralBuffer.h"
+#include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -114,6 +120,7 @@ namespace {
 constexpr StringLiteral claimRowName = "meld_claim_row";
 constexpr StringLiteral threadRowsName = "meld_thread_rows";
 constexpr StringLiteral laneHasRowsName = "meld_lane_has_rows";
+constexpr StringLiteral bucketRowName = "meld_bucket_row";
 
 /// Checks that `above`, the operations standing between an aggregation and
 /// what the root yields, do no more than choose which of the aggregation's
@@ -220,6 +227,38 @@ private:
   FailureOr<SmallVector<Value>> emitScan(NamedTableOp scanOp, ValueRange carried, RowSink sink);
   FailureOr<SmallVector<Value>> emitCrossJoin(CrossJoinOp joinOp, ValueRange carried, RowSink sink);
 
+  /// What probing one join's table takes, worked out above the loops.
+  struct Probe {
+    const EquiJoin *join;
+
+    /// The table, and where the build input's fragments begin, which a
+    /// row id's fragment counts from.
+    Value table;
+    Value firstFragment;
+
+    /// The row's keys for the runtime to read, and the count it answers
+    /// through.
+    Value keyWords;
+    Value found;
+  };
+
+  void prepareProbes();
+
+  /// None where `filterOp` carries no join's condition.
+  const Probe *probeFor(FilterOp filterOp) const;
+
+  /// The pairs `probe`'s join makes, reached by key, keeping the contract
+  /// `emitCrossJoin` keeps.
+  FailureOr<SmallVector<Value>> emitHashJoin(const Probe &probe, ValueRange carried, RowSink sink);
+
+  /// Runs `sink` over the bucket `probeRow` lands in.
+  FailureOr<SmallVector<Value>> emitProbe(const Probe &probe, ArrayRef<FieldValue> probeRow,
+                                          ValueRange carried, RowSink sink);
+
+  /// The `at`th row id of a bucket, as the fragment and row it names.
+  std::pair<Value, Value> bucketRow(Value rowIds, Value at, Value firstFragment);
+  func::FuncOp bucketRowFunc();
+
   /// Runs `sink` over `row` where `filterOp`'s condition holds of it.
   FailureOr<SmallVector<Value>> emitFiltered(FilterOp filterOp, ArrayRef<FieldValue> row,
                                              ValueRange carried, RowSink sink);
@@ -252,7 +291,12 @@ private:
   Value inputRows_;
   DenseMap<Operation *, unsigned> scanInputs_;
 
+  /// The joins the unit pairs by key, found by the filter each one's
+  /// condition lives in.
+  SmallVector<EquiJoin> equiJoins_;
   Value joins_;
+  SmallVector<Probe> probes_;
+  DenseMap<Operation *, unsigned> filterProbes_;
 
   /// The rows of the driving input this call runs, which is the one
   /// place `start` and `stride` are read. Every other input is read
@@ -554,6 +598,135 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitCrossJoin(CrossJoinOp joinOp, Val
       });
 }
 
+//===----------------------------------------------------------------------===//
+// Pairing by key
+//===----------------------------------------------------------------------===//
+
+void UnitEmitter::prepareProbes() {
+  probes_.reserve(equiJoins_.size());
+
+  for (auto [index, join] : llvm::enumerate(equiJoins_)) {
+    Probe probe;
+    probe.join = &join;
+    probe.table = columns_.loadBufferPointer(joins_, context_.constantIndex(index));
+    probe.firstFragment = fragmentsOf(fragmentCounts_, scanInputs_.lookup(join.buildScan)).first;
+    probe.keyWords = keys_.buffer(join.probeFields.size());
+    probe.found = keys_.buffer(1);
+
+    filterProbes_[join.filterOp] = probes_.size();
+    probes_.push_back(probe);
+  }
+}
+
+const UnitEmitter::Probe *UnitEmitter::probeFor(FilterOp filterOp) const {
+  auto found = filterProbes_.find(filterOp);
+  return found == filterProbes_.end() ? nullptr : &probes_[found->second];
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
+                                                     ArrayRef<FieldValue> probeRow,
+                                                     ValueRange carried, RowSink sink) {
+  const EquiJoin &join = *probe.join;
+  Type i64 = builder_.getI64Type();
+  Type index = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+
+  // The keys as the runtime reads them, exactly as a group's are.
+  SmallVector<FieldValue> keyValues =
+      llvm::map_to_vector(join.probeFields, [&](unsigned field) { return probeRow[field]; });
+  Value keyNulls = keys_.pack(probe.keyWords, keyValues);
+
+  LLVM::LLVMFuncOp find =
+      context_.runtimeFunction("meld_join_rows", pointer, {pointer, pointer, i64, pointer});
+  Value rowIds = builder_
+                     .create<LLVM::CallOp>(
+                         loc_, find, ValueRange{probe.table, probe.keyWords, keyNulls, probe.found})
+                     .getResult();
+  Value found = builder_.create<arith::IndexCastOp>(
+      loc_, index, builder_.create<LLVM::LoadOp>(loc_, i64, probe.found));
+
+  // The one loop in place of the right's fragment loop and row loop: a
+  // bucket is a run of ids, each saying which fragment its row is in.
+  auto loop = builder_.create<scf::ForOp>(loc_, context_.constantIndex(0), found,
+                                          context_.constantIndex(1), carried);
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(loop.getBody());
+
+  auto [fragment, row] = bucketRow(rowIds, loop.getInductionVar(), probe.firstFragment);
+
+  Value table = columns_.loadBufferPointer(inputs_, fragment);
+  NamedTableOp buildScan = join.buildScan;
+  SmallVector<FieldValue> built;
+  for (auto [column, fieldType] : llvm::enumerate(buildScan.getResult().getType().getFieldTypes()))
+    built.push_back(columns_.loadField(table, column, fieldType, row));
+
+  FailureOr<SmallVector<Value>> advanced = sink(built, loop.getRegionIterArgs());
+  if (failed(advanced))
+    return failure();
+  context_.yieldState(*advanced);
+  return SmallVector<Value>(loop.getResults());
+}
+
+std::pair<Value, Value> UnitEmitter::bucketRow(Value rowIds, Value at, Value firstFragment) {
+  auto callOp =
+      builder_.create<func::CallOp>(loc_, bucketRowFunc(), ValueRange{rowIds, at, firstFragment});
+  return {callOp.getResult(0), callOp.getResult(1)};
+}
+
+// Resulting function signature:
+//     @meld_bucket_row(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> (index, index)
+func::FuncOp UnitEmitter::bucketRowFunc() {
+  Type i64 = builder_.getI64Type();
+  Type index = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return context_.emitOrLookupFunc(
+      bucketRowName, builder_.getFunctionType({pointer, index, index}, {index, index}),
+      [&](Block *entry) {
+        Value rowIds = entry->getArgument(0);
+        Value at = entry->getArgument(1);
+        Value firstFragment = entry->getArgument(2);
+
+        Value slot = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, rowIds,
+                                                  ValueRange{context_.asOffset(at)});
+        Value rowId = builder_.create<LLVM::LoadOp>(loc_, i64, slot);
+
+        // The fragment a table names is counted from the build input's
+        // first, so that one table serves every call whatever share of
+        // the driving table the call was given.
+        Value fragment = builder_.create<arith::AddIOp>(
+            loc_, firstFragment,
+            builder_.create<arith::IndexCastOp>(
+                loc_, index,
+                builder_.create<arith::ShRUIOp>(loc_, rowId,
+                                                context_.constantI64(meldJoinFragmentShift))));
+        Value row = builder_.create<arith::IndexCastOp>(
+            loc_, index,
+            builder_.create<arith::AndIOp>(loc_, rowId, context_.constantI64(meldJoinRowMask)));
+
+        builder_.create<func::ReturnOp>(loc_, ValueRange{fragment, row});
+      });
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitHashJoin(const Probe &probe, ValueRange carried,
+                                                        RowSink sink) {
+  CrossJoinOp joinOp = probe.join->joinOp;
+  FilterOp filterOp = probe.join->filterOp;
+  return emitRelation(
+      joinOp.getLeft(), carried,
+      [&](ArrayRef<FieldValue> leftRow, ValueRange carried) -> FailureOr<SmallVector<Value>> {
+        // Held rather than referred to: the probe's loop is written
+        // between here and the sink that reads it.
+        SmallVector<FieldValue> left(leftRow);
+        return emitProbe(probe, left, carried,
+                         [&](ArrayRef<FieldValue> rightRow,
+                             ValueRange carried) -> FailureOr<SmallVector<Value>> {
+                           SmallVector<FieldValue> pair = left;
+                           llvm::append_range(pair, rightRow);
+                           return emitFiltered(filterOp, pair, carried, sink);
+                         });
+      });
+}
+
 FailureOr<SmallVector<Value>> UnitEmitter::emitRelation(Value relation, ValueRange carried,
                                                         RowSink sink) {
   // A root's region takes no arguments, so every relation in it is some
@@ -577,12 +750,18 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitRelation(Value relation, ValueRan
           return sink(*projected, carried);
         });
 
-  if (auto filterOp = dyn_cast<FilterOp>(definingOp))
+  if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
+    // A filter whose condition pairs the rows below it is emitted with
+    // the pairing rather than as a stage above it.
+    if (const Probe *probe = probeFor(filterOp))
+      return emitHashJoin(*probe, carried, sink);
+
     return emitRelation(
         filterOp.getInput(), carried,
         [&](ArrayRef<FieldValue> row, ValueRange carried) -> FailureOr<SmallVector<Value>> {
           return emitFiltered(filterOp, row, carried, sink);
         });
+  }
 
   return definingOp->emitError() << "no lowering for this relational operation";
 }
@@ -621,6 +800,8 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   for (auto [input, scanOp] : llvm::enumerate(scans))
     scanInputs_[scanOp] = input;
 
+  equiJoins_ = equiJoinsOf(rootOp);
+
   FailureOr<Value> pipeline = pipelineOf(rootOp);
   if (failed(pipeline))
     return failure();
@@ -653,6 +834,9 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // them is one group of one table.
   if (aggregates_.grouped())
     groups_.prepare(outputTable_, outputFieldTypes_, statusPointer_);
+
+  // Above the fragments: nothing about a probe changes from row to row.
+  prepareProbes();
 
   Type index = builder_.getIndexType();
   auto [firstRow, rowStride] = threadRows(start, stride);
