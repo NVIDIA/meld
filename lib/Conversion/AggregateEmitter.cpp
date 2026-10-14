@@ -13,7 +13,6 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/ErrorHandling.h"
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -21,21 +20,6 @@ using namespace mlir::meld;
 namespace {
 
 constexpr StringLiteral foldPrefix = "meld_fold_";
-
-/// What a fold is called, which is the bare name the measure arrived under.
-StringRef aggregateKindName(AggregateKind kind) {
-  switch (kind) {
-  case AggregateKind::Sum:
-    return "sum";
-  case AggregateKind::Count:
-    return "count";
-  case AggregateKind::Min:
-    return "min";
-  case AggregateKind::Max:
-    return "max";
-  }
-  llvm_unreachable("an unhandled aggregate kind");
-}
 
 } // namespace
 
@@ -71,29 +55,34 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     StringRef key = functionOp.getName();
     StringRef name = key.take_front(key.find(':'));
 
-    std::optional<MeasureFold> fold = measureFoldOf(key);
-    if (!fold)
+    std::optional<MeasureFold> layout = measureFoldOf(key);
+    if (!layout)
       return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
 
     Type fieldType = measureOp.getResult().getType();
     Accumulator accumulator;
-    accumulator.kind = fold->kind;
+    accumulator.kind = layout->kind;
+    // An average folds as the sum of its values, with a count beside it.
+    accumulator.fold = aggregateFoldFor(layout->averages ? "sum" : name);
     accumulator.payload = context_.payloadType(fieldType);
     accumulator.hasArgument = !measureOp.getArguments().empty();
+
+    if (!accumulator.fold)
+      return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
 
     if (measureOp.getInvocation() == AggregateInvocation::Distinct)
       return measureOp.emitError() << "no lowering for a distinct aggregate yet";
 
-    if (accumulator.kind != AggregateKind::Count && !accumulator.hasArgument)
+    if (accumulator.foldsValue() && !accumulator.hasArgument)
       return measureOp.emitError() << "'" << name << "' has nothing to aggregate";
 
-    if (accumulator.kind != AggregateKind::Count &&
+    if (accumulator.foldsValue() &&
         context_.payloadType(measureOp.getArguments().front().getType()) != accumulator.payload)
       return measureOp.emitError()
              << "no lowering for '" << name << "' answering in a type other than its argument's";
 
     // Counting rows is the only aggregation that doesn't require numeric values.
-    if (accumulator.kind != AggregateKind::Count) {
+    if (accumulator.foldsValue()) {
       Type argumentType = valueTypeOf(measureOp.getArguments().front().getType());
       if (isa<DictStringType>(argumentType))
         return measureOp.emitError()
@@ -106,7 +95,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     // the widening comes before it and the checks above, which are about
     // what the plan asked for, come before the widening.
     Type columnType = fieldType;
-    if (fold->averages) {
+    if (layout->averages) {
       std::optional<Type> sumType = averageSumType(fieldType);
       if (!sumType)
         return measureOp.emitError() << "no lowering for an average of " << fieldType;
@@ -149,7 +138,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
     Value argument = accumulator.hasArgument ? measureOp.getArguments().front() : Value();
     addColumn(accumulator, columnType, argument);
-    if (!fold->averages)
+    if (!layout->averages)
       continue;
 
     // An average is the sum just added and a count of the values that
@@ -158,6 +147,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     // about their being a pair.
     Accumulator counted;
     counted.kind = AggregateKind::Count;
+    counted.fold = aggregateFoldFor("count");
     counted.payload = builder_.getI64Type();
     counted.hasArgument = true;
     addColumn(counted, counted.payload, argument);
@@ -186,22 +176,7 @@ SmallVector<Value> AggregateEmitter::initialAccumulators() {
 }
 
 Value AggregateEmitter::identityOf(const Accumulator &accumulator) {
-  Type payload = accumulator.payload;
-  bool wantLeast = accumulator.kind == AggregateKind::Min;
-
-  if (auto floatType = dyn_cast<FloatType>(payload)) {
-    if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
-      return context_.zeroOf(payload);
-    return context_.constantOf(builder_.getFloatAttr(
-        floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast)));
-  }
-
-  auto intType = cast<IntegerType>(payload);
-  if (accumulator.kind != AggregateKind::Min && accumulator.kind != AggregateKind::Max)
-    return context_.zeroOf(payload);
-  APInt far = wantLeast ? APInt::getSignedMaxValue(intType.getWidth())
-                        : APInt::getSignedMinValue(intType.getWidth());
-  return context_.constantOf(builder_.getIntegerAttr(intType, far));
+  return accumulator.fold->identity(context_, accumulator.payload);
 }
 
 Value AggregateEmitter::measureCounts(const Accumulator &accumulator, FieldValue value) {
@@ -241,7 +216,7 @@ SmallVector<Value> AggregateEmitter::foldAccumulator(const Accumulator &accumula
     arguments.push_back(state[1]);
   // A count has no value of its own to fold. It counts the rows it counts,
   // and whether this is one of them is the whole of what it needs.
-  if (accumulator.kind != AggregateKind::Count)
+  if (accumulator.foldsValue())
     arguments.push_back(value.payload);
   arguments.push_back(measureCounts(accumulator, value));
 
@@ -262,7 +237,7 @@ func::FuncOp AggregateEmitter::foldAccumulatorFunc(const Accumulator &accumulato
   bool tracksSeen = accumulator.tracksSeen();
 
   std::string name = foldPrefix.str();
-  name += aggregateKindName(accumulator.kind);
+  name += accumulator.fold->name();
   name += "_";
   llvm::raw_string_ostream(name) << payload;
 
@@ -287,31 +262,7 @@ func::FuncOp AggregateEmitter::foldAccumulatorFunc(const Accumulator &accumulato
         Value value = tracksSeen ? entry->getArgument(2) : Value();
         Value counts = entry->getArguments().back();
 
-        Value candidate;
-        switch (accumulator.kind) {
-        case AggregateKind::Sum:
-          candidate = isa<FloatType>(payload)
-                          ? builder_.create<arith::AddFOp>(loc_, running, value).getResult()
-                          : builder_.create<arith::AddIOp>(loc_, running, value).getResult();
-          break;
-        case AggregateKind::Count:
-          candidate = builder_.create<arith::AddIOp>(loc_, running, context_.oneOf(payload));
-          break;
-        case AggregateKind::Min:
-        case AggregateKind::Max: {
-          bool wantMin = accumulator.kind == AggregateKind::Min;
-          Value against =
-              isa<FloatType>(payload)
-                  ? (wantMin ? builder_.create<arith::MinimumFOp>(loc_, running, value).getResult()
-                             : builder_.create<arith::MaximumFOp>(loc_, running, value).getResult())
-                  : (wantMin ? builder_.create<arith::MinSIOp>(loc_, running, value).getResult()
-                             : builder_.create<arith::MaxSIOp>(loc_, running, value).getResult());
-          // The first value seen is the answer so far; there is nothing to compare
-          // it against, and zero would be the wrong thing to compare it against.
-          candidate = builder_.create<arith::SelectOp>(loc_, seen, against, value);
-          break;
-        }
-        }
+        Value candidate = accumulator.fold->emitFold(context_, running, value, seen);
 
         SmallVector<Value> updated{
             builder_.create<arith::SelectOp>(loc_, counts, candidate, running)};
@@ -361,7 +312,7 @@ FailureOr<SmallVector<FieldValue>> AggregateEmitter::measureArguments(ArrayRef<F
 FieldValue AggregateEmitter::widenToColumn(const Accumulator &accumulator, FieldValue value) {
   // A count folds no value of its own, so it has none to widen: all it
   // asks of its argument is whether the row was NULL.
-  if (accumulator.kind == AggregateKind::Count || value.payload.getType() == accumulator.payload)
+  if (!accumulator.foldsValue() || value.payload.getType() == accumulator.payload)
     return value;
 
   // Widening and nothing else: an average is the only measure whose

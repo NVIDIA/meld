@@ -18,6 +18,7 @@
 #ifndef MELD_LIB_CONVERSION_AGGREGATEEMITTER_H
 #define MELD_LIB_CONVERSION_AGGREGATEEMITTER_H
 
+#include "AggregateFold.h"
 #include "EmitContext.h"
 #include "RowExpressionEmitter.h"
 
@@ -40,6 +41,8 @@ namespace mlir::meld {
 /// that happens to be zero. COUNT of nothing is zero, so it carries no flag.
 struct Accumulator {
   AggregateKind kind;
+  /// What the running value does with a row.
+  const AggregateFold *fold = nullptr;
   /// The type the running value is held in, which is the measure's own
   /// result type: Substrait's `sum:fp64` answers in fp64. An average is
   /// the exception, holding its sum in the wider type the sum needs.
@@ -48,7 +51,8 @@ struct Accumulator {
   /// counts rows.
   bool hasArgument = true;
 
-  bool tracksSeen() const { return kind != AggregateKind::Count; }
+  bool foldsValue() const { return fold->foldsValue(); }
+  bool tracksSeen() const { return fold->tracksSeen(); }
 };
 
 /// Emits the folds a plan's measures ask for, and holds what it reads of
