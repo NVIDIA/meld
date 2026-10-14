@@ -719,7 +719,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
             // should do.
             std::unique_ptr<cudf::column> mask =
                 cudf::compute_column(current->view(), *condition->front());
-            current = cudf::apply_boolean_mask(current->view(), mask->view());
+            current = cudf::apply_retention_mask(current->view(), mask->view());
             continue;
           }
 
