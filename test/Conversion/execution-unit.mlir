@@ -31,7 +31,12 @@
 // CHECK-SAME: %[[IN:[^:]*]]: !llvm.ptr, %[[IN_ROWS:[^:]*]]: !llvm.ptr,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr,
 // CHECK-SAME: %[[OUT:[^:]*]]: !llvm.ptr, %[[WRITTEN:[^:]*]]: !llvm.ptr,
+// CHECK-SAME: %[[ROOM:[^:]*]]: i64,
 // CHECK-SAME: %{{[^:]*}}: !llvm.ptr)
+
+// The room is read once, above everything: it does not change from row to
+// row, and every row is tested against it.
+// CHECK-DAG: %[[CAPACITY:.*]] = arith.index_cast %[[ROOM]] : i64 to index
 
 // Which rows a thread runs is the same question in every fragment, so it is
 // answered once, above the loop that walks them.
@@ -67,10 +72,14 @@
 
 // CHECK: %[[VALUE:.*]] = func.call @meld_load_payload_i64(%[[COLUMNS]], %{{.*}}, %[[ROW]])
 
-// Nothing filters, so the row is stored where the loop says, with no
-// condition around it.
-// CHECK-NOT: scf.if
+// Nothing filters, so the row is stored where the loop says — but only if
+// the buffers run that far. The position is carried on either way, so what
+// the loops add up to is every row there was and not every row that fitted,
+// which is what the runtime reads to size a second attempt.
+// CHECK: %[[WITHIN:.*]] = arith.cmpi ult, %[[POS]], %[[CAPACITY]]
+// CHECK: scf.if %[[WITHIN]] {
 // CHECK: func.call @meld_store_field_i64(%[[OUT]], %{{.*}}, %[[POS]], %[[VALUE]])
+// CHECK: }
 // CHECK: %[[NEXT:.*]] = arith.addi %[[POS]], %{{.*}}
 // CHECK: scf.yield %[[NEXT]]
 

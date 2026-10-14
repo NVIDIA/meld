@@ -583,7 +583,8 @@ struct KernelAnswer {
 /// `outputs` and reading its literals from `literals`.
 arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &inputs,
                                    const DeviceJoinTables &joins, const DeviceTable &outputs,
-                                   GpuLaunchShape shape, ArrayRef<uint8_t> literals) {
+                                   int64_t outputCapacity, GpuLaunchShape shape,
+                                   ArrayRef<uint8_t> literals) {
   // The output table is an array of pointers, and a unit reads it the same
   // way it reads anything else, so it has to be on the device too. The
   // input side is already there: its arrays were built as the fragments
@@ -622,6 +623,7 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
                        &joinTablePointer,
                        &outputTablePointer,
                        &writtenRowsPointer,
+                       &outputCapacity,
                        &statusPointer};
 
   MELD_CUDA_RETURN_NOT_OK(cuLaunchKernel(function, shape.gridSize, 1, 1, shape.blockSize, 1, 1,
@@ -1005,16 +1007,18 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
   MELD_CUDA_RETURN_NOT_OK(cuModuleGetFunction(&function, card.module, kernel.str().c_str()),
                           "find a compiled unit");
 
-  ARROW_ASSIGN_OR_RAISE(KernelAnswer answer, launch(function, state->inputs, state->joins,
-                                                    state->outputs.device, shape, literals));
+  ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
+                        launch(function, state->inputs, state->joins, state->outputs.device,
+                               state->capacity, shape, literals));
   int64_t written = answer.written;
-  if (!state->groups.groups() && written > state->capacity)
-    return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
-                                         state->capacity);
 
-  // Asked before the copy back, so a discarded launch does not pay for it.
   if (answer.status != meldStatusOk)
-    return LaunchAnswer{answer.status};
+    return LaunchAnswer{LaunchIncomplete{answer.status}};
+
+  // The lanes went on claiming rows they had nowhere to put, so what they
+  // claimed is the room to run the launch over instead of this.
+  if (!state->groups.groups() && written > state->capacity)
+    return LaunchAnswer{LaunchIncomplete{meldStatusOutputFull, written}};
 
   // A unit that groups says nothing about how many rows it wrote, and
   // where they are is what the claims answer once they are back here, so

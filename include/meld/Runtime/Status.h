@@ -23,6 +23,7 @@ enum : MeldStatus {
   /// NB: Has to be zero, the word is handed to a launch cleared.
   meldStatusOk = 0,
   meldStatusGroupTableFull = 1,
+  meldStatusOutputFull = 2,
 };
 
 #endif // MELD_RUNTIME_STATUS_H

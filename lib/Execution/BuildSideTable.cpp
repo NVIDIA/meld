@@ -92,5 +92,7 @@ BuildSideTable::buildOver(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragment
 
   built.table = MeldJoinTable{built.offsets.data(), built.ids.data(), buckets, keyCount};
   built.most = layout.mostInABucket;
+  built.total = layout.rows;
+  built.filled = layout.filledBuckets;
   return built;
 }

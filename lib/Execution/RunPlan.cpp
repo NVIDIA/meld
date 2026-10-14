@@ -217,8 +217,14 @@ struct CompiledUnit {
   SmallVector<const MeldJoinTable *> joins;
 
   /// How many rows of each input a row above it reaches, negative where
-  /// it reaches them all.
+  /// it reaches them all. A join's fullest bucket, which no data has to
+  /// come near, so this bounds an answer rather than sizing one.
   SmallVector<int64_t> reach;
+
+  /// The same, of the bucket a probing row meets on average: what the
+  /// room for an answer is guessed from, `reach` being what it may grow
+  /// to. Negative in the same places.
+  SmallVector<int64_t> likelyReach;
 };
 
 /// The room one launch's output buffers are given: enough rows for
@@ -266,13 +272,22 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
   if (unit.aggregation.aggregates)
     return std::max<int64_t>(std::min(lanes, launch.drivingRows()), 1);
 
-  // A unit that passes its rows on writes one per pair, so here the
-  // pairs are the buffer and not a bound on it. Where there are more of
-  // them than a count holds there is no buffer to allocate and nothing
-  // to do but say so — which is the launch refused before anything is
-  // written rather than after.
-  ARROW_ASSIGN_OR_RAISE(int64_t pairs, launch.pairedRows(unit.reach));
-  return std::max<int64_t>(pairs, 1);
+  // A unit that passes its rows on writes one per pair, and how many
+  // pairs there are is a question about the data rather than about its
+  // shape: it is every probing row's own bucket added up, which nothing
+  // here has read. So this is a guess — the bucket a probing row meets
+  // on average — and a launch that outgrows it reports exactly how far,
+  // which is what `runOverRoomEnough` then gives it.
+  //
+  // Sizing for `reach` instead would be sizing for a launch whose every
+  // probing row carried the one hottest key of the build side. It is
+  // what the pairs can be no more than, so it is where the growing
+  // stops, but one skewed key in a table would otherwise charge every
+  // query against it for a pairing none of them performs.
+  ARROW_ASSIGN_OR_RAISE(int64_t guess, launch.pairedRows(unit.likelyReach));
+  if (arrow::Result<int64_t> most = launch.pairedRows(unit.reach); most.ok())
+    guess = std::min(guess, *most);
+  return std::max<int64_t>(guess, 1);
 }
 
 /// Runs one launch over room enough for what it turns out to hold, and
@@ -281,8 +296,16 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 ///
 /// The one place a reported code is read, and so the one place the policy
 /// for one lives: a group table outgrown is run again over twice the
-/// slots, up to the table that cannot be outgrown, and anything else ends
-/// the query.
+/// slots, up to the table that cannot be outgrown; output buffers
+/// outgrown are run again over exactly as many rows as the launch turned
+/// out to want; and anything else ends the query.
+///
+/// The two are told apart by what a full one can say about itself. A
+/// table that ran out of slots cannot say how many groups it would have
+/// held — it could not put them anywhere to count them — so the slots
+/// double until they fit. A unit that ran out of rows counted every row
+/// it could not write, so there is nothing to search for: the attempt
+/// after the first is the last.
 template <typename Attempt>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Attempt attempt) {
@@ -292,13 +315,23 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
     ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered,
                           attempt(capacity, groupProbeLimit(capacity, mostSlots)));
 
-    const MeldStatus *code = std::get_if<MeldStatus>(&answered);
-    if (!code)
+    const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
+    if (!stopped)
       return std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answered));
-    if (*code != meldStatusGroupTableFull)
-      return arrow::Status::ExecutionError("a compiled unit reported status ", *code);
 
-    // Checked rather than relied upon: the alternative is looping for ever.
+    // Both widenings are checked rather than relied upon: room that does
+    // not grow loops for ever.
+    if (stopped->status == meldStatusOutputFull) {
+      if (stopped->roomNeeded <= capacity)
+        return arrow::Status::ExecutionError("a compiled unit asked for room for ",
+                                             stopped->roomNeeded, " rows, which it already had");
+      capacity = stopped->roomNeeded;
+      continue;
+    }
+
+    if (stopped->status != meldStatusGroupTableFull)
+      return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
+
     int64_t wider = nextGroupTableCapacity(capacity, mostSlots);
     if (wider <= capacity)
       return arrow::Status::ExecutionError("a group table of ", capacity,
@@ -762,9 +795,13 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       if (!table.ok())
         return emitError(loc) << "could not build a join's table: " << table.status().message();
 
-      // A bucket of this table, not the input, is what sizes the answer.
+      // A bucket of this table, not the input, is what sizes the answer:
+      // the average one to start it at and the fullest one to grow it no
+      // further than.
       unit->reach.resize(std::max<size_t>(unit->reach.size(), side.input + 1), -1);
       unit->reach[side.input] = table->mostInABucket();
+      unit->likelyReach.resize(std::max<size_t>(unit->likelyReach.size(), side.input + 1), -1);
+      unit->likelyReach[side.input] = table->rowsInAFilledBucket();
 
       built.push_back(std::move(*table));
     }

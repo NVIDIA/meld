@@ -58,6 +58,11 @@ public:
   /// The most rows any one bucket holds.
   int64_t mostInABucket() const { return most; }
 
+  /// The rows a bucket that holds anything holds on average, rounded up.
+  /// One where there is nothing to probe, a bucket found empty still
+  /// being a bucket a probing row met.
+  int64_t rowsInAFilledBucket() const { return filled > 0 ? (total + filled - 1) / filled : 1; }
+
   /// For a card, which needs its own copy of each.
   ArrayRef<int64_t> bucketOffsets() const { return offsets; }
   ArrayRef<int64_t> rowIds() const { return ids; }
@@ -69,6 +74,8 @@ private:
 
   MeldJoinTable table{};
   int64_t most = 0;
+  int64_t total = 0;
+  int64_t filled = 0;
 };
 
 } // namespace mlir::meld

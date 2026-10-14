@@ -206,7 +206,8 @@ private:
   Value laneHasRows();
   func::FuncOp laneHasRowsFunc();
 
-  /// The index of the output row this thread may write, and a claim on it.
+  /// The index of the output row this thread claimed, which is not always
+  /// a row there is room for: see `emitAnswer`.
   ///
   /// One CPU thread owns its output buffer, so the loop carries where the
   /// next row goes and this is not used. On a GPU every lane writes to the
@@ -307,6 +308,10 @@ private:
   Value outputTable_;
   Value outputRowsPointer_;
   Value statusPointer_;
+
+  /// The rows the output buffers hold, which is not the rows the unit
+  /// goes on to count: see `emitAnswer`.
+  Value outputCapacity_;
   SmallVector<Type> outputFieldTypes_;
 
   /// Null unless the root aggregates, in which case the loops carry
@@ -492,8 +497,18 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitAnswer(ArrayRef<FieldValue> row,
   // CPU it is what they carry, and carrying the next one on is how a kept
   // row is told from a dropped one.
   Value outputRow = context_.onGpu() ? claimOutputRow() : carried.front();
-  for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
-    columns_.storeField(outputTable_, column, fieldType, outputRow, row[column]);
+
+  // Count even if there's no room for the row.
+  Value within =
+      builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ult, outputRow, outputCapacity_);
+  auto ifOp = builder_.create<scf::IfOp>(loc_, within);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
+      columns_.storeField(outputTable_, column, fieldType, outputRow, row[column]);
+  }
+
   if (context_.onGpu())
     return SmallVector<Value>{};
   return SmallVector<Value>{
@@ -826,7 +841,9 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   joins_ = arguments[6];
   outputTable_ = arguments[7];
   outputRowsPointer_ = arguments[8];
-  statusPointer_ = arguments[9];
+  outputCapacity_ =
+      builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), arguments[9]);
+  statusPointer_ = arguments[10];
 
   // A grouped aggregation keeps its running totals in a table it builds in
   // the output buffers, which has to be laid out before any row claims a
@@ -955,7 +972,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
   Type i64 = builder.getI64Type();
   Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
   FunctionType signature = builder.getFunctionType(
-      {i64, i64, pointer, pointer, pointer, pointer, pointer, pointer, pointer, pointer}, {});
+      {i64, i64, pointer, pointer, pointer, pointer, pointer, pointer, pointer, i64, pointer}, {});
 
   SmallVector<Attribute> unitLiterals;
 

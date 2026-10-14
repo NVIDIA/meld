@@ -99,6 +99,8 @@ JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t bucket
     int64_t held = offsets[bucket + 1] - offsets[bucket];
     if (held > layout.mostInABucket)
       layout.mostInABucket = held;
+    if (held > 0)
+      ++layout.filledBuckets;
   }
   return layout;
 }

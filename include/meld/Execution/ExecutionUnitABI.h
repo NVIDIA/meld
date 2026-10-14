@@ -31,7 +31,8 @@ namespace mlir::meld {
 ///     void unit(int64_t start, int64_t stride, const int64_t *fragmentCounts,
 ///               const void *literals,
 ///               void **inputs, const int64_t *inputRows, const void *const *joins,
-///               void **outputs, int64_t *outputRows, MeldStatus *status);
+///               void **outputs, int64_t *outputRows, int64_t outputCapacity,
+///               MeldStatus *status);
 ///
 /// and runs, in every one of the fragments of its first input, the rows
 /// `start`, `start + stride`, ... below that fragment's row count.
@@ -76,10 +77,12 @@ namespace mlir::meld {
 /// every generated load pay for one.
 ///
 /// A unit writes its rows from index zero of each output buffer and stores
-/// how many it wrote through `outputRows`. Output buffers hold room for
-/// every pairing of a row of each input, which is what a unit produces
-/// when nothing filters — the rows of the one input there usually is — and
-/// they arrive zeroed so that a bitmap only ever has bits set into it.
+/// how many it wrote through `outputRows`. The buffers arrive zeroed, so
+/// that a bitmap only ever has bits set into it.
+///
+/// `outputCapacity` is how many rows those buffers hold, and a unit writes
+/// no row past it. It counts every row it would have written regardless, so
+/// a retry can use the correct capacity.
 ///
 /// A unit that groups is given room for a hash table instead, which is
 /// what `initialGroupTableCapacity` below is about.
@@ -218,7 +221,7 @@ struct GroupShape {
 using ExecutionUnitFn = void (*)(int64_t start, int64_t stride, const int64_t *fragmentCounts,
                                  const void *literals, void **inputs, const int64_t *inputRows,
                                  const void *const *joins, void **outputs, int64_t *outputRows,
-                                 MeldStatus *status);
+                                 int64_t outputCapacity, MeldStatus *status);
 
 /// The name the lowering gives the function it generates for a root.
 inline constexpr const char *executionUnitPrefix = "meld_unit_";

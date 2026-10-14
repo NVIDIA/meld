@@ -129,11 +129,23 @@ struct JoinTableLayout {
   /// The most ids any one bucket holds, which is the most candidates a
   /// probe can come back with.
   ///
-  /// It is what the room for a join's answer is worked out from. A
-  /// pairing writes at most this many rows per probing row — rather than
-  /// the whole of the build side per probing row, which is what a cross
-  /// join costs and what sizing an equi join as one would charge it for.
+  /// It is what a join's answer can be no larger than. A pairing writes
+  /// at most this many rows per probing row — rather than the whole of
+  /// the build side per probing row, which is what a cross join costs and
+  /// what sizing an equi join as one would charge it for.
+  ///
+  /// Only ever reached by a launch whose every probing row carries the
+  /// one hottest key, so it is the ceiling to grow the answer towards and
+  /// not the room to start it at. `rows / filledBuckets` is that.
   int64_t mostInABucket = 0;
+
+  /// How many buckets hold anything.
+  ///
+  /// At the bucket counts `joinTableBuckets` gives, two keys rarely share
+  /// a bucket, so this is as good as the distinct keys there were — and
+  /// `rows` over it is what a probing row that matches at all meets on
+  /// average, which is what the room for an answer is guessed from.
+  int64_t filledBuckets = 0;
 };
 
 /// Sorts the rows of `fragments` into `buckets` buckets by their keys,

@@ -195,13 +195,15 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
   state->status = meldStatusOk;
   code(/*start=*/0, /*stride=*/1, state->fragmentCounts.data(), literals.data(),
        state->inputPointers.data(), state->inputRows.data(), state->joinPointers.data(),
-       state->outputPointers.data(), &written, &state->status);
-  if (!state->groups.groups() && written > state->capacity)
-    return arrow::Status::ExecutionError("a compiled unit wrote ", written, " rows into room for ",
-                                         state->capacity);
+       state->outputPointers.data(), &written, state->capacity, &state->status);
 
   if (state->status != meldStatusOk)
-    return LaunchAnswer{state->status};
+    return LaunchAnswer{LaunchIncomplete{state->status}};
+
+  // The unit went on counting the rows it had nowhere to put, so what it
+  // counted is the room to run it over instead of this.
+  if (!state->groups.groups() && written > state->capacity)
+    return LaunchAnswer{LaunchIncomplete{meldStatusOutputFull, written}};
 
   // A table is sparse by construction and the rows a launch answers with
   // have to be next to each other, so the groups are squeezed down to the
