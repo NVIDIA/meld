@@ -1,5 +1,6 @@
 add_mlir_library(MLIRMeldConversion
   AggregateEmitter.cpp
+  AggregateFold.cpp
   ColumnAccess.cpp
   EmitContext.cpp
   GroupEmitter.cpp
