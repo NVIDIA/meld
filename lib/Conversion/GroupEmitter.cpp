@@ -130,30 +130,13 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
 // Folds every lane may be in at once
 //===----------------------------------------------------------------------===//
 
-LLVM::AtomicBinOp GroupEmitter::atomicFold(const Accumulator &accumulator) {
-  bool isFloat = isa<FloatType>(accumulator.payload);
-  switch (accumulator.kind) {
-  case AggregateKind::Count:
-    return LLVM::AtomicBinOp::add;
-  case AggregateKind::Sum:
-    return isFloat ? LLVM::AtomicBinOp::fadd : LLVM::AtomicBinOp::add;
-  case AggregateKind::Min:
-    // NB: Use the NaN-propagating minimum for floating point numbers.
-    return isFloat ? LLVM::AtomicBinOp::fminimum : LLVM::AtomicBinOp::min;
-  case AggregateKind::Max:
-    return isFloat ? LLVM::AtomicBinOp::fmaximum : LLVM::AtomicBinOp::max;
-  }
-  llvm_unreachable("an unhandled aggregate kind");
-}
-
 void GroupEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned column, Value slot,
                                        FieldValue value) {
   // A count is the one measure with no value of its own to fold. What it
   // folds is one, at every row it counts, which the fold then treats as
   // any other contribution.
-  Value contribution = accumulator.kind == AggregateKind::Count
-                           ? context_.oneOf(accumulator.payload)
-                           : value.payload;
+  Value contribution =
+      accumulator.foldsValue() ? value.payload : context_.oneOf(accumulator.payload);
   bool nullable = isa<NullableType>(outputFieldTypes_[column]);
   builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
                                 ValueRange{outputTable_, context_.constantIndex(column), slot,
@@ -173,7 +156,7 @@ void GroupEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned 
 // both add into an i64 from zero, so both are @meld_fold_group_add_i64.
 func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable) {
   Type payload = accumulator.payload;
-  LLVM::AtomicBinOp operation = atomicFold(accumulator);
+  LLVM::AtomicBinOp operation = *accumulator.fold->atomicFold(payload);
 
   std::string name = foldGroupPrefix.str() + LLVM::stringifyAtomicBinOp(operation).str() + "_";
   if (nullable)

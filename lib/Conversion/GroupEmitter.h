@@ -51,9 +51,6 @@ public:
   LogicalResult emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row);
 
 private:
-  /// The atomic this accumulator folds with.
-  LLVM::AtomicBinOp atomicFold(const Accumulator &accumulator);
-
   /// Folds `value` into the measure the group at `slot` keeps in column
   /// `column`, while every other lane of the launch may be folding into
   /// the same slot at the same instant.

@@ -40,7 +40,6 @@ namespace mlir::meld {
 /// NULL rather than zero, and the flag is how that is told apart from a sum
 /// that happens to be zero. COUNT of nothing is zero, so it carries no flag.
 struct Accumulator {
-  AggregateKind kind;
   /// What the running value does with a row.
   const AggregateFold *fold = nullptr;
   /// The type the running value is held in, which is the measure's own

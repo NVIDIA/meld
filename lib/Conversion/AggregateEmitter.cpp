@@ -61,7 +61,6 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
     Type fieldType = measureOp.getResult().getType();
     Accumulator accumulator;
-    accumulator.kind = layout->kind;
     // An average folds as the sum of its values, with a count beside it.
     accumulator.fold = aggregateFoldFor(layout->averages ? "sum" : name);
     accumulator.payload = context_.payloadType(fieldType);
@@ -136,6 +135,10 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
                                    << "' answering in fewer than 32 bits";
 
+    if (grouped() && context_.onGpu() && !accumulator.fold->atomicFold(accumulator.payload))
+      return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
+                                   << "', which does not fold with a single atomic";
+
     Value argument = accumulator.hasArgument ? measureOp.getArguments().front() : Value();
     addColumn(accumulator, columnType, argument);
     if (!layout->averages)
@@ -146,7 +149,6 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     // call is in. The unit folds the two side by side and says nothing
     // about their being a pair.
     Accumulator counted;
-    counted.kind = AggregateKind::Count;
     counted.fold = aggregateFoldFor("count");
     counted.payload = builder_.getI64Type();
     counted.hasArgument = true;
