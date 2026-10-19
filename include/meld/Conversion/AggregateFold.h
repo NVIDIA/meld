@@ -72,6 +72,8 @@ public:
   virtual std::optional<LLVM::AtomicBinOp> atomicFold(Type payload) const = 0;
 };
 
+void registerAggregateFold(const AggregateFold *fold);
+
 /// The fold the bare Substrait function name `name` asks for, or null
 /// where no aggregate answers to it.
 const AggregateFold *aggregateFoldFor(StringRef name);

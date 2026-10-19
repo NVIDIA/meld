@@ -8,6 +8,8 @@
 
 #include "meld/Execution/AggregateCombine.h"
 
+#include "llvm/ADT/StringMap.h"
+
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -49,17 +51,32 @@ private:
   StringRef name_;
 };
 
+/// The aggregates there are, by name, never torn down because what is
+/// registered from outside may outlive a static of this library.
+llvm::StringMap<const AggregateCombine *> &registry() {
+  static auto *combines = [] {
+    static const NamedCombine<AddFold> sum("sum");
+    static const NamedCombine<AddFold> count("count");
+    static const NamedCombine<ExtremeFold<true>> least("min");
+    static const NamedCombine<ExtremeFold<false>> greatest("max");
+    const AggregateCombine *const builtIn[] = {&sum, &count, &least, &greatest};
+
+    auto *registered = new llvm::StringMap<const AggregateCombine *>;
+    for (const AggregateCombine *combining : builtIn)
+      registered->insert({combining->name(), combining});
+    return registered;
+  }();
+  return *combines;
+}
+
 } // namespace
 
-const AggregateCombine *mlir::meld::aggregateCombineFor(StringRef name) {
-  static const NamedCombine<AddFold> sum("sum");
-  static const NamedCombine<AddFold> count("count");
-  static const NamedCombine<ExtremeFold<true>> least("min");
-  static const NamedCombine<ExtremeFold<false>> greatest("max");
-  static const AggregateCombine *const combines[] = {&sum, &count, &least, &greatest};
+void mlir::meld::registerAggregateCombine(const AggregateCombine *combining) {
+  registry()[combining->name()] = combining;
+}
 
-  for (const AggregateCombine *combine : combines)
-    if (combine->name() == name)
-      return combine;
-  return nullptr;
+const AggregateCombine *mlir::meld::aggregateCombineFor(StringRef name) {
+  llvm::StringMap<const AggregateCombine *> &combines = registry();
+  auto found = combines.find(name);
+  return found == combines.end() ? nullptr : found->second;
 }

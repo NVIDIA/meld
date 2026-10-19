@@ -49,6 +49,8 @@ public:
   double combine(double running, double value) const final { return Fold{}(running, value); }
 };
 
+void registerAggregateCombine(const AggregateCombine *combining);
+
 /// The combining the bare Substrait function name `name` asks for, or
 /// null where no aggregate answers to it.
 const AggregateCombine *aggregateCombineFor(StringRef name);

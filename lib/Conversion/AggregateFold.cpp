@@ -10,6 +10,8 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
+#include "llvm/ADT/StringMap.h"
+
 using namespace mlir;
 using namespace mlir::meld;
 
@@ -104,17 +106,32 @@ private:
   bool wantLeast_;
 };
 
+/// The aggregates there are, by name, never torn down because what is
+/// registered from outside may outlive a static of this library.
+llvm::StringMap<const AggregateFold *> &registry() {
+  static auto *folds = [] {
+    static const SumFold sum;
+    static const CountFold count;
+    static const ExtremeFold least(/*wantLeast=*/true);
+    static const ExtremeFold greatest(/*wantLeast=*/false);
+    const AggregateFold *const builtIn[] = {&sum, &count, &least, &greatest};
+
+    auto *registered = new llvm::StringMap<const AggregateFold *>;
+    for (const AggregateFold *fold : builtIn)
+      registered->insert({fold->name(), fold});
+    return registered;
+  }();
+  return *folds;
+}
+
 } // namespace
 
-const AggregateFold *mlir::meld::aggregateFoldFor(StringRef name) {
-  static const SumFold sum;
-  static const CountFold count;
-  static const ExtremeFold least(/*wantLeast=*/true);
-  static const ExtremeFold greatest(/*wantLeast=*/false);
-  static const AggregateFold *const folds[] = {&sum, &count, &least, &greatest};
+void mlir::meld::registerAggregateFold(const AggregateFold *fold) {
+  registry()[fold->name()] = fold;
+}
 
-  for (const AggregateFold *fold : folds)
-    if (fold->name() == name)
-      return fold;
-  return nullptr;
+const AggregateFold *mlir::meld::aggregateFoldFor(StringRef name) {
+  llvm::StringMap<const AggregateFold *> &folds = registry();
+  auto found = folds.find(name);
+  return found == folds.end() ? nullptr : found->second;
 }
