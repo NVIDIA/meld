@@ -229,7 +229,6 @@ struct CompiledUnit {
   SmallVector<int64_t> likelyReach;
 };
 
-/// The room one launch's output buffers are given: enough rows for
 /// The slots a launch's group table is never grown past: twice its pairs,
 /// or the largest table there is where the pairs are more than a count of
 /// rows holds.
@@ -245,8 +244,8 @@ int64_t groupTableCeiling(const Launch &launch, ArrayRef<int64_t> reach = {}) {
 
 /// The room one launch's output buffers are given: enough rows for
 /// whatever a unit may write there, running `launch` over `lanes` lanes.
-/// Not for a unit that groups, whose buffers are a hash table and whose
-/// room is its slots.
+/// Not for a unit that groups, whose buffers are a table and whose room
+/// is its slots.
 ///
 /// A lane that aggregates leaves one row and a lane with no rows leaves
 /// none, so there are as many rows as the smaller of the lanes and the
