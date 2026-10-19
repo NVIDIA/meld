@@ -17,14 +17,11 @@
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
 
-#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
-#include <type_traits>
 #include <vector>
 
 using namespace mlir;
@@ -211,22 +208,11 @@ arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, uns
 }
 
 /// Folds one column of the running totals the calls left behind into the
-/// value each group answers with. Propagates NaN and negative zero.
-template <typename CType> CType compareNanPropagating(CType running, CType value, bool isMin) {
-  if constexpr (std::is_floating_point_v<CType>) {
-    if (std::isnan(running) || std::isnan(value))
-      return std::numeric_limits<CType>::quiet_NaN();
-    if (running == 0 && value == 0)
-      return std::signbit(running) == isMin ? running : value;
-  }
-  bool below = value < running;
-  return below == isMin ? value : running;
-}
-
+/// value each group answers with.
 template <typename ArrowType>
 arrow::Result<std::shared_ptr<arrow::Array>>
 combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
-              AggregateKind kind, const arrow::Field &field, const Groups &groups) {
+              const AggregateCombine &combining, const arrow::Field &field, const Groups &groups) {
   using CType = typename ArrowType::c_type;
 
   std::vector<CType> running(groups.count, CType{});
@@ -250,19 +236,7 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
         seen[group] = 1;
         continue;
       }
-      switch (kind) {
-      // Combining is not repeating: a count of counts is their sum.
-      case AggregateKind::Count:
-      case AggregateKind::Sum:
-        running[group] += value;
-        break;
-      case AggregateKind::Min:
-        running[group] = compareNanPropagating(running[group], value, /*isMin=*/true);
-        break;
-      case AggregateKind::Max:
-        running[group] = compareNanPropagating(running[group], value, /*isMin=*/false);
-        break;
-      }
+      running[group] = combining.combine(running[group], value);
     }
   }
 
@@ -280,24 +254,25 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
 
 arrow::Result<std::shared_ptr<arrow::Array>>
 combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
-                AggregateKind kind, const arrow::Field &field, const Groups &groups) {
+                const AggregateCombine &combining, const arrow::Field &field,
+                const Groups &groups) {
   switch (field.type()->id()) {
   case arrow::Type::INT8:
-    return combineColumn<arrow::Int8Type>(partials, column, kind, field, groups);
+    return combineColumn<arrow::Int8Type>(partials, column, combining, field, groups);
   case arrow::Type::INT16:
-    return combineColumn<arrow::Int16Type>(partials, column, kind, field, groups);
+    return combineColumn<arrow::Int16Type>(partials, column, combining, field, groups);
   case arrow::Type::INT32:
-    return combineColumn<arrow::Int32Type>(partials, column, kind, field, groups);
+    return combineColumn<arrow::Int32Type>(partials, column, combining, field, groups);
   case arrow::Type::INT64:
-    return combineColumn<arrow::Int64Type>(partials, column, kind, field, groups);
+    return combineColumn<arrow::Int64Type>(partials, column, combining, field, groups);
   case arrow::Type::FLOAT:
-    return combineColumn<arrow::FloatType>(partials, column, kind, field, groups);
+    return combineColumn<arrow::FloatType>(partials, column, combining, field, groups);
   case arrow::Type::DOUBLE:
-    return combineColumn<arrow::DoubleType>(partials, column, kind, field, groups);
+    return combineColumn<arrow::DoubleType>(partials, column, combining, field, groups);
   case arrow::Type::DATE32:
-    return combineColumn<arrow::Date32Type>(partials, column, kind, field, groups);
+    return combineColumn<arrow::Date32Type>(partials, column, combining, field, groups);
   case arrow::Type::TIMESTAMP:
-    return combineColumn<arrow::TimestampType>(partials, column, kind, field, groups);
+    return combineColumn<arrow::TimestampType>(partials, column, combining, field, groups);
   default:
     return arrow::Status::NotImplemented("no combining for ", field.type()->ToString());
   }
@@ -346,10 +321,11 @@ mlir::meld::combinePartials(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partia
                           keyColumn(groups, key, *schema->field(key)));
     columns.push_back(std::move(built));
   }
-  for (auto [measure, kind] : llvm::enumerate(aggregation.measures)) {
+  for (auto [measure, combining] : llvm::enumerate(aggregation.measures)) {
     int column = static_cast<int>(aggregation.keys + measure);
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> combined,
-                          combineColumnOf(partials, column, kind, *schema->field(column), groups));
+    ARROW_ASSIGN_OR_RAISE(
+        std::shared_ptr<arrow::Array> combined,
+        combineColumnOf(partials, column, *combining, *schema->field(column), groups));
     columns.push_back(std::move(combined));
   }
   return arrow::RecordBatch::Make(schema, groups.count, std::move(columns));

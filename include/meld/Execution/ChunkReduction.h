@@ -32,6 +32,7 @@
 #ifndef MELD_EXECUTION_CHUNKREDUCTION_H
 #define MELD_EXECUTION_CHUNKREDUCTION_H
 
+#include "meld/Execution/AggregateCombine.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 
 #include "mlir/Support/LLVM.h"
@@ -57,7 +58,7 @@ struct Aggregation {
 
   /// How the running totals the calls leave behind combine, one per
   /// measure, in the order the measure columns appear.
-  SmallVector<AggregateKind> measures;
+  SmallVector<const AggregateCombine *> measures;
 
   bool groups() const { return keys != 0; }
 };
