@@ -8,6 +8,7 @@
 
 #include "AggregateEmitter.h"
 
+#include "meld/Conversion/MeasureLayout.h"
 #include "meld/Runtime/GroupTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -55,102 +56,88 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     StringRef key = functionOp.getName();
     StringRef name = key.take_front(key.find(':'));
 
-    bool averages = measureNeedsCount(key);
+    FailureOr<SmallVector<MeasureColumn>> columns = measureColumnsOf(measureOp, key);
+    if (failed(columns))
+      return failure();
+
+    SmallVector<const AggregateFold *> folds;
+    for (const MeasureColumn &column : *columns) {
+      const AggregateFold *fold = aggregateFoldFor(column.fold);
+      if (!fold)
+        return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
+      folds.push_back(fold);
+    }
 
     Type fieldType = measureOp.getResult().getType();
-    Accumulator accumulator;
-    // An average folds as the sum of its values, with a count beside it.
-    accumulator.fold = aggregateFoldFor(averages ? "sum" : name);
-    accumulator.payload = context_.payloadType(fieldType);
-    accumulator.hasArgument = !measureOp.getArguments().empty();
-
-    if (!accumulator.fold)
-      return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
+    bool hasArgument = !measureOp.getArguments().empty();
 
     if (measureOp.getInvocation() == AggregateInvocation::Distinct)
       return measureOp.emitError() << "no lowering for a distinct aggregate yet";
 
-    if (accumulator.foldsValue() && !accumulator.hasArgument)
-      return measureOp.emitError() << "'" << name << "' has nothing to aggregate";
+    // What the plan asked for, which is about the measure rather than
+    // the columns it comes to: an average's sum is checked against the
+    // type the average answers in and not the wider one it adds up in.
+    if (folds.front()->foldsValue()) {
+      if (!hasArgument)
+        return measureOp.emitError() << "'" << name << "' has nothing to aggregate";
 
-    if (accumulator.foldsValue() &&
-        context_.payloadType(measureOp.getArguments().front().getType()) != accumulator.payload)
-      return measureOp.emitError()
-             << "no lowering for '" << name << "' answering in a type other than its argument's";
-
-    // Counting rows is the only aggregation that doesn't require numeric values.
-    if (accumulator.foldsValue()) {
-      Type argumentType = valueTypeOf(measureOp.getArguments().front().getType());
-      if (isa<DictStringType>(argumentType))
+      Type argumentType = measureOp.getArguments().front().getType();
+      if (context_.payloadType(argumentType) != context_.payloadType(fieldType))
         return measureOp.emitError()
-               << "'" << name << "' over " << argumentType << " not supported yet";
+               << "no lowering for '" << name << "' answering in a type other than its argument's";
+
+      // Counting rows is the only aggregation that doesn't require numeric values.
+      if (isa<DictStringType>(valueTypeOf(argumentType)))
+        return measureOp.emitError()
+               << "'" << name << "' over " << valueTypeOf(argumentType) << " not supported yet";
     }
 
-    // An average answers in the type of its values and adds them up in a
-    // wider one, so the column it folds into is not the column it
-    // answers from. Everything below is about the column, which is why
-    // the widening comes before it and the checks above, which are about
-    // what the plan asked for, come before the widening.
-    Type columnType = fieldType;
-    if (averages) {
-      std::optional<Type> sumType = averageSumType(fieldType);
-      if (!sumType)
-        return measureOp.emitError() << "no lowering for an average of " << fieldType;
-      columnType = *sumType;
-      accumulator.payload = context_.payloadType(columnType);
+    // An average of no values is NULL and has no second answer to fall
+    // back on. A sum of none can be handed back as the zero it started
+    // from, which is what a sum answering in a type admitting no NULL
+    // does; a quotient by a count of zero is not a number at all, so
+    // there is nothing for this one to hand back. Substrait asks the
+    // same, declaring every average it has nullable.
+    if (measureNeedsCount(key) && !isa<NullableType>(fieldType))
+      return measureOp.emitError()
+             << "no lowering for an average answering in a type admitting no NULL";
 
-      // An average of no values is NULL and has no second answer to fall
-      // back on. A sum of none can be handed back as the zero it started
-      // from, which is what a sum answering in a type admitting no NULL
-      // does; a quotient by a count of zero is not a number at all, so
-      // there is nothing for this one to hand back. Substrait asks the
-      // same, declaring every average it has nullable.
-      if (!isa<NullableType>(fieldType))
+    Value argument = hasArgument ? measureOp.getArguments().front() : Value();
+    for (auto [column, fold] : llvm::zip_equal(*columns, folds)) {
+      Accumulator accumulator;
+      accumulator.fold = fold;
+      accumulator.payload = context_.payloadType(column.fieldType);
+      accumulator.hasArgument = hasArgument;
+
+      // A group keeps its running total in the output column and the flag
+      // saying whether it has seen a row in that column's validity bit, so
+      // a measure that needs the flag needs a column with one. That is not
+      // only where to put it: a group every row of which was NULL has no
+      // total, and a column admitting no NULL cannot answer with one.
+      if (grouped() && accumulator.tracksSeen() && !isa<NullableType>(column.fieldType))
+        return measureOp.emitError() << "no lowering for a grouped '" << name
+                                     << "' answering in a type admitting no NULL";
+
+      // A group's running total is written over at every row of the group,
+      // and a boolean is a bit of a bitmap, which the unit can set and not
+      // clear. Nothing Meld can add up answers in one anyway.
+      if (grouped() && EmitContext::isBitPacked(accumulator.payload))
         return measureOp.emitError()
-               << "no lowering for an average answering in a type admitting no NULL";
+               << "no lowering for a grouped '" << name << "' answering in a boolean";
+
+      // Every lane of a launch folds into one table, so a fold is one
+      // atomic on the group's slot, and the narrowest a card has is a
+      // 32-bit word.
+      if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() < 32)
+        return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
+                                     << "' answering in fewer than 32 bits";
+
+      if (grouped() && context_.onGpu() && !fold->atomicFold(accumulator.payload))
+        return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
+                                     << "', which does not fold with a single atomic";
+
+      addColumn(accumulator, column.fieldType, argument);
     }
-
-    // A group keeps its running total in the output column and the flag
-    // saying whether it has seen a row in that column's validity bit, so
-    // a measure that needs the flag needs a column with one. That is not
-    // only where to put it: a group every row of which was NULL has no
-    // total, and a column admitting no NULL cannot answer with one.
-    if (grouped() && accumulator.tracksSeen() && !isa<NullableType>(columnType))
-      return measureOp.emitError()
-             << "no lowering for a grouped '" << name << "' answering in a type admitting no NULL";
-
-    // A group's running total is written over at every row of the group,
-    // and a boolean is a bit of a bitmap, which the unit can set and not
-    // clear. Nothing Meld can add up answers in one anyway.
-    if (grouped() && EmitContext::isBitPacked(accumulator.payload))
-      return measureOp.emitError()
-             << "no lowering for a grouped '" << name << "' answering in a boolean";
-
-    // Every lane of a launch folds into one table, so a fold is one
-    // atomic on the group's slot, and the narrowest a card has is a
-    // 32-bit word.
-    if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() < 32)
-      return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
-                                   << "' answering in fewer than 32 bits";
-
-    if (grouped() && context_.onGpu() && !accumulator.fold->atomicFold(accumulator.payload))
-      return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
-                                   << "', which does not fold with a single atomic";
-
-    Value argument = accumulator.hasArgument ? measureOp.getArguments().front() : Value();
-    addColumn(accumulator, columnType, argument);
-    if (!averages)
-      continue;
-
-    // An average is the sum just added and a count of the values that
-    // went into it, which the answer divides one by the other once every
-    // call is in. The unit folds the two side by side and says nothing
-    // about their being a pair.
-    Accumulator counted;
-    counted.fold = aggregateFoldFor("count");
-    counted.payload = builder_.getI64Type();
-    counted.hasArgument = true;
-    addColumn(counted, counted.payload, argument);
   }
   return success();
 }
