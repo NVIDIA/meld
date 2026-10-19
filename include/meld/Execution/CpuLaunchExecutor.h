@@ -21,6 +21,7 @@
 #define MELD_EXECUTION_CPULAUNCHEXECUTOR_H
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/GroupTable.h"
 #include "meld/Execution/LaunchAnswer.h"
 #include "meld/Runtime/JoinTable.h"
 

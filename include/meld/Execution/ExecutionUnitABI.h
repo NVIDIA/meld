@@ -17,7 +17,6 @@
 
 #include "meld/Runtime/Status.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <string_view>
 
@@ -82,8 +81,10 @@ namespace mlir::meld {
 /// no row past it. It counts every row it would have written regardless, so
 /// a retry can use the correct capacity.
 ///
-/// A unit that groups is given room for a hash table instead, which is
-/// what `initialGroupTableCapacity` below is about.
+/// Pointers may follow the columns in `outputs`, saying what the columns
+/// alone cannot about how a unit is to read them. A unit that groups is
+/// given one, and is given room for a table rather than for rows; see
+/// `Execution/GroupTable.h`.
 ///
 /// `status` arrives at `meldStatusOk` and is how a unit reports; see
 /// `Runtime/Status.h`.
@@ -97,36 +98,6 @@ struct ExecutionUnitABI {
 
   /// The offset of a column's validity bitmap within those pointers.
   static constexpr int64_t validityPointerOffset = 1;
-
-  /// Where a grouped unit finds the description of its table in `outputs`,
-  /// counted from the end of the columns.
-  static constexpr int64_t groupTablePointerOffset = 0;
-};
-
-/// A grouped unit is given room for a hash table rather than for rows,
-/// and one pointer follows the columns in `outputs`: a `MeldGroupTable`,
-/// which says what the runtime needs to know to find a group in those
-/// buffers — where each column is and how wide its values are, which
-/// slots are taken and how many there are. The unit passes it back
-/// unread, because everything done with it is done in the runtime. How
-/// big it is made is `Execution/GroupTableSizing.h`.
-
-/// How a unit that groups reads its output buffers: the first
-/// `keyColumns` of them hold a group's keys and the rest its measures,
-/// and a row is a slot of a hash table rather than the next row. No keys
-/// is a unit that does not group, and reads its buffers as rows.
-struct GroupShape {
-  int32_t keyColumns = 0;
-
-  /// How far a probe may walk, or nothing to let it walk the whole table.
-  int64_t probeLimit = 0;
-
-  bool groups() const { return keyColumns != 0; }
-
-  /// What that comes to in a table of `slots` slots.
-  int64_t probeSlots(int64_t slots) const {
-    return probeLimit > 0 ? std::min(probeLimit, slots) : slots;
-  }
 };
 
 /// The type of a compiled execution unit, as the runtime calls it.

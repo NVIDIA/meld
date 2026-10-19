@@ -9,7 +9,7 @@
 #ifndef MELD_EXECUTION_HOSTGROUPTABLE_H
 #define MELD_EXECUTION_HOSTGROUPTABLE_H
 
-#include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/GroupTable.h"
 #include "meld/Runtime/GroupTable.h"
 
 #include "llvm/ADT/ArrayRef.h"

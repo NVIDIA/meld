@@ -21,7 +21,7 @@
 #include "meld/Execution/CudfRunner.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
-#include "meld/Execution/GroupTableSizing.h"
+#include "meld/Execution/GroupTable.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/LiteralBuffer.h"
 #include "meld/Execution/PtxCompiler.h"

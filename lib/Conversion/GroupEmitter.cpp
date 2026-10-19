@@ -9,6 +9,7 @@
 #include "GroupEmitter.h"
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/GroupTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -39,7 +40,7 @@ void GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, V
   groupTable_ = columns_.loadBufferPointer(
       outputTable_,
       context_.constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
-                             ExecutionUnitABI::groupTablePointerOffset));
+                             groupTablePointerOffset));
   keyWords_ = keys_.buffer(aggregates_.groupKeys());
 
   // Where every measure of a new group starts. It is the same at every

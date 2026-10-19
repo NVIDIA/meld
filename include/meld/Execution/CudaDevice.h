@@ -23,6 +23,7 @@
 #if MELD_ENABLE_CUDA
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/GroupTable.h"
 #include "meld/Execution/LaunchAnswer.h"
 #include "meld/Execution/LruCache.h"
 #include "meld/Runtime/JoinTable.h"

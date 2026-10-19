@@ -1,4 +1,4 @@
-//===- GroupTableSizing.h - How big a group table is made -------*- C++ -*-===//
+//===- GroupTable.h - What the core decides about a group table -*- C++ -*-===//
 //
 // Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The room a grouped unit's output buffers are given over the rows it is
-// handed, and how much more after a table turned out too small.
+// How a grouped unit reads its output buffers, and the room they are
+// given over the rows it is handed.
 //
 // A grouped aggregation has to keep one running total per group, and it
 // keeps them where those totals are going anyway — in the output buffers
@@ -24,24 +24,50 @@
 // would be a table per fragment, and the groups of each left to be folded
 // into the groups of the rest.
 //
-// Guesswork, and separable from the table it sizes: a table found some
-// other way — a key range counted up front, a partitioning that never
-// fills — answers these questions differently without the loop that runs
-// it changing.
+// The sizing is guesswork, and separable from the table it sizes: a
+// table found some other way — a key range counted up front, a
+// partitioning that never fills — answers these questions differently
+// without the loop that runs it changing.
 //
 // TODO(asuhan): guess from a count distinct sketch (for example
 //               HyperLogLog) rather than from the rows alone.
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef MELD_EXECUTION_GROUPTABLESIZING_H
-#define MELD_EXECUTION_GROUPTABLESIZING_H
+#ifndef MELD_EXECUTION_GROUPTABLE_H
+#define MELD_EXECUTION_GROUPTABLE_H
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 
 namespace mlir::meld {
+
+/// How a unit that groups reads its output buffers: the first
+/// `keyColumns` of them hold a group's keys and the rest its measures,
+/// and a row is a slot of the table rather than the next row. No keys is
+/// a unit that does not group, and reads its buffers as rows.
+struct GroupShape {
+  int32_t keyColumns = 0;
+
+  /// How far a probe may walk, or nothing to let it walk the whole table.
+  int64_t probeLimit = 0;
+
+  bool groups() const { return keyColumns != 0; }
+
+  /// What that comes to in a table of `slots` slots.
+  int64_t probeSlots(int64_t slots) const {
+    return probeLimit > 0 ? std::min(probeLimit, slots) : slots;
+  }
+};
+
+/// Where a grouped unit finds the description of its table among the
+/// pointers that follow its output columns: a `MeldGroupTable`, which
+/// says what the runtime needs to find a group in those buffers — where
+/// each column is and how wide its values are, which slots are taken and
+/// how many there are. The unit passes it back unread, because
+/// everything done with it is done in the runtime.
+inline constexpr int64_t groupTablePointerOffset = 0;
 
 /// The most slots any table is given, which is the largest power of two
 /// an int64 holds. Nothing is allocated anywhere near it; it is what a
@@ -142,4 +168,4 @@ private:
 
 } // namespace mlir::meld
 
-#endif // MELD_EXECUTION_GROUPTABLESIZING_H
+#endif // MELD_EXECUTION_GROUPTABLE_H
