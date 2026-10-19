@@ -15,10 +15,10 @@
 using namespace mlir;
 using namespace mlir::meld;
 
-arrow::Result<HostGroupTable>
+arrow::Result<std::unique_ptr<HostGroupTable>>
 HostGroupTable::over(llvm::ArrayRef<std::shared_ptr<arrow::ArrayData>> columns, GroupShape groups,
                      int64_t slots) {
-  std::vector<MeldColumn> described;
+  SmallVector<MeldColumn> described;
   described.reserve(columns.size());
   for (const std::shared_ptr<arrow::ArrayData> &column : columns) {
     // All the runtime does with a column is move a value from one slot to
@@ -37,10 +37,11 @@ HostGroupTable::over(llvm::ArrayRef<std::shared_ptr<arrow::ArrayData>> columns, 
   // One bit per slot, because nothing here shares a table with anybody:
   // the launch that filled one in is over by the time this is read.
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> claims, arrow::AllocateEmptyBitmap(slots));
-  return HostGroupTable(std::move(described), std::move(claims), groups, slots);
+  return std::unique_ptr<HostGroupTable>(
+      new HostGroupTable(std::move(described), std::move(claims), groups, slots));
 }
 
-HostGroupTable::HostGroupTable(std::vector<MeldColumn> columns,
+HostGroupTable::HostGroupTable(SmallVector<MeldColumn> columns,
                                std::shared_ptr<arrow::Buffer> claims, GroupShape groups,
                                int64_t slots)
     : columns_(std::move(columns)), claims_(std::move(claims)),
@@ -49,4 +50,5 @@ HostGroupTable::HostGroupTable(std::vector<MeldColumn> columns,
              groups.keyColumns,
              claims_->mutable_data(),
              slots,
-             groups.probeSlots(slots)} {}
+             groups.probeSlots(slots)},
+      unitPointers_{&table_} {}

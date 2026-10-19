@@ -474,26 +474,45 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
   return outputs;
 }
 
-/// A group table over a launch's output buffers: the claims a slot is
-/// taken with, and the descriptor the runtime reads to find the columns.
-/// The columns are the output buffers themselves, which is why there is
-/// no room here for values.
-struct DeviceGroupTable {
-  DeviceBuffer claims;
-  DeviceBuffer columns;
-  DeviceBuffer descriptor;
+/// A hash table over a launch's output buffers on a card: the claims a
+/// slot is taken with, the columns as the runtime reads them, and the
+/// descriptor it finds them through. The values are the output buffers
+/// themselves, which is why there is no room here for any.
+class DeviceGroupTable : public GroupTableStorage {
+public:
+  /// A table of `slots` slots over `outputs`, which must have room for
+  /// them. The claims arrive cleared, which reads as an empty table.
+  static arrow::Result<std::unique_ptr<DeviceGroupTable>>
+  over(const arrow::Schema &schema, LaunchOutputs &outputs, GroupShape groups, int64_t slots);
 
-  int64_t slots = 0;
+  llvm::ArrayRef<void *> unitPointers() const override { return unitPointers_; }
+
+  arrow::Result<int64_t> compact() override;
+
+private:
+  DeviceGroupTable() = default;
+
+  DeviceBuffer claims_;
+  DeviceBuffer columns_;
+  DeviceBuffer descriptor_;
+  int64_t slots_ = 0;
+  GroupShape groups_;
+
+  /// The columns the answer is assembled from, which are where the groups
+  /// are squeezed down to once the card's claims are back here.
+  std::vector<std::shared_ptr<arrow::ArrayData>> answer_;
+
+  llvm::SmallVector<void *, 1> unitPointers_;
 };
 
-/// Puts a group table over `outputs`, which must have room for `slots`
-/// slots, and adds it to what the launch is handed. The claims arrive
-/// cleared, which reads as an empty table.
-arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
-                                                   LaunchOutputs &outputs, GroupShape groups,
-                                                   int64_t slots) {
-  DeviceGroupTable table;
-  table.slots = slots;
+arrow::Result<std::unique_ptr<DeviceGroupTable>> DeviceGroupTable::over(const arrow::Schema &schema,
+                                                                        LaunchOutputs &outputs,
+                                                                        GroupShape groups,
+                                                                        int64_t slots) {
+  auto table = std::unique_ptr<DeviceGroupTable>(new DeviceGroupTable);
+  table->slots_ = slots;
+  table->groups_ = groups;
+  table->answer_ = outputs.host;
 
   llvm::SmallVector<MeldColumn> columns;
   for (auto [field, column] : llvm::zip_equal(schema.fields(), outputs.device.columns)) {
@@ -506,22 +525,19 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
         reinterpret_cast<uint8_t *>(column.hasValidity ? column.validity->get() : 0), *bytes});
   }
 
-  ARROW_ASSIGN_OR_RAISE(table.claims,
+  ARROW_ASSIGN_OR_RAISE(table->claims_,
                         DeviceBuffer::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim))));
   int64_t columnBytes = static_cast<int64_t>(columns.size() * sizeof(MeldColumn));
-  ARROW_ASSIGN_OR_RAISE(table.columns, DeviceBuffer::copyOf(columns.data(), columnBytes));
+  ARROW_ASSIGN_OR_RAISE(table->columns_, DeviceBuffer::copyOf(columns.data(), columnBytes));
 
-  MeldGroupTable described{reinterpret_cast<const MeldColumn *>(table.columns.get()),
+  MeldGroupTable described{reinterpret_cast<const MeldColumn *>(table->columns_.get()),
                            static_cast<int32_t>(columns.size()),
                            groups.keyColumns,
-                           reinterpret_cast<void *>(table.claims.get()),
+                           reinterpret_cast<void *>(table->claims_.get()),
                            slots,
                            groups.probeSlots(slots)};
-  ARROW_ASSIGN_OR_RAISE(table.descriptor, DeviceBuffer::copyOf(&described, sizeof(described)));
-
-  // What the columns cannot say about the table follows them, exactly as
-  // on the CPU: one more pointer after the last column's pair.
-  outputs.device.pointers.push_back(table.descriptor.get());
+  ARROW_ASSIGN_OR_RAISE(table->descriptor_, DeviceBuffer::copyOf(&described, sizeof(described)));
+  table->unitPointers_.push_back(reinterpret_cast<void *>(table->descriptor_.get()));
   return table;
 }
 
@@ -678,30 +694,23 @@ arrow::Status outputsToHost(LaunchOutputs &outputs, std::optional<int64_t> effec
   return arrow::Status::OK();
 }
 
-/// Squeezes the groups the launch left over the slots of `outputs` down to
-/// the front of its columns, and answers how many groups there were.
-///
-/// This is the runtime's own compaction, run on the host over the buffers
-/// that came back. It cannot run on the device: a group's new home can be
-/// a slot that another group has not been read out of yet, so nothing may
-/// be walking the table while it happens, and a launch's lanes all run the
-/// same code — there is nowhere in a kernel for work that happens once.
-arrow::Result<int64_t> compactGroups(LaunchOutputs &outputs, const DeviceGroupTable &table,
-                                     GroupShape groups) {
-  std::vector<MeldSlotClaim> claims(table.slots);
-  MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(claims.data(), table.claims.get(),
+/// Reads back which slots the launch took and compacts over the copies of
+/// its columns, a card being able to do neither.
+arrow::Result<int64_t> DeviceGroupTable::compact() {
+  std::vector<MeldSlotClaim> claims(slots_);
+  MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(claims.data(), claims_.get(),
                                        static_cast<int64_t>(claims.size() * sizeof(MeldSlotClaim))),
                           "read back which slots hold a group");
 
-  ARROW_ASSIGN_OR_RAISE(HostGroupTable host,
-                        HostGroupTable::over(outputs.host, groups, table.slots));
+  ARROW_ASSIGN_OR_RAISE(std::unique_ptr<HostGroupTable> host,
+                        HostGroupTable::over(answer_, groups_, slots_));
 
   // A slot a launch took says so in a word of its own, which is what it
   // takes to claim one with a single atomic. The table over the copies
   // shares nothing with anybody, so it says so the host's way instead:
   // one bit per slot.
-  setGroupClaimsAfterLaunch(host.claims(), claims.data(), table.slots);
-  return host.compact();
+  setGroupClaimsAfterLaunch(host->claims(), claims.data(), slots_);
+  return host->compact();
 }
 
 /// Makes Arrow arrays of the first `rows` rows of what came back.
@@ -835,7 +844,7 @@ struct CudaLaunchExecutor::State {
   LaunchOutputs outputs;
 
   /// The table over the output buffers, when the unit groups.
-  DeviceGroupTable table;
+  std::unique_ptr<GroupTableStorage> table;
 };
 
 //===----------------------------------------------------------------------===//
@@ -967,8 +976,14 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
   ARROW_ASSIGN_OR_RAISE(prepared->joins, joinTablesToDevice(joins));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(prepared->table, groupTableToDevice(*outputSchema, prepared->outputs,
-                                                              groups, outputCapacity));
+    ARROW_ASSIGN_OR_RAISE(prepared->table, DeviceGroupTable::over(*outputSchema, prepared->outputs,
+                                                                  groups, outputCapacity));
+
+    // What the columns cannot say about the table follows them, exactly
+    // as on the CPU: the table's own pointers after the last column's
+    // pair.
+    for (void *pointer : prepared->table->unitPointers())
+      prepared->outputs.device.pointers.push_back(reinterpret_cast<CUdeviceptr>(pointer));
   }
 
   return CudaLaunchExecutor(std::move(prepared));
@@ -1017,11 +1032,11 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
     effectivelyWrittenRows = written;
   ARROW_RETURN_NOT_OK(outputsToHost(state->outputs, effectivelyWrittenRows));
 
-  // A unit that groups leaves each group where its keys hashed to and says
+  // A unit that groups leaves each group where its keys sent it and says
   // nothing about how many it met: the table is what answers that, and
   // only once it is back here.
-  if (state->groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(written, compactGroups(state->outputs, state->table, state->groups));
+  if (state->table) {
+    ARROW_ASSIGN_OR_RAISE(written, state->table->compact());
   }
 
   return LaunchAnswer{toRecordBatch(state->outputs, written, state->outputSchema)};

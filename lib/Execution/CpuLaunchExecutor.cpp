@@ -14,11 +14,11 @@
 #include "meld/Execution/FragmentCache.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <arrow/api.h>
 
-#include <optional>
 #include <vector>
 
 using namespace mlir;
@@ -102,9 +102,7 @@ struct CpuLaunchExecutor::State {
   SmallVector<const void *> joinPointers;
 
   /// The table over the output buffers, when the unit groups.
-  /// `outputPointers` points into it, which is why the state is held
-  /// where nothing moves it.
-  std::optional<HostGroupTable> groupTable;
+  std::unique_ptr<GroupTableStorage> groupTable;
   MeldStatus status = meldStatusOk;
 };
 
@@ -157,13 +155,13 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
   prepared->outputPointers = flatten(outputs);
 
   // What the columns cannot say about the table follows them, exactly as
-  // on a card: one more pointer after the last column's pair.
+  // on a card: the table's own pointers after the last column's pair.
   if (groups.groups()) {
     ARROW_ASSIGN_OR_RAISE(prepared->groupTable, makingRoom([&] {
                             return HostGroupTable::over(prepared->outputData, groups,
                                                         outputCapacity);
                           }));
-    prepared->outputPointers.push_back(prepared->groupTable->descriptor());
+    llvm::append_range(prepared->outputPointers, prepared->groupTable->unitPointers());
   }
 
   return CpuLaunchExecutor(std::move(prepared));
@@ -185,14 +183,12 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
   if (!state->groups.groups() && written > state->capacity)
     return LaunchAnswer{LaunchIncomplete{meldStatusOutputFull, written}};
 
-  // A table is sparse by construction and the rows a launch answers with
-  // have to be next to each other, so the groups are squeezed down to the
-  // front of the columns. It is the same call for either target — a
-  // launch's table is compacted on the host too, once it is back — and
-  // nothing about it depends on the plan, so it is made here rather than
-  // emitted into the unit to be made once per run of it.
-  if (state->groupTable)
-    written = state->groupTable->compact();
+  // Nothing about compacting a table depends on the plan, so it happens
+  // here rather than being emitted into the unit to be done once per run
+  // of it.
+  if (state->groupTable) {
+    ARROW_ASSIGN_OR_RAISE(written, state->groupTable->compact());
+  }
 
   arrow::ArrayVector arrays;
   for (std::shared_ptr<arrow::ArrayData> &data : state->outputData) {
