@@ -97,7 +97,7 @@ namespace mlir::meld {
 /// thread walks the table in order. Many threads at once would write over
 /// slots the others have not read. A table a launch built is compacted
 /// here too, once it is back, by this very function — which is what
-/// `meld_group_claims_from_launch` is for.
+/// `setGroupClaimsAfterLaunch` is for.
 int64_t compactGroupTable(const MeldGroupTable &table);
 
 /// The claims a launch left, written into `bits` as the host says which

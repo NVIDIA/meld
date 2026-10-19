@@ -257,7 +257,7 @@ void setGroupClaimsAfterLaunch(uint8_t *bits, const MeldSlotClaim *claims, int64
 //
 // `meld_group_slot` is what a unit calls, and the one name here that has to
 // survive compiling: the JIT resolves it by the string `RuntimeSymbols.cpp`
-// registers it under. `meld_group_claims_from_launch` is the host's own,
+// registers it under. `setGroupClaimsAfterLaunch` is the host's own,
 // called once a launch is back.
 //===----------------------------------------------------------------------===//
 
