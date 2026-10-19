@@ -89,8 +89,8 @@
 // a slot that is no slot: every fold of the row is skipped, the same as on
 // the CPU, because nothing of a launch that outgrew its table is kept.
 // CHECK: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %{{.*}} : i64
-// CHECK: scf.if %[[HAS_SLOT]] {
 // CHECK: %[[GROUP:.*]] = arith.index_cast %[[FOUND]] : i64 to index
+// CHECK: scf.if %[[HAS_SLOT]] {
 
 // One call a measure, all of them into the slot the row's keys came to. A
 // measure over a column that admits NULL counts the row when the value is

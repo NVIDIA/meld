@@ -6,11 +6,11 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Where a grouped aggregation keeps its running values: a hash table in the
-// output buffers, one slot to a group. Finding a row's slot is a question
-// about memory that no plan changes, so the runtime answers it and the unit
-// only says what the row's keys came to. Folding into the slot is
-// arithmetic on a typed value, so that stays here.
+// Where a grouped aggregation keeps its running values: one slot to a
+// group, somewhere in the output buffers. Which slot a row belongs in is
+// the table's to answer, and `Conversion/GroupTableKind.h` is what
+// answers it. Folding into the slot is arithmetic on a typed value, and
+// the unit has both the value and the type, so that stays here.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,6 +23,7 @@
 #include "RowExpressionEmitter.h"
 #include "RowKeys.h"
 
+#include "meld/Conversion/GroupTableKind.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -32,25 +33,54 @@
 
 #include "llvm/ADT/SmallVector.h"
 
+#include <memory>
+
 namespace mlir::meld {
 
-/// Accumulates rows into a table of groups built in the output buffers.
-class GroupEmitter {
+/// Accumulates rows into the groups of a table in the output buffers.
+///
+/// Also the table's site: what a `GroupTableKind` is lent to write its
+/// code with is what this emitter has, forwarded. Privately, because the
+/// table is the only caller.
+class GroupEmitter : private GroupTableSite {
 public:
   GroupEmitter(EmitContext &context, ColumnAccess &columns, RowExpressionEmitter &expressions,
                AggregateEmitter &aggregates, RowKeys &keys)
       : context_(context), columns_(columns), expressions_(expressions), aggregates_(aggregates),
         keys_(keys), builder_(context.builder()), loc_(context.loc()) {}
 
-  /// Reads the output buffers as the table the groups go in, and lays out
-  /// what every row's claim on a slot needs. Nothing below runs until this
-  /// has, and only a plan that groups calls it at all.
-  void prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, Value status);
+  /// Opens the table the groups go in over the output buffers, laying out
+  /// what every row's search for a slot needs. Nothing below runs until
+  /// this has, and only a plan that groups calls it at all.
+  LogicalResult prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, Value status,
+                        Operation *op);
 
   /// Accumulates one row into the group it belongs to.
   LogicalResult emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row);
 
 private:
+  OpBuilder &builder() override { return context_.builder(); }
+  Location &loc() override { return context_.loc(); }
+  Value constantOf(TypedAttr value) override { return context_.constantOf(value); }
+  Value zeroOf(Type type) override { return context_.zeroOf(type); }
+  Value oneOf(Type type) override { return context_.oneOf(type); }
+
+  Value outputBuffers() override { return outputTable_; }
+  Value bufferPointerAt(int64_t which) override {
+    return columns_.loadBufferPointer(outputTable_, context_.constantIndex(which));
+  }
+  ArrayRef<Type> fieldTypes() override { return outputFieldTypes_; }
+  int32_t keyColumns() override { return static_cast<int32_t>(aggregates_.groupKeys()); }
+  Value status() override { return status_; }
+  ArrayRef<Value> measureIdentities() override { return measureIdentities_; }
+  Value wordBuffer(int64_t words) override { return keys_.buffer(words); }
+  Value packWords(Value buffer, ArrayRef<FieldValue> values) override {
+    return keys_.pack(buffer, values);
+  }
+  LLVM::LLVMFuncOp runtimeFunction(StringRef name, Type result, ArrayRef<Type> arguments) override {
+    return context_.runtimeFunction(name, result, arguments);
+  }
+
   /// Folds `value` into the measure the group at `slot` keeps in column
   /// `column`, while every other lane of the launch may be folding into
   /// the same slot at the same instant.
@@ -73,14 +103,14 @@ private:
   Value outputTable_;
   SmallVector<Type> outputFieldTypes_;
 
-  /// What the runtime is handed to find a row's slot: the table itself, the
-  /// word it reports through, the keys it is handed one row at a time in,
-  /// and what a measure of a group nothing has been folded into yet holds,
-  /// which is written once and read at every claim.
-  Value groupTable_;
+  /// The word the unit reports through, which is how a table says it is
+  /// full, and what a measure of a group nothing has been folded into yet
+  /// holds.
   Value status_;
-  Value keyWords_;
-  Value measureIdentities_;
+  SmallVector<Value> measureIdentities_;
+
+  /// The table, once opened over those buffers.
+  std::unique_ptr<GroupTableSlots> slots_;
 };
 
 } // namespace mlir::meld

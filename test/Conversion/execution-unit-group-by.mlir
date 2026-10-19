@@ -106,9 +106,13 @@
 // and nothing this call wrote will be kept — it runs again over a bigger
 // table. What tells the two answers apart is the sign, which is one test
 // and no constant of its own.
+//
+// Both halves of that answer are worked out before the branch, because a
+// table hands them over together and the sign is all that is read of it
+// here.
 // CHECK: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %[[ZERO_I64]] : i64
-// CHECK: scf.if %[[HAS_SLOT]] {
 // CHECK: %[[SLOT:.*]] = arith.index_cast %[[FOUND]] : i64 to index
+// CHECK: scf.if %[[HAS_SLOT]] {
 
 // The running total is read out of the group's slot, folded through the
 // same function the loop of a global aggregation folds through, and

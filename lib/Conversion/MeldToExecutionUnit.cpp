@@ -849,8 +849,9 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // the output buffers, which has to be laid out before any row claims a
   // slot in it. Once, above the fragments, so that a group met in two of
   // them is one group of one table.
-  if (aggregates_.grouped())
-    groups_.prepare(outputTable_, outputFieldTypes_, statusPointer_);
+  if (aggregates_.grouped() &&
+      failed(groups_.prepare(outputTable_, outputFieldTypes_, statusPointer_, rootOp)))
+    return failure();
 
   // Above the fragments: nothing about a probe changes from row to row.
   prepareProbes();

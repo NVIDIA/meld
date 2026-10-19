@@ -8,14 +8,10 @@
 
 #include "GroupEmitter.h"
 
-#include "meld/Execution/ExecutionUnitABI.h"
-#include "meld/Execution/GroupTable.h"
-
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/ErrorHandling.h"
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -30,26 +26,26 @@ constexpr StringLiteral foldGroupPrefix = "meld_fold_group_";
 // The table
 //===----------------------------------------------------------------------===//
 
-void GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, Value status) {
+LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes,
+                                    Value status, Operation *op) {
   outputTable_ = outputTable;
   outputFieldTypes_ = SmallVector<Type>(outputFieldTypes);
   status_ = status;
 
-  // What it takes to read the output buffers as a hash table follows the
-  // columns: one pointer, which the unit hands to the runtime unread.
-  groupTable_ = columns_.loadBufferPointer(
-      outputTable_,
-      context_.constantIndex(outputFieldTypes_.size() * ExecutionUnitABI::pointersPerColumn +
-                             groupTablePointerOffset));
-  keyWords_ = keys_.buffer(aggregates_.groupKeys());
+  // Where every measure of a new group starts, which a table reads at
+  // every claim: folding into an identity gives the value back, so a
+  // group's first row needs no case of its own.
+  measureIdentities_ =
+      llvm::map_to_vector(aggregates_.accumulators(), [&](const Accumulator &accumulator) {
+        return aggregates_.identityOf(accumulator);
+      });
 
-  // Where every measure of a new group starts. It is the same at every
-  // row, so it is written once here and read at every claim.
-  measureIdentities_ = keys_.buffer(aggregates_.accumulators().size());
-  keys_.pack(measureIdentities_,
-             llvm::map_to_vector(aggregates_.accumulators(), [&](const Accumulator &accumulator) {
-               return FieldValue{aggregates_.identityOf(accumulator), Value()};
-             }));
+  const GroupTableKind *kind = groupTableKindFor(defaultGroupTableKind);
+  if (!kind)
+    return op->emitError() << "no group table of kind '" << defaultGroupTableKind << "'";
+
+  slots_ = kind->open(*this);
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -67,29 +63,12 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
   if (failed(arguments))
     return failure();
 
-  // Which slot a row's keys belong in is a question about memory: probing
-  // a table, and claiming a slot in it if this is the group's first row.
-  // Nothing in it depends on the plan, so the runtime answers it, and all
-  // the unit says is what the keys came to — a word each, and which of
-  // them are NULL.
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  Type i64 = builder_.getI64Type();
-  LLVM::LLVMFuncOp find =
-      context_.runtimeFunction("meld_group_slot", i64, {pointer, pointer, pointer, i64, pointer});
-
-  Value keyNulls = keys_.pack(keyWords_, *keys);
-  auto callOp = builder_.create<LLVM::CallOp>(
-      loc_, find, ValueRange{groupTable_, status_, keyWords_, keyNulls, measureIdentities_});
-
   // A row the table had no room for folds into nothing.
-  Value hasSlot = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge,
-                                                 callOp.getResult(), context_.constantI64(0));
-  auto ifOp = builder_.create<scf::IfOp>(loc_, hasSlot);
+  GroupSlot found = slots_->emitSlotOf(*keys);
+  auto ifOp = builder_.create<scf::IfOp>(loc_, found.found);
   OpBuilder::InsertionGuard guard(builder_);
   builder_.setInsertionPointToStart(ifOp.thenBlock());
-
-  Value slot =
-      builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), callOp.getResult());
+  Value slot = found.index;
 
   // Folding a row into the group is arithmetic on a typed value, and the
   // unit has both the value and the type, so it stays here. A running
