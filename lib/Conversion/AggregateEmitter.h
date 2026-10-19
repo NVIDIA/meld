@@ -18,9 +18,9 @@
 #ifndef MELD_LIB_CONVERSION_AGGREGATEEMITTER_H
 #define MELD_LIB_CONVERSION_AGGREGATEEMITTER_H
 
-#include "AggregateFold.h"
 #include "EmitContext.h"
 #include "RowExpressionEmitter.h"
+#include "meld/Conversion/AggregateFold.h"
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 

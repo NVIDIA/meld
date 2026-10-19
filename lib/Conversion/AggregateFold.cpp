@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "AggregateFold.h"
+#include "meld/Conversion/AggregateFold.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
@@ -19,11 +19,11 @@ class SumFold : public AggregateFold {
 public:
   StringRef name() const override { return "sum"; }
 
-  Value identity(EmitContext &context, Type payload) const override {
+  Value identity(FoldContext &context, Type payload) const override {
     return context.zeroOf(payload);
   }
 
-  Value emitFold(EmitContext &context, Value running, Value value, Value) const override {
+  Value emitFold(FoldContext &context, Value running, Value value, Value) const override {
     OpBuilder &builder = context.builder();
     if (isa<FloatType>(running.getType()))
       return builder.create<arith::AddFOp>(context.loc(), running, value);
@@ -44,11 +44,11 @@ public:
   /// a flag to say.
   bool tracksSeen() const override { return false; }
 
-  Value identity(EmitContext &context, Type payload) const override {
+  Value identity(FoldContext &context, Type payload) const override {
     return context.zeroOf(payload);
   }
 
-  Value emitFold(EmitContext &context, Value running, Value, Value) const override {
+  Value emitFold(FoldContext &context, Value running, Value, Value) const override {
     return context.builder().create<arith::AddIOp>(context.loc(), running,
                                                    context.oneOf(running.getType()));
   }
@@ -65,7 +65,7 @@ public:
 
   StringRef name() const override { return wantLeast_ ? "min" : "max"; }
 
-  Value identity(EmitContext &context, Type payload) const override {
+  Value identity(FoldContext &context, Type payload) const override {
     OpBuilder &builder = context.builder();
     if (auto floatType = dyn_cast<FloatType>(payload))
       return context.constantOf(builder.getFloatAttr(
@@ -77,7 +77,7 @@ public:
     return context.constantOf(builder.getIntegerAttr(intType, far));
   }
 
-  Value emitFold(EmitContext &context, Value running, Value value, Value seen) const override {
+  Value emitFold(FoldContext &context, Value running, Value value, Value seen) const override {
     OpBuilder &builder = context.builder();
     Location loc = context.loc();
 

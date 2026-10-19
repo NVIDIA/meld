@@ -16,6 +16,7 @@
 #ifndef MELD_LIB_CONVERSION_EMITCONTEXT_H
 #define MELD_LIB_CONVERSION_EMITCONTEXT_H
 
+#include "meld/Conversion/AggregateFold.h"
 #include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Execution/LiteralBuffer.h"
 
@@ -55,19 +56,19 @@ struct FieldValue {
 /// every row is built under its own location, and every emitter writing
 /// into it has to see that rather than the location of the row that first
 /// asked for it.
-class EmitContext {
+class EmitContext : public FoldContext {
 public:
   EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
               UnitTarget unitTarget, const DictionaryMap *dictionaries)
       : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
         unitTarget_(unitTarget), dictionaries_(dictionaries) {}
 
-  OpBuilder &builder() { return builder_; }
+  OpBuilder &builder() override { return builder_; }
 
   /// The location code is being written under. Mutable because
   /// `emitOrLookupFunc` swaps in the shared function's own location while
   /// its body is built.
-  Location &loc() { return loc_; }
+  Location &loc() override { return loc_; }
 
   ModuleOp module() const { return module_; }
 
@@ -100,7 +101,7 @@ public:
 
   /// A constant standing for `value`, made once per function and cached.
   /// It's defined at the top of the function.
-  Value constantOf(TypedAttr value);
+  Value constantOf(TypedAttr value) override;
 
   /// Says that the unit being built reads its literals through `pointer`,
   /// the argument it was handed them in; the loads go at the top of the
@@ -122,11 +123,11 @@ public:
   Value constantI64(int64_t value);
   Value constantTrue();
   Value constantFalse();
-  Value zeroOf(Type type);
+  Value zeroOf(Type type) override;
 
   /// The value one of an integer `type`: the row a count adds, and the
   /// lone bit a mask is shifted from.
-  Value oneOf(Type type);
+  Value oneOf(Type type) override;
 
   Value negate(Value condition);
 
