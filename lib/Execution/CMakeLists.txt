@@ -1,4 +1,5 @@
 set(MELD_EXECUTION_SOURCES
+  AggregateCombine.cpp
   AnswerDecode.cpp
   AnswerOrdering.cpp
   ArrowTable.cpp
