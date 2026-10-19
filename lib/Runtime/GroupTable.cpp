@@ -241,10 +241,24 @@ int64_t compactGroupTable(const MeldGroupTable &table) {
   return written;
 }
 
+void setGroupClaimsAfterLaunch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots) {
+  // A launch leaves a slot at `slotReady` or leaves it alone. Anything
+  // other than empty is a group: a slot still being filled in would mean
+  // a lane that never finished, and a launch that did not finish answers
+  // with nothing at all.
+  for (int64_t slot = 0; slot < slots; ++slot)
+    meldSetBitTo(bits, slot, claims[slot] != slotEmpty);
+}
+
 } // namespace mlir::meld
 
 //===----------------------------------------------------------------------===//
-// What the generated code calls
+// The entry points
+//
+// `meld_group_slot` is what a unit calls, and the one name here that has to
+// survive compiling: the JIT resolves it by the string `RuntimeSymbols.cpp`
+// registers it under. `meld_group_claims_from_launch` is the host's own,
+// called once a launch is back.
 //===----------------------------------------------------------------------===//
 
 MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
@@ -259,13 +273,4 @@ MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
     keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
 
   return slotFor(*table, status, keys, keyNulls, measureWords);
-}
-
-void meld_group_claims_from_launch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots) {
-  // A launch leaves a slot at `slotReady` or leaves it alone. Anything
-  // other than empty is a group: a slot still being filled in would mean
-  // a lane that never finished, and a launch that did not finish answers
-  // with nothing at all.
-  for (int64_t slot = 0; slot < slots; ++slot)
-    meldSetBitTo(bits, slot, claims[slot] != slotEmpty);
 }

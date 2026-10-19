@@ -10,6 +10,8 @@
 
 #if MELD_ENABLE_CUDA
 
+#include "HostGroupTable.h"
+
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/DeviceRuntime.h"
@@ -481,11 +483,6 @@ struct DeviceGroupTable {
   DeviceBuffer columns;
   DeviceBuffer descriptor;
 
-  /// How wide one value of each column is, which is all the runtime is
-  /// told about a column: all it does with a value is move it from one
-  /// slot to another.
-  llvm::SmallVector<int32_t> widths;
-
   int64_t slots = 0;
 };
 
@@ -504,7 +501,6 @@ arrow::Result<DeviceGroupTable> groupTableToDevice(const arrow::Schema &schema,
     if (!bytes)
       return arrow::Status::NotImplemented("no grouping of a column of type ",
                                            field->type()->ToString());
-    table.widths.push_back(*bytes);
     columns.push_back(MeldColumn{
         reinterpret_cast<void *>(column.values->get()),
         reinterpret_cast<uint8_t *>(column.hasValidity ? column.validity->get() : 0), *bytes});
@@ -697,23 +693,15 @@ arrow::Result<int64_t> compactGroups(LaunchOutputs &outputs, const DeviceGroupTa
                                        static_cast<int64_t>(claims.size() * sizeof(MeldSlotClaim))),
                           "read back which slots hold a group");
 
+  ARROW_ASSIGN_OR_RAISE(HostGroupTable host,
+                        HostGroupTable::over(outputs.host, groups, table.slots));
+
   // A slot a launch took says so in a word of its own, which is what it
-  // takes to claim one with a single atomic. Nothing here shares anything
-  // with anybody, so the same table is read the way the host reads its
-  // own: one bit per slot.
-  std::vector<uint8_t> claimed(static_cast<size_t>((table.slots + 7) / 8), 0);
-  meld_group_claims_from_launch(claimed.data(), claims.data(), table.slots);
-
-  llvm::SmallVector<MeldColumn> columns;
-  for (auto [data, width] : llvm::zip_equal(outputs.host, table.widths)) {
-    columns.push_back(MeldColumn{data->buffers[1]->mutable_data(),
-                                 data->buffers[0] ? data->buffers[0]->mutable_data() : nullptr,
-                                 width});
-  }
-
-  // A probe limit is for filling a table in, which is over.
-  return compactGroupTable({columns.data(), static_cast<int32_t>(columns.size()), groups.keyColumns,
-                            claimed.data(), table.slots, /*probeLimit=*/0});
+  // takes to claim one with a single atomic. The table over the copies
+  // shares nothing with anybody, so it says so the host's way instead:
+  // one bit per slot.
+  setGroupClaimsAfterLaunch(host.claims(), claims.data(), table.slots);
+  return host.compact();
 }
 
 /// Makes Arrow arrays of the first `rows` rows of what came back.

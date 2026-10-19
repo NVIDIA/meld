@@ -8,9 +8,10 @@
 
 #include "meld/Execution/CpuLaunchExecutor.h"
 
+#include "HostGroupTable.h"
+
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/FragmentCache.h"
-#include "meld/Runtime/GroupTable.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -100,12 +101,10 @@ struct CpuLaunchExecutor::State {
   /// Borrowed: whoever runs the plan owns the tables.
   SmallVector<const void *> joinPointers;
 
-  /// The table over the output buffers, its columns, and the slots it is
-  /// claimed with, when the unit groups. `outputPointers` points into this
-  /// state, which is why the state is held where nothing moves it.
-  SmallVector<MeldColumn> groupColumns;
-  MeldGroupTable groupTable{};
-  std::shared_ptr<arrow::Buffer> claims;
+  /// The table over the output buffers, when the unit groups.
+  /// `outputPointers` points into it, which is why the state is held
+  /// where nothing moves it.
+  std::optional<HostGroupTable> groupTable;
   MeldStatus status = meldStatusOk;
 };
 
@@ -153,37 +152,18 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
                           makingRoom([&] { return allocateColumn(*field, outputCapacity); }));
     outputs.push_back(outputBuffers(*data));
-
-    if (groups.groups()) {
-      // All the runtime does with a column is move a value from one slot
-      // to another, so all it is told is how wide one is. The Arrow types
-      // are here and nowhere in the generated code, so this is where the
-      // width is worked out.
-      std::optional<int32_t> bytes = valueBytesOf(*field->type());
-      if (!bytes)
-        return arrow::Status::NotImplemented("no grouping of a column of type ",
-                                             field->type()->ToString());
-      prepared->groupColumns.push_back(MeldColumn{
-          outputs.back().values, static_cast<uint8_t *>(outputs.back().validity), *bytes});
-    }
-
     prepared->outputData.push_back(std::move(data));
   }
   prepared->outputPointers = flatten(outputs);
 
   // What the columns cannot say about the table follows them, exactly as
-  // on a card. Which slots are taken is a bitmap, because a launch has its
-  // table to itself: it arrives cleared, which is an empty table.
+  // on a card: one more pointer after the last column's pair.
   if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(prepared->claims,
-                          makingRoom([&] { return arrow::AllocateEmptyBitmap(outputCapacity); }));
-    prepared->groupTable = MeldGroupTable{prepared->groupColumns.data(),
-                                          static_cast<int32_t>(prepared->groupColumns.size()),
-                                          groups.keyColumns,
-                                          prepared->claims->mutable_data(),
-                                          outputCapacity,
-                                          groups.probeSlots(outputCapacity)};
-    prepared->outputPointers.push_back(&prepared->groupTable);
+    ARROW_ASSIGN_OR_RAISE(prepared->groupTable, makingRoom([&] {
+                            return HostGroupTable::over(prepared->outputData, groups,
+                                                        outputCapacity);
+                          }));
+    prepared->outputPointers.push_back(prepared->groupTable->descriptor());
   }
 
   return CpuLaunchExecutor(std::move(prepared));
@@ -211,8 +191,8 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
   // launch's table is compacted on the host too, once it is back — and
   // nothing about it depends on the plan, so it is made here rather than
   // emitted into the unit to be made once per run of it.
-  if (state->groups.groups())
-    written = compactGroupTable(state->groupTable);
+  if (state->groupTable)
+    written = state->groupTable->compact();
 
   arrow::ArrayVector arrays;
   for (std::shared_ptr<arrow::ArrayData> &data : state->outputData) {

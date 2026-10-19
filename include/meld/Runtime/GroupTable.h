@@ -100,6 +100,11 @@ namespace mlir::meld {
 /// `meld_group_claims_from_launch` is for.
 int64_t compactGroupTable(const MeldGroupTable &table);
 
+/// The claims a launch left, written into `bits` as the host says which
+/// slots hold a group: one bit per slot in place of the word per slot a
+/// shared table takes. `bits` is `(slots + 7) / 8` bytes.
+void setGroupClaimsAfterLaunch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots);
+
 } // namespace mlir::meld
 
 /// How many keys one grouped unit may group by. A row's NULL flags are
@@ -136,11 +141,6 @@ extern "C" {
 MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
                                 const uint64_t *keyWords, uint64_t keyNulls,
                                 const uint64_t *measureWords);
-
-/// The claims a launch left, written into `bits` as the host says which
-/// slots hold a group: one bit per slot in place of the word per slot a
-/// shared table takes. `bits` is `(slots + 7) / 8` bytes.
-void meld_group_claims_from_launch(uint8_t *bits, const MeldSlotClaim *claims, int64_t slots);
 
 } // extern "C"
 
