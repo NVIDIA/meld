@@ -31,32 +31,12 @@
 
 namespace mlir::meld {
 
-//===----------------------------------------------------------------------===//
-// Values as the generated code carries them
-//===----------------------------------------------------------------------===//
-
-/// One field of the row being computed. A type that admits NULL is two
-/// registers, the payload and the flag saying the payload means nothing; a
-/// type that does not is the payload alone. A NULL's payload is zero, so
-/// that code reading it without consulting the flag still reads something
-/// defined.
-struct FieldValue {
-  Value payload;
-  Value isNull;
-
-  bool nullable() const { return static_cast<bool>(isNull); }
-};
-
-//===----------------------------------------------------------------------===//
-// EmitContext
-//===----------------------------------------------------------------------===//
-
 /// What the emitters of one unit share. It is held by reference rather than
 /// copied, because the location is ambient and moves: a helper shared by
 /// every row is built under its own location, and every emitter writing
 /// into it has to see that rather than the location of the row that first
 /// asked for it.
-class EmitContext : public FoldContext {
+class EmitContext : public EmitSite {
 public:
   EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
               UnitTarget unitTarget, const DictionaryMap *dictionaries)

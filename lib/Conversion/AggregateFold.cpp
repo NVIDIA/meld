@@ -21,15 +21,13 @@ class SumFold : public AggregateFold {
 public:
   StringRef name() const override { return "sum"; }
 
-  Value identity(FoldContext &context, Type payload) const override {
-    return context.zeroOf(payload);
-  }
+  Value identity(EmitSite &site, Type payload) const override { return site.zeroOf(payload); }
 
-  Value emitFold(FoldContext &context, Value running, Value value, Value) const override {
-    OpBuilder &builder = context.builder();
+  Value emitFold(EmitSite &site, Value running, Value value, Value) const override {
+    OpBuilder &builder = site.builder();
     if (isa<FloatType>(running.getType()))
-      return builder.create<arith::AddFOp>(context.loc(), running, value);
-    return builder.create<arith::AddIOp>(context.loc(), running, value);
+      return builder.create<arith::AddFOp>(site.loc(), running, value);
+    return builder.create<arith::AddIOp>(site.loc(), running, value);
   }
 
   std::optional<LLVM::AtomicBinOp> atomicFold(Type payload) const override {
@@ -46,13 +44,10 @@ public:
   /// a flag to say.
   bool tracksSeen() const override { return false; }
 
-  Value identity(FoldContext &context, Type payload) const override {
-    return context.zeroOf(payload);
-  }
+  Value identity(EmitSite &site, Type payload) const override { return site.zeroOf(payload); }
 
-  Value emitFold(FoldContext &context, Value running, Value, Value) const override {
-    return context.builder().create<arith::AddIOp>(context.loc(), running,
-                                                   context.oneOf(running.getType()));
+  Value emitFold(EmitSite &site, Value running, Value, Value) const override {
+    return site.builder().create<arith::AddIOp>(site.loc(), running, site.oneOf(running.getType()));
   }
 
   std::optional<LLVM::AtomicBinOp> atomicFold(Type) const override {
@@ -67,21 +62,21 @@ public:
 
   StringRef name() const override { return wantLeast_ ? "min" : "max"; }
 
-  Value identity(FoldContext &context, Type payload) const override {
-    OpBuilder &builder = context.builder();
+  Value identity(EmitSite &site, Type payload) const override {
+    OpBuilder &builder = site.builder();
     if (auto floatType = dyn_cast<FloatType>(payload))
-      return context.constantOf(builder.getFloatAttr(
+      return site.constantOf(builder.getFloatAttr(
           floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast_)));
 
     auto intType = cast<IntegerType>(payload);
     APInt far = wantLeast_ ? APInt::getSignedMaxValue(intType.getWidth())
                            : APInt::getSignedMinValue(intType.getWidth());
-    return context.constantOf(builder.getIntegerAttr(intType, far));
+    return site.constantOf(builder.getIntegerAttr(intType, far));
   }
 
-  Value emitFold(FoldContext &context, Value running, Value value, Value seen) const override {
-    OpBuilder &builder = context.builder();
-    Location loc = context.loc();
+  Value emitFold(EmitSite &site, Value running, Value value, Value seen) const override {
+    OpBuilder &builder = site.builder();
+    Location loc = site.loc();
 
     Value against =
         isa<FloatType>(running.getType())
