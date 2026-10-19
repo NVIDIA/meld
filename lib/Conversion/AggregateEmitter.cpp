@@ -55,14 +55,12 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     StringRef key = functionOp.getName();
     StringRef name = key.take_front(key.find(':'));
 
-    std::optional<MeasureFold> layout = measureFoldOf(key);
-    if (!layout)
-      return measureOp.emitError() << "no lowering for the aggregate function '" << key << "'";
+    bool averages = measureNeedsCount(key);
 
     Type fieldType = measureOp.getResult().getType();
     Accumulator accumulator;
     // An average folds as the sum of its values, with a count beside it.
-    accumulator.fold = aggregateFoldFor(layout->averages ? "sum" : name);
+    accumulator.fold = aggregateFoldFor(averages ? "sum" : name);
     accumulator.payload = context_.payloadType(fieldType);
     accumulator.hasArgument = !measureOp.getArguments().empty();
 
@@ -94,7 +92,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     // the widening comes before it and the checks above, which are about
     // what the plan asked for, come before the widening.
     Type columnType = fieldType;
-    if (layout->averages) {
+    if (averages) {
       std::optional<Type> sumType = averageSumType(fieldType);
       if (!sumType)
         return measureOp.emitError() << "no lowering for an average of " << fieldType;
@@ -141,7 +139,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
     Value argument = accumulator.hasArgument ? measureOp.getArguments().front() : Value();
     addColumn(accumulator, columnType, argument);
-    if (!layout->averages)
+    if (!averages)
       continue;
 
     // An average is the sum just added and a count of the values that

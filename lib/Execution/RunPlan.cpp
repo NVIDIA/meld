@@ -527,13 +527,11 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
       return measureOp.emitError() << "callee is not declared in this plan";
 
     StringRef key = functionOp.getName();
-    std::optional<MeasureFold> layout = measureFoldOf(key);
-    if (!layout)
-      return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
+    bool averages = measureNeedsCount(key);
 
     // An average arrives as the sum of its values, which is what folds.
     const AggregateCombine *combining =
-        aggregateCombineFor(layout->averages ? "sum" : bareFunctionName(key));
+        aggregateCombineFor(averages ? "sum" : bareFunctionName(key));
     if (!combining)
       return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
 
@@ -541,7 +539,7 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
     auto column = static_cast<unsigned>(unit.fieldTypes.size());
     unit.aggregation.measures.push_back(combining);
     unit.columns.push_back({column, std::nullopt});
-    if (!layout->averages) {
+    if (!averages) {
       unit.fieldTypes.push_back(fieldType);
       continue;
     }
