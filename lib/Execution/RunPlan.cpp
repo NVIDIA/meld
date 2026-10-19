@@ -245,30 +245,18 @@ int64_t groupTableCeiling(const Launch &launch, ArrayRef<int64_t> reach = {}) {
 
 /// The room one launch's output buffers are given: enough rows for
 /// whatever a unit may write there, running `launch` over `lanes` lanes.
+/// Not for a unit that groups, whose buffers are a hash table and whose
+/// room is its slots.
 ///
 /// A lane that aggregates leaves one row and a lane with no rows leaves
 /// none, so there are as many rows as the smaller of the lanes and the
 /// rows that start one. Anything else passes rows through at most, since
-/// nothing widens a launch past the pairs a join makes of it. A unit that
-/// groups reads its buffers as one hash table shared by every lane
-/// instead, and its room is the table's slots rather than a row per lane.
+/// nothing widens a launch past the pairs a join makes of it.
 ///
 /// A launch covers every fragment of its share, which is what one set of
-/// buffers across them means: the rows go on landing after one another,
-/// and a group met in two fragments is one group of one table.
+/// buffers across them means: the rows go on landing after one another.
 arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &launch,
                                       int64_t lanes) {
-  if (unit.aggregation.groups()) {
-    // A join multiplies the rows but not the groups, which are the
-    // distinct keys of whatever the rows are made of, so the guess is of
-    // the table the launch reads first. The ceiling is of the pairs,
-    // because that is what a group cannot be more numerous than, and it
-    // is also what the doubling has to be allowed to reach.
-    int64_t slots = unit.groupTableSlots > 0 ? roundedGroupTableCapacity(unit.groupTableSlots)
-                                             : initialGroupTableCapacity(launch.drivingRows());
-    return std::min(slots, groupTableCeiling(launch, unit.reach));
-  }
-
   // Never nothing: an aggregating unit leaves a row behind whether it saw
   // one or not, so a launch of no rows is still written to.
   if (unit.aggregation.aggregates)
@@ -296,49 +284,58 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 /// returns the rows it produced. `attempt` is the launch itself, given the
 /// room for its output buffers and the probe limit of the table over them.
 ///
-/// The one place a reported code is read, and so the one place the policy
-/// for one lives: a group table outgrown is run again over twice the
-/// slots, up to the table that cannot be outgrown; output buffers
-/// outgrown are run again over exactly as many rows as the launch turned
-/// out to want; and anything else ends the query.
-///
-/// The two are told apart by what a full one can say about itself. A
-/// table that ran out of slots cannot say how many groups it would have
-/// held — it could not put them anywhere to count them — so the slots
-/// double until they fit. A unit that ran out of rows counted every row
-/// it could not write, so there is nothing to search for: the attempt
-/// after the first is the last.
+/// The one place a reported code is read, and the two kinds of room are
+/// told apart by what a full one can say about itself. A unit that ran
+/// out of rows counted every row it could not write, so there is nothing
+/// to search for: the attempt after the first is the last. A table that
+/// ran out of slots cannot say how many groups it would have held — it
+/// could not put them anywhere to count them — so it is asked for a
+/// bigger one until it fits, and how much bigger is the sizing's to say
+/// rather than this loop's.
 template <typename Attempt>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Attempt attempt) {
-  int64_t mostSlots = groupTableCeiling(launch, unit.reach);
+  if (unit.aggregation.groups()) {
+    // A join multiplies the rows but not the groups, which are the
+    // distinct keys of whatever the rows are made of, so the guess is of
+    // the table the launch reads first. The ceiling is of the pairs,
+    // because that is what a group cannot be more numerous than, and it
+    // is also what the growing has to be allowed to reach.
+    GroupTableSizing sizing(launch.drivingRows(), groupTableCeiling(launch, unit.reach),
+                            unit.groupTableSlots);
+    for (;;) {
+      ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(sizing.slots(), sizing.probeLimit()));
+
+      const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
+      if (!stopped)
+        return std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answered));
+
+      if (stopped->status != meldStatusGroupTableFull)
+        return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
+
+      // Checked rather than relied upon: room that does not grow loops
+      // for ever.
+      if (!sizing.grow())
+        return arrow::Status::ExecutionError("a group table of ", sizing.slots(),
+                                             " slots had no room for the groups the launch met");
+    }
+  }
+
   ARROW_ASSIGN_OR_RAISE(int64_t capacity, outputCapacity(unit, launch, lanes));
   for (;;) {
-    ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered,
-                          attempt(capacity, groupProbeLimit(capacity, mostSlots)));
+    ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(capacity, /*probeLimit=*/0));
 
     const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
     if (!stopped)
       return std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answered));
 
-    // Both widenings are checked rather than relied upon: room that does
-    // not grow loops for ever.
-    if (stopped->status == meldStatusOutputFull) {
-      if (stopped->roomNeeded <= capacity)
-        return arrow::Status::ExecutionError("a compiled unit asked for room for ",
-                                             stopped->roomNeeded, " rows, which it already had");
-      capacity = stopped->roomNeeded;
-      continue;
-    }
-
-    if (stopped->status != meldStatusGroupTableFull)
+    if (stopped->status != meldStatusOutputFull)
       return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
 
-    int64_t wider = nextGroupTableCapacity(capacity, mostSlots);
-    if (wider <= capacity)
-      return arrow::Status::ExecutionError("a group table of ", capacity,
-                                           " slots had no room for the groups the launch met");
-    capacity = wider;
+    if (stopped->roomNeeded <= capacity)
+      return arrow::Status::ExecutionError("a compiled unit asked for room for ",
+                                           stopped->roomNeeded, " rows, which it already had");
+    capacity = stopped->roomNeeded;
   }
 }
 

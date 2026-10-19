@@ -110,6 +110,36 @@ inline int64_t groupProbeLimit(int64_t slots, int64_t mostSlots) {
   return std::min<int64_t>(slots, probeSlots);
 }
 
+/// The table a grouped launch is given, and the tables it is given after
+/// that one turns out too small. The whole of what the loop running those
+/// launches knows about how big a table should be.
+class GroupTableSizing {
+public:
+  /// The table a launch over `rows` rows starts with, which is never
+  /// grown past `mostSlots`. `asked` is the size the run was told to
+  /// use, or nothing to guess from the rows.
+  GroupTableSizing(int64_t rows, int64_t mostSlots, int64_t asked = 0)
+      : mostSlots_(mostSlots), slots_(std::min(asked > 0 ? roundedGroupTableCapacity(asked)
+                                                         : initialGroupTableCapacity(rows),
+                                               mostSlots)) {}
+
+  int64_t slots() const { return slots_; }
+  int64_t probeLimit() const { return groupProbeLimit(slots_, mostSlots_); }
+
+  /// Grows to the next table to try, answering whether there was one.
+  bool grow() {
+    int64_t wider = nextGroupTableCapacity(slots_, mostSlots_);
+    if (wider <= slots_)
+      return false;
+    slots_ = wider;
+    return true;
+  }
+
+private:
+  int64_t mostSlots_;
+  int64_t slots_;
+};
+
 } // namespace mlir::meld
 
 #endif // MELD_EXECUTION_GROUPTABLESIZING_H
