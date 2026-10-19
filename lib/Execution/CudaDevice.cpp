@@ -12,7 +12,6 @@
 
 #include "HostGroupTable.h"
 
-#include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/DeviceRuntime.h"
 #include "meld/Runtime/GroupTable.h"
@@ -480,10 +479,12 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
 /// themselves, which is why there is no room here for any.
 class DeviceGroupTable : public GroupTableStorage {
 public:
-  /// A table of `slots` slots over `outputs`, which must have room for
-  /// them. The claims arrive cleared, which reads as an empty table.
+  /// A table of `slots` slots over `columns`, the output buffers as the
+  /// card writes them, whose groups are read back out of `answer`. The
+  /// claims arrive cleared, which reads as an empty table.
   static arrow::Result<std::unique_ptr<DeviceGroupTable>>
-  over(const arrow::Schema &schema, LaunchOutputs &outputs, GroupShape groups, int64_t slots);
+  over(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
+       GroupShape groups, int64_t slots);
 
   llvm::ArrayRef<void *> unitPointers() const override { return unitPointers_; }
 
@@ -505,25 +506,14 @@ private:
   llvm::SmallVector<void *, 1> unitPointers_;
 };
 
-arrow::Result<std::unique_ptr<DeviceGroupTable>> DeviceGroupTable::over(const arrow::Schema &schema,
-                                                                        LaunchOutputs &outputs,
-                                                                        GroupShape groups,
-                                                                        int64_t slots) {
+arrow::Result<std::unique_ptr<DeviceGroupTable>>
+DeviceGroupTable::over(ArrayRef<MeldColumn> columns,
+                       ArrayRef<std::shared_ptr<arrow::ArrayData>> answer, GroupShape groups,
+                       int64_t slots) {
   auto table = std::unique_ptr<DeviceGroupTable>(new DeviceGroupTable);
   table->slots_ = slots;
   table->groups_ = groups;
-  table->answer_ = outputs.host;
-
-  llvm::SmallVector<MeldColumn> columns;
-  for (auto [field, column] : llvm::zip_equal(schema.fields(), outputs.device.columns)) {
-    std::optional<int32_t> bytes = valueBytesOf(*field->type());
-    if (!bytes)
-      return arrow::Status::NotImplemented("no grouping of a column of type ",
-                                           field->type()->ToString());
-    columns.push_back(MeldColumn{
-        reinterpret_cast<void *>(column.values->get()),
-        reinterpret_cast<uint8_t *>(column.hasValidity ? column.validity->get() : 0), *bytes});
-  }
+  table->answer_.assign(answer.begin(), answer.end());
 
   ARROW_ASSIGN_OR_RAISE(table->claims_,
                         DeviceBuffer::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim))));
@@ -540,6 +530,19 @@ arrow::Result<std::unique_ptr<DeviceGroupTable>> DeviceGroupTable::over(const ar
   table->unitPointers_.push_back(reinterpret_cast<void *>(table->descriptor_.get()));
   return table;
 }
+
+class DeviceHashTable : public GroupTableAllocator {
+public:
+  StringRef name() const override { return "hash"; }
+
+  arrow::Result<std::unique_ptr<GroupTableStorage>>
+  allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
+           GroupShape groups, int64_t slots) const override {
+    ARROW_ASSIGN_OR_RAISE(std::unique_ptr<DeviceGroupTable> table,
+                          DeviceGroupTable::over(columns, answer, groups, slots));
+    return std::unique_ptr<GroupTableStorage>(std::move(table));
+  }
+};
 
 /// The tables a launch pairs by key, on the device: each one's arrays and
 /// descriptor, and the array of pointers a unit reaches them through.
@@ -702,8 +705,9 @@ arrow::Result<int64_t> DeviceGroupTable::compact() {
                                        static_cast<int64_t>(claims.size() * sizeof(MeldSlotClaim))),
                           "read back which slots hold a group");
 
+  ARROW_ASSIGN_OR_RAISE(SmallVector<MeldColumn> columns, answerColumns(answer_));
   ARROW_ASSIGN_OR_RAISE(std::unique_ptr<HostGroupTable> host,
-                        HostGroupTable::over(answer_, groups_, slots_));
+                        HostGroupTable::over(columns, groups_, slots_));
 
   // A slot a launch took says so in a word of its own, which is what it
   // takes to claim one with a single atomic. The table over the copies
@@ -894,6 +898,11 @@ CudaDevice::~CudaDevice() {
 arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open() {
   MELD_CUDA_RETURN_NOT_OK(cuInit(0), "reach the driver");
 
+  // Where this target puts a group table, said once the target is known
+  // to be reachable at all.
+  static const DeviceHashTable hash;
+  registerGroupTableAllocator(Target::Gpu, &hash);
+
   int count = 0;
   MELD_CUDA_RETURN_NOT_OK(cuDeviceGetCount(&count), "count the GPUs");
   if (count == 0)
@@ -976,8 +985,23 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
   ARROW_ASSIGN_OR_RAISE(prepared->joins, joinTablesToDevice(joins));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(prepared->table, DeviceGroupTable::over(*outputSchema, prepared->outputs,
-                                                                  groups, outputCapacity));
+    const GroupTableAllocator *allocator =
+        groupTableAllocatorFor(Target::Gpu, defaultGroupTableKind);
+    if (!allocator)
+      return arrow::Status::NotImplemented("a GPU puts no group table of kind '",
+                                           defaultGroupTableKind.str(), "'");
+
+    // The widths and the validity each column admits are the answer's;
+    // where the launch writes them is the card's.
+    ARROW_ASSIGN_OR_RAISE(SmallVector<MeldColumn> columns, answerColumns(prepared->outputs.host));
+    for (auto [column, device] : llvm::zip_equal(columns, prepared->outputs.device.columns)) {
+      column.values = reinterpret_cast<void *>(device.values->get());
+      column.validity =
+          reinterpret_cast<uint8_t *>(device.hasValidity ? device.validity->get() : 0);
+    }
+
+    ARROW_ASSIGN_OR_RAISE(prepared->table, allocator->allocate(columns, prepared->outputs.host,
+                                                               groups, outputCapacity));
 
     // What the columns cannot say about the table follows them, exactly
     // as on the CPU: the table's own pointers after the last column's

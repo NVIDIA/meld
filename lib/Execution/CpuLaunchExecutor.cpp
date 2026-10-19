@@ -154,13 +154,22 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
   }
   prepared->outputPointers = flatten(outputs);
 
-  // What the columns cannot say about the table follows them, exactly as
-  // on a card: the table's own pointers after the last column's pair.
   if (groups.groups()) {
-    ARROW_ASSIGN_OR_RAISE(prepared->groupTable, makingRoom([&] {
-                            return HostGroupTable::over(prepared->outputData, groups,
-                                                        outputCapacity);
-                          }));
+    const GroupTableAllocator *allocator =
+        groupTableAllocatorFor(Target::Cpu, defaultGroupTableKind);
+    if (!allocator)
+      return arrow::Status::NotImplemented("this machine's cores put no group table of kind '",
+                                           defaultGroupTableKind.str(), "'");
+
+    // The launch writes the very buffers the answer is assembled from, so
+    // both of these are the same columns.
+    ARROW_ASSIGN_OR_RAISE(SmallVector<MeldColumn> columns, answerColumns(prepared->outputData));
+    ARROW_ASSIGN_OR_RAISE(prepared->groupTable, allocator->allocate(columns, prepared->outputData,
+                                                                    groups, outputCapacity));
+
+    // What the columns cannot say about the table follows them, exactly
+    // as on a card: the table's own pointers after the last column's
+    // pair.
     llvm::append_range(prepared->outputPointers, prepared->groupTable->unitPointers());
   }
 

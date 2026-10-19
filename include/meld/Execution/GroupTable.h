@@ -37,11 +37,21 @@
 #ifndef MELD_EXECUTION_GROUPTABLE_H
 #define MELD_EXECUTION_GROUPTABLE_H
 
+#include "mlir/Support/LLVM.h"
+
+#include "llvm/ADT/StringRef.h"
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 
 namespace mlir::meld {
+
+/// The kind of table a plan that names none is given. A kind's name is
+/// what both halves of it answer to: the code that fills a table in
+/// (`Conversion/GroupTableKind.h`) and the storage it is filled into
+/// (`Execution/GroupTableStorage.h`).
+inline constexpr StringLiteral defaultGroupTableKind = "hash";
 
 /// How a unit that groups reads its output buffers: the first
 /// `keyColumns` of them hold a group's keys and the rest its measures,

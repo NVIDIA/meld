@@ -8,6 +8,7 @@ set(MELD_EXECUTION_SOURCES
   CompilationPipeline.cpp
   CpuLaunchExecutor.cpp
   FragmentCache.cpp
+  GroupTableStorage.cpp
   HostGroupTable.cpp
   JitEngine.cpp
   LiteralBuffer.cpp

@@ -25,6 +25,7 @@
 #define MELD_CONVERSION_GROUPTABLEKIND_H
 
 #include "meld/Conversion/EmitSite.h"
+#include "meld/Execution/GroupTable.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
@@ -123,9 +124,6 @@ void registerGroupTableKind(const GroupTableKind *kind);
 
 /// The table `name` asks for, or null where none answers to it.
 const GroupTableKind *groupTableKindFor(StringRef name);
-
-/// The table a plan that names none is given.
-inline constexpr StringLiteral defaultGroupTableKind = "hash";
 
 } // namespace mlir::meld
 
