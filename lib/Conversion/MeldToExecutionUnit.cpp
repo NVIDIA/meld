@@ -80,7 +80,7 @@
 // count it is the quotient of, in two columns rather than one, and the
 // division is left to the answer along with the choice above. That is the
 // one place where a unit writes a column the plan never asked for, and
-// `measureNeedsCount` is where both ends agree on which one.
+// `MeasureLayout.h` is where both ends agree on which one.
 //
 //===----------------------------------------------------------------------===//
 

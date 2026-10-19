@@ -231,34 +231,11 @@ inline std::string_view bareFunctionName(std::string_view key) {
   return key.substr(0, key.find(':'));
 }
 
-/// Whether a unit is asked for `name` as the sum of its values and a
-/// count of them in a 64-bit column directly after it, rather than as
-/// the one column the measure answers from.
-///
-/// Almost every aggregate is a single running total that folds into
-/// itself: a sum of sums is a sum, a least of leasts is the least, so a
-/// call can answer for the rows it was handed and the calls can be folded
-/// afterwards. An average is the one that cannot — the average of two
-/// calls' averages is not the average of their rows, in whatever order
-/// they are folded.
-///
-/// The sum does not go in the column the average would have answered
-/// from, because it does not fit there: values near the top of their type
-/// add up past it long before their average leaves it. It goes in a
-/// column of the wider type `averageSumType` gives, and the quotient
-/// narrows back to the answer's own. That is the whole of the layout both
-/// ends have to agree on, and both ends ask this one function for it.
-///
-/// Neither the unit nor the folding knows that pair was ever an average.
-/// The sum folds as a sum and the count as a count, which is the whole of
-/// why the calls still combine, and the division waits until both are
-/// final — one pass over the groups where the answer is assembled, rather
-/// than anything a row pays for.
-inline bool measureNeedsCount(std::string_view name) {
-  // The count an average keeps is of the values it averages and not of the
-  // rows it saw, so it counts exactly the rows the sum adds.
-  return bareFunctionName(name) == "avg";
-}
+/// A measure is not always one column of a unit: almost every aggregate
+/// is a single running total that folds into itself, but an average is
+/// asked for as the sum and the count it is the quotient of, because
+/// those are what fold. `Conversion/MeasureLayout.h` is where the two
+/// ends agree on which columns a measure comes to.
 
 } // namespace mlir::meld
 

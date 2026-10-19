@@ -9,7 +9,6 @@
 #include "AggregateEmitter.h"
 
 #include "meld/Conversion/MeasureLayout.h"
-#include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/GroupTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -92,16 +91,6 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
         return measureOp.emitError()
                << "'" << name << "' over " << valueTypeOf(argumentType) << " not supported yet";
     }
-
-    // An average of no values is NULL and has no second answer to fall
-    // back on. A sum of none can be handed back as the zero it started
-    // from, which is what a sum answering in a type admitting no NULL
-    // does; a quotient by a count of zero is not a number at all, so
-    // there is nothing for this one to hand back. Substrait asks the
-    // same, declaring every average it has nullable.
-    if (measureNeedsCount(key) && !isa<NullableType>(fieldType))
-      return measureOp.emitError()
-             << "no lowering for an average answering in a type admitting no NULL";
 
     Value argument = hasArgument ? measureOp.getArguments().front() : Value();
     for (auto [column, fold] : llvm::zip_equal(*columns, folds)) {
