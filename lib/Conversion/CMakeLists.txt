@@ -4,6 +4,7 @@ add_mlir_library(MLIRMeldConversion
   ColumnAccess.cpp
   EmitContext.cpp
   GroupEmitter.cpp
+  MeasureLayout.cpp
   MeldToExecutionUnit.cpp
   RowExpressionEmitter.cpp
   RowKeys.cpp
