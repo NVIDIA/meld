@@ -9,6 +9,7 @@
 #include "meld/Execution/RunPlan.h"
 
 #include "meld/Config.h"
+#include "meld/Conversion/MeasureLayout.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/AnswerDecode.h"
 #include "meld/Execution/AnswerOrdering.h"
@@ -527,36 +528,24 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
       return measureOp.emitError() << "callee is not declared in this plan";
 
     StringRef key = functionOp.getName();
-    bool averages = measureNeedsCount(key);
+    FailureOr<SmallVector<MeasureColumn>> columns = measureColumnsOf(measureOp, key);
+    if (failed(columns))
+      return failure();
 
-    // An average arrives as the sum of its values, which is what folds.
-    const AggregateCombine *combining =
-        aggregateCombineFor(averages ? "sum" : bareFunctionName(key));
-    if (!combining)
-      return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
+    // Every column folds as itself, which is what lets the launches be
+    // folded at all; what makes two of them an average is the division
+    // of the one by the other, and that waits for the answer.
+    unit.columns.push_back({static_cast<unsigned>(unit.fieldTypes.size()), std::nullopt});
+    for (const MeasureColumn &column : *columns) {
+      const AggregateCombine *combining = aggregateCombineFor(column.fold);
+      if (!combining)
+        return measureOp.emitError() << "no combining for the aggregate function '" << key << "'";
 
-    Type fieldType = measureOp.getResult().getType();
-    auto column = static_cast<unsigned>(unit.fieldTypes.size());
-    unit.aggregation.measures.push_back(combining);
-    unit.columns.push_back({column, std::nullopt});
-    if (!averages) {
-      unit.fieldTypes.push_back(fieldType);
-      continue;
+      if (!column.holdsAnswer)
+        unit.columns.back().counts = static_cast<unsigned>(unit.fieldTypes.size());
+      unit.aggregation.measures.push_back(combining);
+      unit.fieldTypes.push_back(column.fieldType);
     }
-
-    // The column just added holds the sum, in the wider type a sum of
-    // these values needs, and the one after it the count of the values
-    // that went into it. Both fold as themselves, which is what lets the
-    // launches be folded at all; what makes them an average is the division
-    // by the one and the narrowing back to the other, and that happens
-    // where the answer is assembled.
-    std::optional<Type> sumType = averageSumType(fieldType);
-    if (!sumType)
-      return measureOp.emitError() << "no combining for an average of " << fieldType;
-    unit.fieldTypes.push_back(*sumType);
-    unit.aggregation.measures.push_back(aggregateCombineFor("count"));
-    unit.fieldTypes.push_back(IntegerType::get(aggregateOp.getContext(), 64));
-    unit.columns.back().counts = column + 1;
   }
   return unit;
 }

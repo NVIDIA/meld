@@ -23,7 +23,6 @@
 #include "RowExpressionEmitter.h"
 
 #include "meld/Dialect/Meld/IR/MeldOps.h"
-#include "meld/Execution/ExecutionUnitABI.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"

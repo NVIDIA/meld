@@ -9,6 +9,7 @@
 #include "AggregateEmitter.h"
 
 #include "meld/Conversion/MeasureLayout.h"
+#include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/GroupTable.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
