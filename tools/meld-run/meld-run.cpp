@@ -95,9 +95,14 @@ cl::opt<unsigned> gridSize("gpu-grid-size",
 
 cl::opt<int64_t>
     groupTableSlots("group-table-slots",
-                    cl::desc("Start a grouped unit's hash table at this many slots, rounded "
+                    cl::desc("Start a grouped unit's table at this many slots, rounded "
                              "up to a power of two (0 to guess from the rows)"),
                     cl::value_desc("n"), cl::init(0));
+
+cl::opt<std::string>
+    groupTable("group-table",
+               cl::desc("The kind of table a grouped unit keeps its running totals in"),
+               cl::value_desc("kind"), cl::init(mlir::meld::defaultGroupTableKind.str()));
 
 cl::opt<int64_t>
     fragmentCacheBytes("fragment-cache-bytes",
@@ -216,7 +221,8 @@ int main(int argc, char **argv) {
   // Compiling a plan for a GPU does not need one, and neither does reading
   // what came out, so this happens before any table is opened.
   if (printPtx) {
-    FailureOr<std::string> ptx = compileToPtx(*module, architecture, &dictionaries);
+    FailureOr<std::string> ptx =
+        compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3, groupTable);
     if (failed(ptx))
       return 1;
     llvm::outs() << *ptx;
@@ -276,6 +282,7 @@ int main(int argc, char **argv) {
   options.blockSize = blockSize;
   options.gridSize = gridSize;
   options.groupTableSlots = groupTableSlots;
+  options.groupTable = groupTable;
   if (fragmentCacheBytes >= 0)
     options.hostFragmentCacheBytes = fragmentCacheBytes;
   if (gpuFragmentCacheBytes >= 0)

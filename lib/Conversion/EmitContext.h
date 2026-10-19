@@ -39,9 +39,9 @@ namespace mlir::meld {
 class EmitContext : public EmitSite {
 public:
   EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
-              UnitTarget unitTarget, const DictionaryMap *dictionaries)
+              UnitTarget unitTarget, const DictionaryMap *dictionaries, StringRef groupTable)
       : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
-        unitTarget_(unitTarget), dictionaries_(dictionaries) {}
+        unitTarget_(unitTarget), dictionaries_(dictionaries), groupTable_(groupTable) {}
 
   OpBuilder &builder() override { return builder_; }
 
@@ -57,6 +57,9 @@ public:
   SymbolTable &planSymbols() const { return planSymbols_; }
 
   bool onGpu() const { return unitTarget_ == UnitTarget::Gpu; }
+
+  /// The kind of table a grouped unit is to keep its running totals in.
+  StringRef groupTable() const { return groupTable_; }
 
   /// The dictionary serving `domain`, or null where none is bound to it.
   const Dictionary *dictionaryFor(StringRef domain) const;
@@ -134,6 +137,7 @@ private:
   SymbolTable &planSymbols_;
   UnitTarget unitTarget_;
   const DictionaryMap *dictionaries_;
+  StringRef groupTable_;
 
   /// Constants cache, by function.
   DenseMap<std::pair<Block *, Attribute>, Value> constants_;

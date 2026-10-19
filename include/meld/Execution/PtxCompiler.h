@@ -21,6 +21,7 @@
 
 #include "meld/Config.h"
 #include "meld/Execution/Dictionary.h"
+#include "meld/Execution/GroupTable.h"
 
 #if MELD_ENABLE_NVPTX
 
@@ -46,7 +47,8 @@ void registerPtxDialects(DialectRegistry &registry);
 /// same units go through the backend once in a process.
 FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture,
                                     const DictionaryMap *dictionaries = nullptr,
-                                    unsigned optimise = 3);
+                                    unsigned optimise = 3,
+                                    StringRef groupTable = defaultGroupTableKind);
 
 /// The architecture to compile for when nothing says otherwise. Every GPU
 /// Meld is likely to meet can load PTX built for this and assemble it for

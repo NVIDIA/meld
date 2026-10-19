@@ -11,6 +11,7 @@
 
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/GroupTable.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
@@ -39,7 +40,8 @@ public:
   /// the same units; `module` carries those values away afterwards, as
   /// `LiteralBuffer.h` says.
   static FailureOr<std::shared_ptr<JitEngine>>
-  compile(ModuleOp module, const DictionaryMap *dictionaries = nullptr, unsigned optimise = 3);
+  compile(ModuleOp module, const DictionaryMap *dictionaries = nullptr, unsigned optimise = 3,
+          StringRef groupTable = defaultGroupTableKind);
 
   ~JitEngine();
 

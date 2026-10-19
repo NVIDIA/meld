@@ -10,6 +10,7 @@
 #define MELD_CONVERSION_MELDTOEXECUTIONUNIT_H
 
 #include "meld/Execution/Dictionary.h"
+#include "meld/Execution/GroupTable.h"
 
 #include <memory>
 
@@ -39,9 +40,15 @@ enum class UnitTarget {
 /// `dictionaries` is what the plan's domains are resolved against, and has
 /// to outlive the pass. A plan with no dictionary-encoded literal needs
 /// none, which is why it may be null.
+///
+/// `groupTable` names the kind of table a grouped unit keeps its running
+/// totals in; see `Conversion/GroupTableKind.h`. Whoever runs the units
+/// has to put a table of that kind where they will look for it, so the
+/// two are told the same name.
 std::unique_ptr<Pass>
 createConvertMeldToExecutionUnitPass(UnitTarget target = UnitTarget::Cpu,
-                                     const DictionaryMap *dictionaries = nullptr);
+                                     const DictionaryMap *dictionaries = nullptr,
+                                     StringRef groupTable = defaultGroupTableKind);
 
 } // namespace meld
 } // namespace mlir

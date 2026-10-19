@@ -212,8 +212,10 @@ struct CompiledUnit {
   GpuLaunchShape gpuLaunchShape;
 #endif
 
-  /// What `RunOptions::groupTableSlots` asked for, or nothing.
+  /// What `RunOptions::groupTableSlots` asked for, or nothing, and the
+  /// kind of table the unit was built to fill in.
   int64_t groupTableSlots = 0;
+  StringRef groupTable;
 
   /// The tables the unit pairs by key, in the order it probes them.
   SmallVector<const MeldJoinTable *> joins;
@@ -347,7 +349,7 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
   return runOverRoomEnough(
       unit, launch, /*lanes=*/1,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
-        GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
+        GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
         ARROW_ASSIGN_OR_RAISE(
             CpuLaunchExecutor prepared,
             CpuLaunchExecutor::prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
@@ -372,7 +374,7 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
   return runOverRoomEnough(
       unit, launch, shape.lanes(),
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
-        GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit};
+        GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
         ARROW_ASSIGN_OR_RAISE(
             CudaLaunchExecutor prepared,
             unit.device->prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
@@ -444,6 +446,7 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   CompiledUnit unit;
   unit.aggregation = aggregation;
   unit.groupTableSlots = options.groupTableSlots;
+  unit.groupTable = options.groupTable;
   if (index < plan.literals.size())
     unit.literals = plan.literals[index];
 
@@ -882,7 +885,8 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
                                     const RunOptions &options) {
   CompiledPlan compiledPlan;
   if (options.target == Target::Cpu) {
-    FailureOr<std::shared_ptr<JitEngine>> compiled = JitEngine::compile(module, &dictionaries);
+    FailureOr<std::shared_ptr<JitEngine>> compiled =
+        JitEngine::compile(module, &dictionaries, /*optimise=*/3, options.groupTable);
     if (failed(compiled))
       return failure();
     compiledPlan.engine = std::move(*compiled);
@@ -893,7 +897,8 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
       return emitError(module.getLoc()) << opened.status().message();
     compiledPlan.gpuDevice = std::move(*opened);
     FailureOr<std::string> ptx =
-        compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries);
+        compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries,
+                     /*optimise=*/3, options.groupTable);
     if (failed(ptx))
       return failure();
     if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())

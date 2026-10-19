@@ -985,11 +985,10 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
   ARROW_ASSIGN_OR_RAISE(prepared->joins, joinTablesToDevice(joins));
   ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
   if (groups.groups()) {
-    const GroupTableAllocator *allocator =
-        groupTableAllocatorFor(Target::Gpu, defaultGroupTableKind);
+    const GroupTableAllocator *allocator = groupTableAllocatorFor(Target::Gpu, groups.tableKind);
     if (!allocator)
       return arrow::Status::NotImplemented("a GPU puts no group table of kind '",
-                                           defaultGroupTableKind.str(), "'");
+                                           groups.tableKind.str(), "'");
 
     // The widths and the validity each column admits are the answer's;
     // where the launch writes them is the card's.

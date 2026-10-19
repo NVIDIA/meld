@@ -63,6 +63,10 @@ struct GroupShape {
   /// How far a probe may walk, or nothing to let it walk the whole table.
   int64_t probeLimit = 0;
 
+  /// Which kind of table, which whoever runs the unit has to put where
+  /// the unit will look for it. Has to outlive the launch.
+  StringRef tableKind = defaultGroupTableKind;
+
   bool groups() const { return keyColumns != 0; }
 
   /// What that comes to in a table of `slots` slots.

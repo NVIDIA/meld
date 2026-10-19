@@ -31,7 +31,8 @@ namespace meld {
 /// `dictionaries` is what the plans' domains are resolved against, and has
 /// to outlive the run.
 void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target,
-                              const DictionaryMap *dictionaries = nullptr);
+                              const DictionaryMap *dictionaries = nullptr,
+                              StringRef groupTable = defaultGroupTableKind);
 
 /// The execution units of `module` as text, which is everything the code
 /// compiled from them is decided by once the pipeline above has had them.

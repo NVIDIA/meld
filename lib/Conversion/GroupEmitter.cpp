@@ -40,9 +40,9 @@ LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFiel
         return aggregates_.identityOf(accumulator);
       });
 
-  const GroupTableKind *kind = groupTableKindFor(defaultGroupTableKind);
+  const GroupTableKind *kind = groupTableKindFor(context_.groupTable());
   if (!kind)
-    return op->emitError() << "no group table of kind '" << defaultGroupTableKind << "'";
+    return op->emitError() << "no group table of kind '" << context_.groupTable() << "'";
 
   slots_ = kind->open(*this);
   return success();

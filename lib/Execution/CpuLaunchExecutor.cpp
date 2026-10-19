@@ -155,11 +155,10 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
   prepared->outputPointers = flatten(outputs);
 
   if (groups.groups()) {
-    const GroupTableAllocator *allocator =
-        groupTableAllocatorFor(Target::Cpu, defaultGroupTableKind);
+    const GroupTableAllocator *allocator = groupTableAllocatorFor(Target::Cpu, groups.tableKind);
     if (!allocator)
       return arrow::Status::NotImplemented("this machine's cores put no group table of kind '",
-                                           defaultGroupTableKind.str(), "'");
+                                           groups.tableKind.str(), "'");
 
     // The launch writes the very buffers the answer is assembled from, so
     // both of these are the same columns.
