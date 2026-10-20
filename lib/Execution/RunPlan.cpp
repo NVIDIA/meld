@@ -22,6 +22,7 @@
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/GroupTable.h"
+#include "meld/Execution/GroupTableStorage.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/LiteralBuffer.h"
 #include "meld/Execution/PtxCompiler.h"
@@ -231,17 +232,16 @@ struct CompiledUnit {
   SmallVector<int64_t> likelyReach;
 };
 
-/// The slots a launch's group table is never grown past: twice its pairs,
-/// or the largest table there is where the pairs are more than a count of
-/// rows holds.
+/// The most groups a launch can meet, which is its pairs, and negative
+/// where there are more pairs than a count of rows holds.
 ///
 /// A pairing too big to count is not a pairing too big to group. The
 /// groups are the distinct keys and there are no more of them than the
 /// rows that went in, so what a count running out says here is only that
-/// it is not the thing deciding how big the table may get.
-int64_t groupTableCeiling(const Launch &launch, ArrayRef<int64_t> reach = {}) {
+/// it is not the thing deciding how big a table may get.
+int64_t mostGroupsOf(const Launch &launch, ArrayRef<int64_t> reach) {
   arrow::Result<int64_t> pairs = launch.pairedRows(reach);
-  return pairs.ok() ? maxGroupTableCapacity(*pairs) : maxGroupTableSlots;
+  return pairs.ok() ? *pairs : -1;
 }
 
 /// The room one launch's output buffers are given: enough rows for
@@ -291,21 +291,21 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 /// to search for: the attempt after the first is the last. A table that
 /// ran out of slots cannot say how many groups it would have held — it
 /// could not put them anywhere to count them — so it is asked for a
-/// bigger one until it fits, and how much bigger is the sizing's to say
-/// rather than this loop's.
+/// bigger one until it fits, and how big is the table's own to say.
 template <typename Attempt>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Attempt attempt) {
+runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Target target,
+                  Attempt attempt) {
   if (unit.aggregation.groups()) {
-    // A join multiplies the rows but not the groups, which are the
-    // distinct keys of whatever the rows are made of, so the guess is of
-    // the table the launch reads first. The ceiling is of the pairs,
-    // because that is what a group cannot be more numerous than, and it
-    // is also what the growing has to be allowed to reach.
-    GroupTableSizing sizing(launch.drivingRows(), groupTableCeiling(launch, unit.reach),
-                            unit.groupTableSlots);
+    const GroupTableAllocator *allocator = groupTableAllocatorFor(target, unit.groupTable);
+    if (!allocator)
+      return arrow::Status::NotImplemented(
+          targetName(target).str(), " puts no group table of kind '", unit.groupTable.str(), "'");
+
+    std::unique_ptr<GroupTableSizing> sizing = allocator->sizingFor(
+        {launch.drivingRows(), mostGroupsOf(launch, unit.reach), unit.groupTableSlots});
     for (;;) {
-      ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(sizing.slots(), sizing.probeLimit()));
+      ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(sizing->slots(), sizing->probeLimit()));
 
       const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
       if (!stopped)
@@ -316,8 +316,8 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
 
       // Checked rather than relied upon: room that does not grow loops
       // for ever.
-      if (!sizing.grow())
-        return arrow::Status::ExecutionError("a group table of ", sizing.slots(),
+      if (!sizing->grow())
+        return arrow::Status::ExecutionError("a group table of ", sizing->slots(),
                                              " slots had no room for the groups the launch met");
     }
   }
@@ -347,7 +347,7 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
                const std::shared_ptr<arrow::Schema> &outputSchema) {
   // One thread runs the whole of a launch, so it is the one lane there is.
   return runOverRoomEnough(
-      unit, launch, /*lanes=*/1,
+      unit, launch, /*lanes=*/1, Target::Cpu,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
         ARROW_ASSIGN_OR_RAISE(
@@ -372,7 +372,7 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
   GpuLaunchShape shape = unit.gpuLaunchShape.resolve(launch.drivingRows());
 
   return runOverRoomEnough(
-      unit, launch, shape.lanes(),
+      unit, launch, shape.lanes(), Target::Gpu,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
         ARROW_ASSIGN_OR_RAISE(

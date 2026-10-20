@@ -8,7 +8,7 @@
 
 #include "meld/Execution/CpuLaunchExecutor.h"
 
-#include "HostGroupTable.h"
+#include "HashGroupTable.h"
 
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/FragmentCache.h"

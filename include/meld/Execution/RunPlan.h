@@ -98,8 +98,9 @@ struct RunOptions {
   unsigned blockSize = 0;
   unsigned gridSize = 0;
 
-  /// The slots a grouped unit's table starts with, rounded up to a power
-  /// of two, or zero for the guess `initialGroupTableCapacity` makes.
+  /// The slots a grouped unit's table starts with, or zero for the table
+  /// to be sized from the rows. What a kind makes of the number is its
+  /// own: the hash table rounds it up to a power of two.
   int64_t groupTableSlots = 0;
 
   /// The kind of table a grouped unit keeps its running totals in. One

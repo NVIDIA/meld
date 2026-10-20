@@ -9,7 +9,7 @@ set(MELD_EXECUTION_SOURCES
   CpuLaunchExecutor.cpp
   FragmentCache.cpp
   GroupTableStorage.cpp
-  HostGroupTable.cpp
+  HashGroupTable.cpp
   JitEngine.cpp
   LiteralBuffer.cpp
   RunPlan.cpp

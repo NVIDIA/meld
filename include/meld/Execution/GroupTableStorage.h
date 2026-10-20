@@ -62,6 +62,43 @@ protected:
   GroupTableStorage() = default;
 };
 
+/// What one launch's table has to cope with, which is the whole of what
+/// the loop running that launch knows.
+struct GroupTableDemand {
+  /// The rows of the table the launch reads first. A join multiplies the
+  /// rows but not the groups, which are the distinct keys of whatever the
+  /// rows are made of, so a guess at the groups is a guess from these.
+  int64_t rows = 0;
+
+  /// The most groups the launch can meet, which is its pairs: a group is
+  /// a distinct key, and there are no more of those than rows for them to
+  /// appear in. Negative where a pairing makes more rows than a count of
+  /// them holds, a bound that is not a number bounding nothing.
+  int64_t mostGroups = 0;
+
+  /// The slots the run asked for, or nothing to be guessed at.
+  int64_t asked = 0;
+};
+
+/// How big a table of one kind is made, and how much bigger after one
+/// turns out too small. One per launch, growing being remembered.
+class GroupTableSizing {
+public:
+  virtual ~GroupTableSizing() = default;
+
+  /// The slots to run the launch over.
+  virtual int64_t slots() const = 0;
+
+  /// How far a probe may walk among them, or nothing for a table that is
+  /// not probed.
+  virtual int64_t probeLimit() const = 0;
+
+  /// Grows to the next table to try, answering whether there was one.
+  /// Having none ends the query, so a kind that cannot run out of room
+  /// answers no and is never asked twice.
+  virtual bool grow() = 0;
+};
+
 /// Where a table of one kind is put. A kind has one of these per target
 /// it runs on, and a target with none cannot run a plan asking for it.
 class GroupTableAllocator {
@@ -70,6 +107,10 @@ public:
 
   /// The kind it allocates, which is the name the emitter knows it by.
   virtual StringRef name() const = 0;
+
+  /// How big to make the tables of one launch, which is asked before any
+  /// of them is allocated.
+  virtual std::unique_ptr<GroupTableSizing> sizingFor(const GroupTableDemand &demand) const = 0;
 
   /// A table of `slots` slots over `columns` — the output columns as the
   /// launch writes them — which arrives cleared and ready to fill in.

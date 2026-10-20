@@ -1,4 +1,4 @@
-//===- HostGroupTable.h - A group table over Arrow buffers ------*- C++ -*-===//
+//===- HashGroupTable.h - Meld's own group table ----------------*- C++ -*-===//
 //
 // Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef MELD_EXECUTION_HOSTGROUPTABLE_H
-#define MELD_EXECUTION_HOSTGROUPTABLE_H
+#ifndef MELD_EXECUTION_HASHGROUPTABLE_H
+#define MELD_EXECUTION_HASHGROUPTABLE_H
 
 #include "meld/Execution/GroupTable.h"
 #include "meld/Execution/GroupTableStorage.h"
@@ -19,6 +19,30 @@
 #include <arrow/api.h>
 
 namespace mlir::meld {
+
+/// How big a hash table is made, and how much bigger after one turns out
+/// too small. Shared by the table on this machine's cores and the one on
+/// a card: the slot a hash lands in is its low bits either way, so both
+/// want a power of two, and both grow by doubling until the groups fit.
+///
+/// Low to start with on purpose: a slot is a row of the answer in every
+/// column, so sizing for every row being its own group spends twice the
+/// input per launch — on a card, memory the next query's columns would
+/// have been in.
+class HashTableSizing : public GroupTableSizing {
+public:
+  explicit HashTableSizing(const GroupTableDemand &demand);
+
+  int64_t slots() const override { return slots_; }
+  int64_t probeLimit() const override;
+  bool grow() override;
+
+private:
+  /// The table this one cannot be grown past, which is of the groups
+  /// there can be rather than of the rows.
+  int64_t mostSlots_;
+  int64_t slots_;
+};
 
 /// A hash table over buffers this process can reach.
 ///
@@ -59,4 +83,4 @@ const GroupTableAllocator *hostGroupTable();
 
 } // namespace mlir::meld
 
-#endif // MELD_EXECUTION_HOSTGROUPTABLE_H
+#endif // MELD_EXECUTION_HASHGROUPTABLE_H

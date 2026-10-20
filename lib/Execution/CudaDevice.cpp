@@ -10,7 +10,7 @@
 
 #if MELD_ENABLE_CUDA
 
-#include "HostGroupTable.h"
+#include "HashGroupTable.h"
 
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/DeviceRuntime.h"
@@ -534,6 +534,10 @@ DeviceGroupTable::over(ArrayRef<MeldColumn> columns,
 class DeviceHashTable : public GroupTableAllocator {
 public:
   StringRef name() const override { return "hash"; }
+
+  std::unique_ptr<GroupTableSizing> sizingFor(const GroupTableDemand &demand) const override {
+    return std::make_unique<HashTableSizing>(demand);
+  }
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,

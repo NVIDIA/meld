@@ -8,7 +8,7 @@
 
 #include "meld/Execution/GroupTableStorage.h"
 
-#include "HostGroupTable.h"
+#include "HashGroupTable.h"
 
 #include "meld/Execution/ArrowTable.h"
 
