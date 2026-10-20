@@ -1,8 +1,12 @@
 # Meld's built-in implementations
 
-The aggregates Meld knows and the group table it keeps their running values
-in, written against the public interfaces in `meld/Conversion` and
+The aggregates Meld knows, and the code a unit finds a group's slot with,
+written against the public interfaces in `meld/Conversion` and
 `meld/Execution` and registered by name.
+
+The memory those slots are in is still in `lib/Execution`: the hash table
+has a host half and a device half, and the device one cannot leave until a
+device buffer is something outside Meld can be handed.
 
 Nothing here is reached into. A driver calls `registerBuiltinLowering` and
 `registerBuiltinExecution` and the registries answer to the names that

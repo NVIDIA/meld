@@ -9,7 +9,6 @@
 #include "Builtins.h"
 
 #include "meld/Conversion/MeasureLayout.h"
-
 #include "meld/Dialect/Meld/IR/MeldTypes.h"
 
 using namespace mlir;
