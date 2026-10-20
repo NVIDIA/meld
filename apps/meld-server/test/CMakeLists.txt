@@ -36,6 +36,15 @@ configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.cfg.py
   )
 
+# After them, not among them: these archives call into the libraries above
+# and nothing calls into them, so they go last and leave LLVM's own order
+# alone.
+target_link_libraries(meld-flight-roundtrip
+  PRIVATE
+  MeldBuiltinLowering
+  MeldBuiltinExecution
+  )
+
 add_lit_testsuite(check-meld-server "Running the meld-server tests"
   ${CMAKE_CURRENT_BINARY_DIR}
   DEPENDS meld-server meld-flight-roundtrip

@@ -12,6 +12,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld-builtin/Builtin.h"
+
 #include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 
@@ -29,6 +31,8 @@
 #include "mlir/Transforms/Passes.h"
 
 int main(int argc, char **argv) {
+  mlir::meld::registerBuiltinLowering();
+
   mlir::DialectRegistry registry;
   registry.insert<mlir::meld::MeldDialect>();
 

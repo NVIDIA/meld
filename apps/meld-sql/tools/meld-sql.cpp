@@ -25,6 +25,8 @@
 
 #include "meldstore/FixtureDictionary.h"
 
+#include "meld-builtin/Builtin.h"
+
 #include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/Dictionary.h"
@@ -283,6 +285,9 @@ Error run() {
 } // namespace
 
 int main(int argc, char **argv) {
+  registerBuiltinLowering();
+  registerBuiltinExecution();
+
   InitLLVM lifetime(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "SQL on Meld\n");
 

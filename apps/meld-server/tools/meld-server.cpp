@@ -13,6 +13,8 @@
 
 #include "meldserver/FlightSqlService.h"
 
+#include "meld-builtin/Builtin.h"
+
 #include "meld/Execution/Target.h"
 
 #include "llvm/Support/CommandLine.h"
@@ -92,6 +94,9 @@ arrow::Status serve() {
 } // namespace
 
 int main(int argc, char **argv) {
+  registerBuiltinLowering();
+  registerBuiltinExecution();
+
   InitLLVM lifetime(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "SQL on Meld, over Arrow Flight SQL\n");
 

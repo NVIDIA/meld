@@ -11,4 +11,12 @@ target_link_libraries(meld-opt
   MLIRTransforms
   )
 
+# After them, not among them: these archives call into the libraries above
+# and nothing calls into them, so they go last and leave LLVM's own order
+# alone.
+target_link_libraries(meld-opt
+  PRIVATE
+  MeldBuiltinLowering
+  )
+
 mlir_check_all_link_libraries(meld-opt)

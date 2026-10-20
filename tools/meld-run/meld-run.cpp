@@ -11,6 +11,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld-builtin/Builtin.h"
+
 #include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/Dictionary.h"
@@ -171,6 +173,9 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+  registerBuiltinLowering();
+  registerBuiltinExecution();
+
   llvm::InitLLVM lifetime(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "Meld execution driver\n");
 

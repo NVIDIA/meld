@@ -20,6 +20,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld-builtin/Builtin.h"
+
 #include "meldserver/FlightSqlService.h"
 
 #include "llvm/Support/CommandLine.h"
@@ -135,6 +137,9 @@ arrow::Status run() {
 } // namespace
 
 int main(int argc, char **argv) {
+  mlir::meld::registerBuiltinLowering();
+  mlir::meld::registerBuiltinExecution();
+
   InitLLVM lifetime(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "One query, through Flight SQL\n");
 

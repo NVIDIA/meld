@@ -187,6 +187,7 @@ configure_file(
 
 add_subdirectory(include/meld)
 add_subdirectory(lib)
+add_subdirectory(plugins)
 add_subdirectory(tools)
 add_subdirectory(test)
 
