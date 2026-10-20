@@ -24,6 +24,14 @@ namespace {
 // A hash table in the output buffers
 //===----------------------------------------------------------------------===//
 
+/// Where this table's description sits among the pointers that follow a
+/// unit's output columns: a `MeldGroupTable`, which says what the runtime
+/// needs to find a group in those buffers — where each column is and how
+/// wide its values are, which slots are taken and how many there are.
+/// The unit passes it back unread, because everything done with it is
+/// done in the runtime.
+constexpr int64_t descriptorPointerOffset = 0;
+
 /// Meld's own table. Which slot a row's keys belong in is a question
 /// about memory — probing, and claiming a slot if this is the group's
 /// first row — and nothing in it depends on the plan, so the runtime
@@ -37,7 +45,7 @@ public:
     // What it takes to read the output buffers as a hash table follows
     // the columns: one pointer, which the unit hands over unread.
     table_ = site_.bufferPointerAt(site_.fieldTypes().size() * ExecutionUnitABI::pointersPerColumn +
-                                   groupTablePointerOffset);
+                                   descriptorPointerOffset);
     keyWords_ = site_.wordBuffer(site_.keyColumns());
 
     // Where every measure of a new group starts. It is the same at every

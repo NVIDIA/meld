@@ -11,13 +11,19 @@
 //
 // A grouped aggregation has to keep one running total per group, and it
 // keeps them where those totals are going anyway — in the output buffers
-// themselves, read as a hash table rather than as a list of rows. A slot
-// is a row: a group's keys are the key columns of that row and its
+// themselves, read as a table of slots rather than as a list of rows. A
+// slot is a row: a group's keys are the key columns of that row and its
 // running totals the measure columns, so nothing has to be copied from
 // one place to another, and a measure needs no separate flag saying
 // whether it has seen a row, because its validity bit already says so.
 // Whoever ran the unit finishes by moving the slots it used down to the
 // front, and that is how many rows there were.
+//
+// That much every kind of table has in common, and is what is here.
+// Finding a row's slot is particular to a kind, which writes it against
+// `Conversion/GroupTableKind.h` and reaches a launch through
+// `Execution/GroupTableStorage.h`. The sizing below is the built-in
+// hash table's, applied to whatever kind a launch was handed.
 //
 // The rows are every row of every fragment the call was handed, which is
 // what one table across them costs: a table sized for a single fragment
@@ -74,14 +80,6 @@ struct GroupShape {
     return probeLimit > 0 ? std::min(probeLimit, slots) : slots;
   }
 };
-
-/// Where a grouped unit finds the description of its table among the
-/// pointers that follow its output columns: a `MeldGroupTable`, which
-/// says what the runtime needs to find a group in those buffers — where
-/// each column is and how wide its values are, which slots are taken and
-/// how many there are. The unit passes it back unread, because
-/// everything done with it is done in the runtime.
-inline constexpr int64_t groupTablePointerOffset = 0;
 
 /// The most slots any table is given, which is the largest power of two
 /// an int64 holds. Nothing is allocated anywhere near it; it is what a
