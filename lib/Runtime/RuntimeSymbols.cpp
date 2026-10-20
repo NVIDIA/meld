@@ -11,15 +11,32 @@
 #include "meld/Runtime/GroupTable.h"
 #include "meld/Runtime/JoinTable.h"
 
+#include <cstring>
+#include <vector>
+
 using namespace mlir::meld;
 
 namespace {
 
-const RuntimeSymbol symbols[] = {
-    {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
-    {"meld_join_rows", reinterpret_cast<void *>(&meld_join_rows)},
-};
+/// Never torn down, because what is registered may outlive a static of
+/// this library.
+std::vector<RuntimeSymbol> &registry() {
+  static auto *symbols = new std::vector<RuntimeSymbol>{
+      {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
+      {"meld_join_rows", reinterpret_cast<void *>(&meld_join_rows)},
+  };
+  return *symbols;
+}
 
 } // namespace
 
-std::span<const RuntimeSymbol> mlir::meld::runtimeSymbols() { return symbols; }
+void mlir::meld::registerRuntimeSymbol(RuntimeSymbol symbol) {
+  for (RuntimeSymbol &registered : registry())
+    if (std::strcmp(registered.name, symbol.name) == 0) {
+      registered.address = symbol.address;
+      return;
+    }
+  registry().push_back(symbol);
+}
+
+std::span<const RuntimeSymbol> mlir::meld::runtimeSymbols() { return registry(); }
