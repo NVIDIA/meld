@@ -19,6 +19,7 @@ namespace mlir::meld {
 
 void registerBuiltinAggregateFolds();
 void registerBuiltinMeasureLayouts();
+void registerBuiltinGroupTableKinds();
 
 } // namespace mlir::meld
 

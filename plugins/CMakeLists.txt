@@ -14,6 +14,7 @@
 
 add_library(MeldBuiltinLowering STATIC
   AggregateFolds.cpp
+  HashGroupTableKind.cpp
   Lowering.cpp
   MeasureLayouts.cpp)
 

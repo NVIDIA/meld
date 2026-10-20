@@ -13,4 +13,5 @@
 void mlir::meld::registerBuiltinLowering() {
   registerBuiltinAggregateFolds();
   registerBuiltinMeasureLayouts();
+  registerBuiltinGroupTableKinds();
 }
