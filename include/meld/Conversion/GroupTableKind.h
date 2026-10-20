@@ -11,9 +11,9 @@
 // behind this.
 //
 // Meld's own table is a hash table in the output buffers themselves, but
-// nothing above here says so. A table over a counted key range, or one
-// that partitions rather than probes, is this interface and an
-// implementation of `Execution/GroupTableStorage.h` — the side that
+// nothing above here says so. A table that addresses a dense key range
+// directly, or one that partitions rather than probes, is this interface
+// and an implementation of `Execution/GroupTableStorage.h` — the side that
 // allocates what a launch fills in and reads the groups back out.
 //
 // Public, and dependent on nothing of the lowering but `GroupTableSite`,
@@ -112,6 +112,11 @@ public:
 
   /// Lays out what every row's search needs, once per unit, before any
   /// row is read, and answers what the rows then ask.
+  ///
+  /// Or nothing, where the unit is not one this table can serve: a table
+  /// that addresses a key range directly has no answer for a plan grouping
+  /// by a string. Say why through `emitError(site.loc())` before answering
+  /// so, because nothing above here knows what was wrong with it.
   virtual std::unique_ptr<GroupTableSlots> open(GroupTableSite &site) const = 0;
 };
 

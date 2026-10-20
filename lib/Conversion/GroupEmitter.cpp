@@ -44,8 +44,9 @@ LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFiel
   if (!kind)
     return op->emitError() << "no group table of kind '" << context_.groupTable() << "'";
 
+  // A table that will not serve this unit has already said why.
   slots_ = kind->open(*this);
-  return success();
+  return success(slots_ != nullptr);
 }
 
 //===----------------------------------------------------------------------===//
