@@ -137,15 +137,15 @@ private:
 // Registration
 //===----------------------------------------------------------------------===//
 
-void mlir::meld::registerRangeGroupTable(int64_t low, int64_t slots) {
+void mlir::meld::registerRangeGroupTable() {
   // Never torn down, Meld holding the pointer for as long as the process
   // runs. Nothing of the range is in here: it reaches the code this writes
   // through the table the storage hands over.
   static RangeGroupTableKind kind;
   registerGroupTableKind(&kind);
 
-  registerRangeGroupTableStorage(low, slots);
+  registerRangeGroupTableStorage();
 #if MELD_ENABLE_CUDA
-  registerRangeGroupTableOnDevice(low, slots);
+  registerRangeGroupTableOnDevice();
 #endif
 }

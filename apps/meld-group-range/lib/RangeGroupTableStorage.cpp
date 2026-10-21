@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "RangeMetadata.h"
 #include "RangeTable.h"
 
 #include "meldgrouprange/RangeGroupTable.h"
@@ -13,7 +14,6 @@
 #include "meld/Execution/GroupTableStorage.h"
 
 #include <memory>
-#include <optional>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -79,39 +79,34 @@ private:
 
 class RangeAllocator : public GroupTableAllocator {
 public:
-  RangeAllocator(int64_t low, int64_t slots) : low_(low), slots_(slots) {}
-
   StringRef name() const override { return rangeGroupTableKind; }
 
-  /// What the launch is up against says nothing here. How many groups there
-  /// can be is how many keys the range holds, which was known before the
-  /// query.
+  /// What the launch is up against says nothing here. How many groups
+  /// there can be is how many keys the column holds, which was known
+  /// before the query.
   arrow::Result<std::unique_ptr<GroupTableSizing>>
-  sizingFor(const GroupTableDemand &) const override {
-    return std::make_unique<RangeSizing>(slots_);
+  sizingFor(const GroupTableDemand &demand) const override {
+    ARROW_ASSIGN_OR_RAISE(KeyRange range, keyRangeOf(demand.keyFields));
+    return std::make_unique<RangeSizing>(range.slots);
   }
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>>,
-           GroupShape groups, GroupKeyFields, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields keyFields, int64_t slots) const override {
     // The answer is assembled from the very buffers the launch wrote, so
     // the second set of columns says nothing this one does not.
+    ARROW_ASSIGN_OR_RAISE(KeyRange range, keyRangeOf(keyFields));
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableStorage> table,
-                          RangeTableStorage::over(columns, groups, low_, slots));
+                          RangeTableStorage::over(columns, groups, range.low, slots));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
   }
-
-private:
-  int64_t low_;
-  int64_t slots_;
 };
 
 } // namespace
 
-void mlir::meld::registerRangeGroupTableStorage(int64_t low, int64_t slots) {
+void mlir::meld::registerRangeGroupTableStorage() {
   // Never torn down, Meld holding the pointer for as long as the process
-  // runs, and settable twice so that a program may change the range.
-  static std::optional<RangeAllocator> allocator;
-  allocator.emplace(low, slots);
-  registerGroupTableAllocator(Target::Cpu, &*allocator);
+  // runs.
+  static RangeAllocator allocator;
+  registerGroupTableAllocator(Target::Cpu, &allocator);
 }

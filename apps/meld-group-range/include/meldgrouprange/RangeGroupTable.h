@@ -22,16 +22,23 @@ namespace mlir::meld {
 /// The name a plan asks for this table by.
 inline constexpr const char *rangeGroupTableKind = "range";
 
-/// Registers a table over the keys `[low, low + slots)`, for as long as the
-/// process runs. A plan naming `rangeGroupTableKind` then groups through
-/// it, on either target.
+/// What a column of a bound table has to say for this table to group by
+/// it: the key its first slot holds and how many keys it holds, both
+/// decimal integers in the column's Arrow metadata.
 ///
-/// The range is the storage's, handed to each launch rather than compiled
-/// into it, so a unit built for this table runs over any range. One range
-/// for the whole process is this registration's limit, not the table's: a
-/// key outside it has nowhere to go, and the query fails rather than
-/// guessing wider.
-void registerRangeGroupTable(int64_t low, int64_t slots);
+/// A range is a fact about a column, so it travels with the column rather
+/// than being told to this table once. Two dense columns of one table have
+/// their own ranges, and a query grouping by either is sized from the one
+/// it grouped by. A column that says nothing is one this table cannot
+/// serve, and a query grouping by it is turned down rather than guessed
+/// at.
+inline constexpr const char *rangeLowMetadata = "range.low";
+inline constexpr const char *rangeSlotsMetadata = "range.slots";
+
+/// Registers the table, for as long as the process runs. A plan naming
+/// `rangeGroupTableKind` then groups through it, on either target, over
+/// whatever range the column it groups by says it holds.
+void registerRangeGroupTable();
 
 } // namespace mlir::meld
 

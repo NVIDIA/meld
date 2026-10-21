@@ -52,15 +52,33 @@ cl::list<std::string> tableBindings("table",
                                              "as <name>=<path>"),
                                     cl::value_desc("name=path"));
 
-cl::opt<int64_t> rangeLow("range-low", cl::desc("The key the table's first slot holds"),
-                          cl::value_desc("n"), cl::init(0));
-
-cl::opt<int64_t> rangeSlots("range-slots", cl::desc("How many keys the range holds"),
-                            cl::value_desc("n"), cl::init(16));
+cl::list<std::string> columnRanges("range",
+                                   cl::desc("Say what range a column holds, "
+                                            "as <column>=<low>:<slots>"),
+                                   cl::value_desc("column=low:slots"));
 
 cl::opt<Target> target("target", cl::desc("Where to run the plan"), cl::init(Target::Cpu),
                        cl::values(clEnumValN(Target::Cpu, "cpu", "This machine"),
                                   clEnumValN(Target::Gpu, "gpu", "An NVIDIA GPU")));
+
+/// `table` again with `column` carrying the range it holds.
+///
+/// A column's range arrives with the column, which for a table read from
+/// a connector that knows means its Arrow metadata. A CSV file knows
+/// nothing, so here the command line says what the file would have, and
+/// the table a plan is run over is one that carries it.
+arrow::Result<std::shared_ptr<arrow::Table>> withRange(const arrow::Table &table, StringRef column,
+                                                       StringRef low, StringRef slots) {
+  int found = table.schema()->GetFieldIndex(column.str());
+  if (found < 0)
+    return arrow::Status::Invalid("no column '", column.str(), "' to give a range to");
+
+  std::shared_ptr<arrow::Field> ranged = table.field(found)->WithMetadata(
+      arrow::key_value_metadata({rangeLowMetadata, rangeSlotsMetadata}, {low.str(), slots.str()}));
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> schema,
+                        table.schema()->SetField(found, ranged));
+  return arrow::Table::Make(schema, table.columns(), table.num_rows());
+}
 
 } // namespace
 
@@ -71,8 +89,7 @@ int main(int argc, char **argv) {
   llvm::InitLLVM lifetime(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "A plan through a directly addressed group table\n");
 
-  // Read after the command line, the range being what it says.
-  registerRangeGroupTable(rangeLow, rangeSlots);
+  registerRangeGroupTable();
 
   std::string errorMessage;
   std::unique_ptr<llvm::MemoryBuffer> planBuffer = openInputFile(planFilename, &errorMessage);
@@ -132,6 +149,32 @@ int main(int argc, char **argv) {
       return 1;
     }
     tables[name] = *table;
+  }
+
+  for (StringRef binding : columnRanges) {
+    auto [column, range] = binding.split('=');
+    auto [low, slots] = range.split(':');
+    if (column.empty() || low.empty() || slots.empty()) {
+      llvm::errs() << "meld-group-range-run: expected --range <column>=<low>:<slots>, got '"
+                   << binding << "'\n";
+      return 1;
+    }
+
+    // Whichever of the bound tables holds the column, there being one
+    // table here per plan rather than a catalog to look it up in.
+    bool gave = false;
+    for (auto &bound : tables) {
+      arrow::Result<std::shared_ptr<arrow::Table>> ranged =
+          withRange(*bound.second, column, low, slots);
+      if (!ranged.ok())
+        continue;
+      bound.second = *ranged;
+      gave = true;
+    }
+    if (!gave) {
+      llvm::errs() << "meld-group-range-run: no bound table has a column '" << column << "'\n";
+      return 1;
+    }
   }
 
   RunOptions options;

@@ -10,7 +10,8 @@
 
 set(MELD_GROUP_RANGE_SOURCES
   lib/RangeGroupTableKind.cpp
-  lib/RangeGroupTableStorage.cpp)
+  lib/RangeGroupTableStorage.cpp
+  lib/RangeMetadata.cpp)
 
 # A table on a card needs a build that can reach one. The emitted half is
 # the same code either way, so this is the whole of the difference.

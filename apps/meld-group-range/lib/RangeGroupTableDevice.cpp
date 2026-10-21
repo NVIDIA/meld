@@ -13,6 +13,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "RangeMetadata.h"
 #include "RangeTable.h"
 
 #include "meldgrouprange/RangeGroupTable.h"
@@ -21,7 +22,6 @@
 #include "meld/Execution/GroupTableStorage.h"
 
 #include <memory>
-#include <optional>
 #include <vector>
 
 using namespace mlir;
@@ -121,32 +121,27 @@ private:
 
 class RangeAllocatorOnDevice : public GroupTableAllocator {
 public:
-  RangeAllocatorOnDevice(int64_t low, int64_t slots) : low_(low), slots_(slots) {}
-
   StringRef name() const override { return rangeGroupTableKind; }
 
   arrow::Result<std::unique_ptr<GroupTableSizing>>
-  sizingFor(const GroupTableDemand &) const override {
-    return std::make_unique<RangeSizingOnDevice>(slots_);
+  sizingFor(const GroupTableDemand &demand) const override {
+    ARROW_ASSIGN_OR_RAISE(KeyRange range, keyRangeOf(demand.keyFields));
+    return std::make_unique<RangeSizingOnDevice>(range.slots);
   }
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, GroupKeyFields, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields keyFields, int64_t slots) const override {
+    ARROW_ASSIGN_OR_RAISE(KeyRange range, keyRangeOf(keyFields));
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableOnDevice> table,
-                          RangeTableOnDevice::over(columns, answer, groups, low_, slots));
+                          RangeTableOnDevice::over(columns, answer, groups, range.low, slots));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
   }
-
-private:
-  int64_t low_;
-  int64_t slots_;
 };
 
 } // namespace
 
-void mlir::meld::registerRangeGroupTableOnDevice(int64_t low, int64_t slots) {
-  static std::optional<RangeAllocatorOnDevice> allocator;
-  allocator.emplace(low, slots);
-  registerGroupTableAllocator(Target::Gpu, &*allocator);
+void mlir::meld::registerRangeGroupTableOnDevice() {
+  static RangeAllocatorOnDevice allocator;
+  registerGroupTableAllocator(Target::Gpu, &allocator);
 }

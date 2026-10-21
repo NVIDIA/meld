@@ -1,0 +1,37 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Two dense columns of one table, each with a range of its own, grouped by
+# in one run of one process. The table was registered once and knows no
+# range; each query is sized from what the column it groups by says it
+# holds, which is the whole reason the range travels with the column.
+
+# RUN: meld-group-range-run %S/Inputs/two-ranges.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 --range o_quarter=1:4 | FileCheck %s
+
+# RUN: %if cuda %{ meld-group-range-run %S/Inputs/two-ranges.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 --range o_quarter=1:4 --target gpu \
+# RUN:   | FileCheck %s %}
+
+# Twelve slots, of which three were claimed.
+# CHECK:      month: int32 not null
+# CHECK:      month:
+# CHECK:      1,
+# CHECK-NEXT: 3,
+# CHECK-NEXT: 12
+# CHECK:      total:
+# CHECK:      275,
+# CHECK-NEXT: 160,
+# CHECK-NEXT: 75
+
+# Four slots, of which two were claimed, and the same rows add up to them.
+# CHECK:      quarter: int32 not null
+# CHECK:      quarter:
+# CHECK:      1,
+# CHECK-NEXT: 4
+# CHECK:      total:
+# CHECK:      435,
+# CHECK-NEXT: 75

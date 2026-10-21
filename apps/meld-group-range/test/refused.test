@@ -2,29 +2,38 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# The two ways a table this narrow says no. Both are the application's own
-# words: Meld knows only that a kind refused a unit, or that a launch found
-# no room.
+# The ways a table this narrow says no. All of them are the application's
+# own words: Meld knows only that a kind refused a unit, that a table
+# could not be sized, or that a launch found no room.
 
 # A plan it cannot serve is turned down while it is lowered, before any row
 # is read, which is what a `GroupTableKind` answering with nothing does.
 # RUN: not meld-group-range-run %S/Inputs/two-keys.mlir \
 # RUN:   --table sales=%S/Inputs/monthly-sales.csv \
-# RUN:   --range-low 1 --range-slots 12 2>&1 | FileCheck %s --check-prefix=KEYS
+# RUN:   --range o_month=1:12 2>&1 | FileCheck %s --check-prefix=KEYS
 
 # KEYS: a group table of kind 'range' addresses a single integer key directly, and this unit groups by 2 keys
 
-# A key outside the range has nowhere to go. The range is what the caller
+# A column that says nothing about itself is turned down when the table is
+# sized, which is as early as the data is known. Nothing is guessed: a
+# guessed range would make this a worse hash table than the one Meld has.
+# RUN: not meld-group-range-run %S/Inputs/monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=SILENT
+
+# SILENT: the column 'o_month' says no 'range.low', so there is no range to keep its groups in
+
+# A key outside the range has nowhere to go. The range is what the column
 # said it was, so there is nothing to grow into and the query stops rather
 # than answering with the rows that happened to fit.
 # RUN: not meld-group-range-run %S/Inputs/monthly.mlir \
 # RUN:   --table sales=%S/Inputs/monthly-sales.csv \
-# RUN:   --range-low 1 --range-slots 2 2>&1 | FileCheck %s --check-prefix=OUTSIDE
+# RUN:   --range o_month=1:2 2>&1 | FileCheck %s --check-prefix=OUTSIDE
 
 # OUTSIDE: had no room for the groups the launch met
 
 # A card says so the same way, through the one word a launch reports in.
 # RUN: %if cuda %{ not meld-group-range-run %S/Inputs/monthly.mlir \
 # RUN:   --table sales=%S/Inputs/monthly-sales.csv \
-# RUN:   --range-low 1 --range-slots 2 --target gpu 2>&1 \
+# RUN:   --range o_month=1:2 --target gpu 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=OUTSIDE %}

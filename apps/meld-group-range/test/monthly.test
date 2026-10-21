@@ -7,17 +7,19 @@
 # and a count, and which table those running totals are kept in is the name
 # this application registered itself under.
 
-# The months are 1 to 12, so the range starts at 1 and holds twelve keys.
+# The months are 1 to 12, which is what the column says of itself: a CSV
+# file carries no metadata, so `--range` puts there what a connector that
+# knew the column would have brought with it.
 # RUN: meld-group-range-run %S/Inputs/monthly.mlir \
 # RUN:   --table sales=%S/Inputs/monthly-sales.csv \
-# RUN:   --range-low 1 --range-slots 12 | FileCheck %s
+# RUN:   --range o_month=1:12 | FileCheck %s
 
 # The same table on a card, and the same answer. Only where the slots are
 # differs: the code a row finds its slot with is what this application
 # emits, and it is the same code either way.
 # RUN: %if cuda %{ meld-group-range-run %S/Inputs/monthly.mlir \
 # RUN:   --table sales=%S/Inputs/monthly-sales.csv \
-# RUN:   --range-low 1 --range-slots 12 --target gpu | FileCheck %s %}
+# RUN:   --range o_month=1:12 --target gpu | FileCheck %s %}
 
 # CHECK: month: int32 not null
 # CHECK: total: double

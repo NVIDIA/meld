@@ -36,10 +36,10 @@ inline constexpr int64_t rangeDescriptorPointer = 0;
 /// know no layout but its own.
 inline constexpr int64_t rangeLowPointer = 1;
 
-/// Registers where the tables go: `[low, low + slots)` in the host's
-/// memory, and the same on every card this build can reach.
-void registerRangeGroupTableStorage(int64_t low, int64_t slots);
-void registerRangeGroupTableOnDevice(int64_t low, int64_t slots);
+/// Registers where the tables go: this process's memory, and the memory
+/// of every card this build can reach.
+void registerRangeGroupTableStorage();
+void registerRangeGroupTableOnDevice();
 
 } // namespace mlir::meld
 
