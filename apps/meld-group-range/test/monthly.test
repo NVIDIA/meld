@@ -1,0 +1,35 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# A grouped aggregation run through a group table that is no part of Meld.
+# Nothing about the plan says so: it groups by a month and asks for a sum
+# and a count, and which table those running totals are kept in is the name
+# this application registered itself under.
+
+# The months are 1 to 12, so the range starts at 1 and holds twelve keys.
+# RUN: meld-group-range-run %S/Inputs/monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range-low 1 --range-slots 12 | FileCheck %s
+
+# CHECK: month: int32 not null
+# CHECK: total: double
+# CHECK: orders: int64 not null
+
+# A slot is its key, so the groups come out in the order the keys run in
+# rather than the order the rows arrived in: January before March before
+# December, though the first row read was a March one.
+# CHECK:      month:
+# CHECK:      1,
+# CHECK-NEXT: 3,
+# CHECK-NEXT: 12
+
+# CHECK:      total:
+# CHECK:      275,
+# CHECK-NEXT: 160,
+# CHECK-NEXT: 75
+
+# CHECK:      orders:
+# CHECK:      2,
+# CHECK-NEXT: 3,
+# CHECK-NEXT: 1
