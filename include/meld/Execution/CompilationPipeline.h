@@ -32,7 +32,7 @@ namespace meld {
 /// to outlive the run.
 void buildCompilationPipeline(OpPassManager &passManager, UnitTarget target,
                               const DictionaryMap *dictionaries = nullptr,
-                              StringRef groupTable = defaultGroupTableKind);
+                              GroupTableChooser chooseGroupTable = {});
 
 /// The execution units of `module` as text, which is everything the code
 /// compiled from them is decided by once the pipeline above has had them.

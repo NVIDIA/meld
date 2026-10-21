@@ -226,8 +226,8 @@ int main(int argc, char **argv) {
   // Compiling a plan for a GPU does not need one, and neither does reading
   // what came out, so this happens before any table is opened.
   if (printPtx) {
-    FailureOr<std::string> ptx =
-        compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3, groupTable);
+    FailureOr<std::string> ptx = compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3,
+                                              alwaysGroupTable(groupTable));
     if (failed(ptx))
       return 1;
     llvm::outs() << *ptx;
@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
   options.blockSize = blockSize;
   options.gridSize = gridSize;
   options.groupTableSlots = groupTableSlots;
-  options.groupTable = groupTable;
+  options.chooseGroupTable = alwaysGroupTable(groupTable);
   if (fragmentCacheBytes >= 0)
     options.hostFragmentCacheBytes = fragmentCacheBytes;
   if (gpuFragmentCacheBytes >= 0)

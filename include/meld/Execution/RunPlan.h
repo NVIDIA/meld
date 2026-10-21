@@ -9,8 +9,8 @@
 #ifndef MELD_EXECUTION_RUNPLAN_H
 #define MELD_EXECUTION_RUNPLAN_H
 
+#include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Execution/Dictionary.h"
-#include "meld/Execution/GroupTable.h"
 #include "meld/Execution/Target.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -103,10 +103,7 @@ struct RunOptions {
   /// own: the hash table rounds it up to a power of two.
   int64_t groupTableSlots = 0;
 
-  /// The kind of table a grouped unit keeps its running totals in. One
-  /// name for both halves of it: the code that fills a table in and the
-  /// storage it is filled into. Has to outlive the run.
-  StringRef groupTable = defaultGroupTableKind;
+  GroupTableChooser chooseGroupTable = alwaysGroupTable(defaultGroupTableKind);
 
   /// How many bytes of fragment columns to keep in this machine's memory,
   /// and how many on each card. Nothing leaves each cache the default it

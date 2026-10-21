@@ -1,0 +1,46 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Range for a key whose column has one, hash for everything else, in one plan.
+# RUN: meld-group-range-run %S/Inputs/two-ranges.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 | FileCheck %s --check-prefix=MIXED
+
+# RUN: %if cuda %{ meld-group-range-run %S/Inputs/two-ranges.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 --target gpu | FileCheck %s --check-prefix=MIXED %}
+
+# MIXED:      month: int32 not null
+# MIXED:      month:
+# MIXED:      1,
+# MIXED-NEXT: 3,
+# MIXED-NEXT: 12
+# MIXED:      total:
+# MIXED:      275,
+# MIXED-NEXT: 160,
+# MIXED-NEXT: 75
+# MIXED:      quarter: int32 not null
+# MIXED-DAG:  1,
+# MIXED-DAG:  4
+# MIXED-DAG:  435,
+# MIXED-DAG:  75
+
+# The month still goes through range: a range too small for it stops the plan.
+# RUN: not meld-group-range-run %S/Inputs/two-ranges.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:2 2>&1 | FileCheck %s --check-prefix=OUTSIDE
+
+# OUTSIDE: had no room for the groups the launch met
+
+# No range on the column, or two keys: hash.
+# RUN: meld-group-range-run %S/Inputs/monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv | FileCheck %s --check-prefix=HASH
+# RUN: meld-group-range-run %S/Inputs/two-keys.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 | FileCheck %s --check-prefix=HASH
+
+# HASH:      month: int32 not null
+# HASH-DAG:  1,
+# HASH-DAG:  3,
+# HASH-DAG:  12

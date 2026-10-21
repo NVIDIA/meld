@@ -69,9 +69,10 @@ JitEngine::~JitEngine() = default;
 
 FailureOr<std::shared_ptr<JitEngine>> JitEngine::compile(ModuleOp module,
                                                          const DictionaryMap *dictionaries,
-                                                         unsigned optimise, StringRef groupTable) {
+                                                         unsigned optimise,
+                                                         GroupTableChooser chooseGroupTable) {
   PassManager passManager(module.getContext());
-  buildCompilationPipeline(passManager, UnitTarget::Cpu, dictionaries, groupTable);
+  buildCompilationPipeline(passManager, UnitTarget::Cpu, dictionaries, std::move(chooseGroupTable));
   if (failed(passManager.run(module)))
     return failure();
 

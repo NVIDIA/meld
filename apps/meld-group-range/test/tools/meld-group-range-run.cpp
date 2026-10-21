@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // `meld-run` with one thing added and most things taken away: it registers
-// the group table this application supplies and asks for it by name. No
+// the group table this application supplies and chooses it per group-by. No
 // part of Meld can do that, the table being outside Meld, which is why this
 // exists and why it is here rather than beside the library.
 //
@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
   RunOptions options;
   options.target = target;
   options.threads = 1;
-  options.groupTable = rangeGroupTableKind;
+  options.chooseGroupTable = rangeGroupTableChooser(tables);
 
   DictionaryMap dictionaries;
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =

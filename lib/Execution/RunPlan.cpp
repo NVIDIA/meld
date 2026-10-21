@@ -461,7 +461,6 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   CompiledUnit unit;
   unit.aggregation = aggregation;
   unit.groupTableSlots = options.groupTableSlots;
-  unit.groupTable = options.groupTable;
   if (index < plan.literals.size())
     unit.literals = plan.literals[index];
 
@@ -670,10 +669,13 @@ struct RootShape {
   /// answers with, applied to the answer once every launch is in. Empty
   /// where the root asks for neither.
   Ordering ordering;
+
+  std::string groupTable;
 };
 
 FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input,
-                                 const DictionaryMap &dictionaries) {
+                                 const DictionaryMap &dictionaries,
+                                 const GroupTableChooser &chooseGroupTable) {
   SmallVector<StringRef> names = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
   arrow::Result<std::shared_ptr<arrow::Schema>> answerSchema =
       toArrowSchema(rootOp.getRelationType(), names);
@@ -709,6 +711,8 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
                   buildSidesOf(rootOp),
                   decodedColumnsOf(rootOp.getRelationType(), dictionaries),
                   std::move(*ordering)};
+  if (shape.aggregation.groups())
+    shape.groupTable = chooseGroupTable(answer.aggregateOp).str();
 
   // Nothing to read differently when the unit's columns are already the
   // answer's: every root that does not aggregate, and an aggregating one
@@ -740,13 +744,14 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
 }
 
 FailureOr<std::vector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &inputs,
-                                             const DictionaryMap &dictionaries) {
+                                             const DictionaryMap &dictionaries,
+                                             const GroupTableChooser &chooseGroupTable) {
   std::vector<RootShape> shapes;
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     SymbolTable planSymbols(planOp);
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
       FailureOr<RootShape> shape =
-          rootShapeOf(rootOp, planSymbols, inputs[shapes.size()], dictionaries);
+          rootShapeOf(rootOp, planSymbols, inputs[shapes.size()], dictionaries, chooseGroupTable);
       if (failed(shape))
         return failure();
       shapes.push_back(std::move(*shape));
@@ -765,6 +770,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
+    unit->groupTable = shape.groupTable;
 
     // A group table is told the columns it is grouping as the tables
     // bound to the plan describe them, metadata and all, rather than as
@@ -924,7 +930,7 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
   CompiledPlan compiledPlan;
   if (options.target == Target::Cpu) {
     FailureOr<std::shared_ptr<JitEngine>> compiled =
-        JitEngine::compile(module, &dictionaries, /*optimise=*/3, options.groupTable);
+        JitEngine::compile(module, &dictionaries, /*optimise=*/3, options.chooseGroupTable);
     if (failed(compiled))
       return failure();
     compiledPlan.engine = std::move(*compiled);
@@ -936,7 +942,7 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
     compiledPlan.gpuDevice = std::move(*opened);
     FailureOr<std::string> ptx =
         compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries,
-                     /*optimise=*/3, options.groupTable);
+                     /*optimise=*/3, options.chooseGroupTable);
     if (failed(ptx))
       return failure();
     if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())
@@ -1049,7 +1055,7 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return runPlanWithCudf(module, tables, dictionaries);
 #endif
 
-  const auto shapes = rootShapes(module, inputs, dictionaries);
+  const auto shapes = rootShapes(module, inputs, dictionaries, options.chooseGroupTable);
   if (failed(shapes))
     return failure();
 

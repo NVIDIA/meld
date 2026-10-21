@@ -16,9 +16,9 @@ dense columns of one table have their own ranges, and a query is sized from
 whichever one it groups by.
 
 It exists to be an example. Nothing in Meld mentions it, and Meld is built
-and tested without it; what makes it reachable is a name. The tool under
-`test/tools` registers it and asks for it by that name on the command line,
-and Meld lowers and runs the plan through it.
+and tested without it. The tool under `test/tools` registers it and hands
+Meld `rangeGroupTableChooser`, which picks `range` for a group-by whose one
+key reads a column with a range and `hash` for every other.
 
 ## What it takes to be a group table
 
@@ -48,11 +48,7 @@ Meld already compiles for both machines.
 ## What it does not do
 
 One key, which has to be a non-negative integer inside the range, and
-admitting no NULL. A plan asking for anything else is refused while it is
-lowered, which is a thing a `GroupTableKind` is allowed to do. A key worked
-out from a column rather than read from one is refused too, a little later:
-it is no column, so nothing ever said what range it holds.
+admitting no NULL. The chooser sends anything else to `hash`.
 
-The range is not guessed and never grows. A column that says nothing about
-itself is turned down rather than guessed at, and a key outside the range
-stops the query, because a wider table would not be this table.
+The range is not guessed and never grows. A key outside the range stops the
+query, because a wider table would not be this table.

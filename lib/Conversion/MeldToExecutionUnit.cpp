@@ -850,7 +850,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // slot in it. Once, above the fragments, so that a group met in two of
   // them is one group of one table.
   if (aggregates_.grouped() &&
-      failed(groups_.prepare(outputTable_, outputFieldTypes_, statusPointer_, rootOp)))
+      failed(groups_.prepare(outputTable_, outputFieldTypes_, statusPointer_, aggregateOp_)))
     return failure();
 
   // Above the fragments: nothing about a probe changes from row to row.
@@ -937,12 +937,12 @@ struct ConvertMeldToExecutionUnitPass
     target = other.target;
     groupTable = other.groupTable;
     dictionaries = other.dictionaries;
+    chooseGroupTable = other.chooseGroupTable;
   }
   ConvertMeldToExecutionUnitPass(UnitTarget target, const DictionaryMap *dictionaries,
-                                 StringRef groupTable)
-      : dictionaries(dictionaries) {
+                                 GroupTableChooser chooseGroupTable)
+      : dictionaries(dictionaries), chooseGroupTable(std::move(chooseGroupTable)) {
     this->target = target;
-    this->groupTable = groupTable.str();
   }
 
   StringRef getArgument() const final { return "meld-to-execution-unit"; }
@@ -971,6 +971,9 @@ struct ConvertMeldToExecutionUnitPass
   // Run from `meld-opt`, the pass has none and a plan that needs one fails.
   const DictionaryMap *dictionaries = nullptr;
 
+  // Takes precedence over `groupTable` when set.
+  GroupTableChooser chooseGroupTable;
+
   void runOnOperation() final;
 };
 
@@ -985,6 +988,8 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
   SmallVector<Attribute> unitLiterals;
 
+  GroupTableChooser choose = chooseGroupTable ? chooseGroupTable : alwaysGroupTable(groupTable);
+
   unsigned unitIndex = 0;
   for (PlanOp planOp : llvm::to_vector(module.getOps<PlanOp>())) {
     SymbolTable planSymbols(planOp);
@@ -997,7 +1002,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
       OpBuilder bodyBuilder(entry, entry->begin());
       EmitContext context(bodyBuilder, rootOp.getLoc(), module, planSymbols, target, dictionaries,
-                          groupTable);
+                          choose);
       UnitEmitter emitter(context);
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
@@ -1018,7 +1023,12 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
 } // namespace
 
+GroupTableChooser mlir::meld::alwaysGroupTable(StringRef kind) {
+  return [kind = kind.str()](AggregateOp) -> StringRef { return kind; };
+}
+
 std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass(
-    UnitTarget target, const DictionaryMap *dictionaries, StringRef groupTable) {
-  return std::make_unique<ConvertMeldToExecutionUnitPass>(target, dictionaries, groupTable);
+    UnitTarget target, const DictionaryMap *dictionaries, GroupTableChooser chooseGroupTable) {
+  return std::make_unique<ConvertMeldToExecutionUnitPass>(target, dictionaries,
+                                                          std::move(chooseGroupTable));
 }

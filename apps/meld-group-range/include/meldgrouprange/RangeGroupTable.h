@@ -15,7 +15,14 @@
 #ifndef MELD_GROUP_RANGE_RANGEGROUPTABLE_H
 #define MELD_GROUP_RANGE_RANGEGROUPTABLE_H
 
+#include "meld/Conversion/MeldToExecutionUnit.h"
+
+#include "llvm/ADT/StringMap.h"
+
+#include <arrow/type_fwd.h>
+
 #include <cstdint>
+#include <memory>
 
 namespace mlir::meld {
 
@@ -29,16 +36,16 @@ inline constexpr const char *rangeGroupTableKind = "range";
 /// A range is a fact about a column, so it travels with the column rather
 /// than being told to this table once. Two dense columns of one table have
 /// their own ranges, and a query grouping by either is sized from the one
-/// it grouped by. A column that says nothing is one this table cannot
-/// serve, and a query grouping by it is turned down rather than guessed
-/// at.
+/// it grouped by.
 inline constexpr const char *rangeLowMetadata = "range.low";
 inline constexpr const char *rangeSlotsMetadata = "range.slots";
 
-/// Registers the table, for as long as the process runs. A plan naming
-/// `rangeGroupTableKind` then groups through it, on either target, over
-/// whatever range the column it groups by says it holds.
+/// Registers the table, for as long as the process runs.
 void registerRangeGroupTable();
+
+/// `tables` has to outlive the chooser.
+GroupTableChooser
+rangeGroupTableChooser(const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables);
 
 } // namespace mlir::meld
 

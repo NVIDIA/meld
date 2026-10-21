@@ -27,7 +27,7 @@ constexpr StringLiteral foldGroupPrefix = "meld_fold_group_";
 //===----------------------------------------------------------------------===//
 
 LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFieldTypes,
-                                    Value status, Operation *op) {
+                                    Value status, AggregateOp aggregateOp) {
   outputTable_ = outputTable;
   outputFieldTypes_ = SmallVector<Type>(outputFieldTypes);
   status_ = status;
@@ -40,9 +40,10 @@ LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFiel
         return aggregates_.identityOf(accumulator);
       });
 
-  const GroupTableKind *kind = groupTableKindFor(context_.groupTable());
+  StringRef name = context_.groupTableFor(aggregateOp);
+  const GroupTableKind *kind = groupTableKindFor(name);
   if (!kind)
-    return op->emitError() << "no group table of kind '" << context_.groupTable() << "'";
+    return aggregateOp->emitError() << "no group table of kind '" << name << "'";
 
   // A table that will not serve this unit has already said why.
   slots_ = kind->open(*this);

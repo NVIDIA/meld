@@ -53,7 +53,7 @@ public:
   /// what every row's search for a slot needs. Nothing below runs until
   /// this has, and only a plan that groups calls it at all.
   LogicalResult prepare(Value outputTable, ArrayRef<Type> outputFieldTypes, Value status,
-                        Operation *op);
+                        AggregateOp aggregateOp);
 
   /// Accumulates one row into the group it belongs to.
   LogicalResult emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row);

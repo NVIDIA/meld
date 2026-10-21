@@ -16,9 +16,9 @@ meld.plan version "0.99.0" {
   meld.function @sum in @arithmetic "sum:fp64"
 
   // CHECK-LABEL: func.func @meld_unit_0
-  // expected-error@+1 {{no group table of kind 'sorted'}}
   meld.root names ["key", "total"] {
     %t = meld.named_table ["t"] columns ["k", "v"] : !meld.relation<i64, f64>
+    // expected-error@+1 {{no group table of kind 'sorted'}}
     %summary = meld.aggregate %t keys {
     ^bb0(%k: i64, %v: f64):
       meld.yield %k : i64

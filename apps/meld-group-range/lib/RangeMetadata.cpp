@@ -10,6 +10,8 @@
 
 #include "meldgrouprange/RangeGroupTable.h"
 
+#include "meld/Dialect/Meld/IR/MeldOps.h"
+
 #include "llvm/ADT/StringExtras.h"
 
 #include <arrow/api.h>
@@ -48,4 +50,23 @@ arrow::Result<KeyRange> mlir::meld::keyRangeOf(GroupKeyFields keyFields) {
     return arrow::Status::Invalid("the column '", key.name(), "' says it holds ", range.slots,
                                   " keys, which is no range to group by");
   return range;
+}
+
+GroupTableChooser
+mlir::meld::rangeGroupTableChooser(const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
+  return [&tables](AggregateOp aggregateOp) -> StringRef {
+    SmallVector<GroupKeyColumn> keys = groupKeyColumnsOf(aggregateOp);
+    if (keys.size() != 1 || !keys.front())
+      return defaultGroupTableKind;
+
+    auto table = tables.find(llvm::join(keys.front().table.getAsValueRange<StringAttr>(), "."));
+    if (table == tables.end())
+      return defaultGroupTableKind;
+
+    std::shared_ptr<arrow::Field> field =
+        table->second->schema()->GetFieldByName(keys.front().column.str());
+    if (!field || !keyRangeOf({field}).ok())
+      return defaultGroupTableKind;
+    return rangeGroupTableKind;
+  };
 }

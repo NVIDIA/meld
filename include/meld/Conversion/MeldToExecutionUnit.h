@@ -12,12 +12,21 @@
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/GroupTable.h"
 
+#include <functional>
 #include <memory>
 
 namespace mlir {
 class Pass;
 
 namespace meld {
+
+class AggregateOp;
+
+/// The kind of table to emit a group-by with. Empty is `defaultGroupTableKind`
+/// for every group-by.
+using GroupTableChooser = std::function<StringRef(AggregateOp)>;
+
+GroupTableChooser alwaysGroupTable(StringRef kind);
 
 /// What kind of machine a unit is being compiled for. The loop body is the
 /// same for both; what differs is where a thread's first row and its stride
@@ -41,14 +50,10 @@ enum class UnitTarget {
 /// to outlive the pass. A plan with no dictionary-encoded literal needs
 /// none, which is why it may be null.
 ///
-/// `groupTable` names the kind of table a grouped unit keeps its running
-/// totals in; see `Conversion/GroupTableKind.h`. Whoever runs the units
-/// has to put a table of that kind where they will look for it, so the
-/// two are told the same name.
 std::unique_ptr<Pass>
 createConvertMeldToExecutionUnitPass(UnitTarget target = UnitTarget::Cpu,
                                      const DictionaryMap *dictionaries = nullptr,
-                                     StringRef groupTable = defaultGroupTableKind);
+                                     GroupTableChooser chooseGroupTable = {});
 
 } // namespace meld
 } // namespace mlir
