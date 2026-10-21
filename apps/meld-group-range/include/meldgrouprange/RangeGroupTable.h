@@ -24,11 +24,13 @@ inline constexpr const char *rangeGroupTableKind = "range";
 
 /// Registers a table over the keys `[low, low + slots)`, for as long as the
 /// process runs. A plan naming `rangeGroupTableKind` then groups through
-/// it, on the CPU target.
+/// it, on either target.
 ///
-/// The range is given here and not worked out per launch because knowing it
-/// is the whole reason to use this: a key outside it has nowhere to go, and
-/// the query fails rather than guessing wider.
+/// The range is the storage's, handed to each launch rather than compiled
+/// into it, so a unit built for this table runs over any range. One range
+/// for the whole process is this registration's limit, not the table's: a
+/// key outside it has nowhere to go, and the query fails rather than
+/// guessing wider.
 void registerRangeGroupTable(int64_t low, int64_t slots);
 
 } // namespace mlir::meld

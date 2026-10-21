@@ -21,10 +21,20 @@
 namespace mlir::meld {
 
 /// Where this table's description sits among the pointers that follow the
-/// unit's output columns. There is one of them, and it is a plain
-/// `MeldGroupTable`: what a row does with a slot once it has one is the
-/// same here as anywhere, so what describes it is Meld's own.
+/// unit's output columns. A plain `MeldGroupTable`: what a row does with a
+/// slot once it has one is the same here as anywhere, so what describes it
+/// is Meld's own.
 inline constexpr int64_t rangeDescriptorPointer = 0;
+
+/// Where the key the first slot holds sits among them: one `int64_t`, read
+/// by the emitted code above the loops.
+///
+/// Here rather than in the generated code because a range is a fact about
+/// a column, and which column a unit groups by is not something the
+/// generated code should have been compiled for. A pointer of its own
+/// rather than a field of the descriptor so that the emitted code needs to
+/// know no layout but its own.
+inline constexpr int64_t rangeLowPointer = 1;
 
 /// Registers where the tables go: `[low, low + slots)` in the host's
 /// memory, and the same on every card this build can reach.

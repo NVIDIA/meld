@@ -33,7 +33,7 @@ class RangeTableOnDevice : public GroupTableStorage {
 public:
   static arrow::Result<std::unique_ptr<RangeTableOnDevice>>
   over(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-       GroupShape groups, int64_t slots) {
+       GroupShape groups, int64_t low, int64_t slots) {
     auto table = std::unique_ptr<RangeTableOnDevice>(new RangeTableOnDevice);
     table->slots_ = slots;
     table->groups_ = groups;
@@ -55,7 +55,13 @@ public:
                              slots,
                              /*probeLimit=*/0};
     ARROW_ASSIGN_OR_RAISE(table->descriptor_, DeviceMemory::copyOf(&described, sizeof(described)));
+
+    // The launch reads the range where it reads everything else, so on a
+    // card it goes over with the rest.
+    ARROW_ASSIGN_OR_RAISE(table->low_, DeviceMemory::copyOf(&low, sizeof(low)));
+
     table->unitPointers_.push_back(reinterpret_cast<void *>(table->descriptor_.address()));
+    table->unitPointers_.push_back(reinterpret_cast<void *>(table->low_.address()));
     return table;
   }
 
@@ -88,6 +94,7 @@ private:
   DeviceMemory claims_;
   DeviceMemory columns_;
   DeviceMemory descriptor_;
+  DeviceMemory low_;
   int64_t slots_ = 0;
   GroupShape groups_;
 
@@ -95,7 +102,7 @@ private:
   /// are squeezed down to once the card's claims are back here.
   std::vector<std::shared_ptr<arrow::ArrayData>> answer_;
 
-  SmallVector<void *, 1> unitPointers_;
+  SmallVector<void *, 2> unitPointers_;
 };
 
 /// The same as the host's: the range says how many slots there are, so
@@ -114,7 +121,7 @@ private:
 
 class RangeAllocatorOnDevice : public GroupTableAllocator {
 public:
-  explicit RangeAllocatorOnDevice(int64_t slots) : slots_(slots) {}
+  RangeAllocatorOnDevice(int64_t low, int64_t slots) : low_(low), slots_(slots) {}
 
   StringRef name() const override { return rangeGroupTableKind; }
 
@@ -126,18 +133,19 @@ public:
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
            GroupShape groups, int64_t slots) const override {
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableOnDevice> table,
-                          RangeTableOnDevice::over(columns, answer, groups, slots));
+                          RangeTableOnDevice::over(columns, answer, groups, low_, slots));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
   }
 
 private:
+  int64_t low_;
   int64_t slots_;
 };
 
 } // namespace
 
-void mlir::meld::registerRangeGroupTableOnDevice(int64_t, int64_t slots) {
+void mlir::meld::registerRangeGroupTableOnDevice(int64_t low, int64_t slots) {
   static std::optional<RangeAllocatorOnDevice> allocator;
-  allocator.emplace(slots);
+  allocator.emplace(low, slots);
   registerGroupTableAllocator(Target::Gpu, &*allocator);
 }

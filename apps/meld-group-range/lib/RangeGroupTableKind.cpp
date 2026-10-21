@@ -28,7 +28,6 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <optional>
 #include <string>
 
 using namespace mlir;
@@ -38,14 +37,19 @@ namespace {
 
 class RangeSlots : public GroupTableSlots {
 public:
-  RangeSlots(GroupTableSite &site, int64_t low) : site_(site) {
+  explicit RangeSlots(GroupTableSite &site) : site_(site) {
     OpBuilder &builder = site_.builder();
     Type i64 = builder.getI64Type();
 
-    table_ = site_.bufferPointerAt(site_.fieldTypes().size() * ExecutionUnitABI::pointersPerColumn +
-                                   rangeDescriptorPointer);
+    int64_t pointers = site_.fieldTypes().size() * ExecutionUnitABI::pointersPerColumn;
+    table_ = site_.bufferPointerAt(pointers + rangeDescriptorPointer);
     keyWords_ = site_.wordBuffer(1);
-    low_ = site_.constantOf(builder.getI64IntegerAttr(low));
+
+    // The bottom of the range, read once above the loops. The same unit
+    // runs over any range this way, the one it is given being whatever the
+    // storage put here.
+    low_ = builder.create<LLVM::LoadOp>(site_.loc(), i64,
+                                        site_.bufferPointerAt(pointers + rangeLowPointer));
 
     // Where every measure of a new group starts, written once above the
     // loops and read at every claim.
@@ -99,8 +103,6 @@ private:
 
 class RangeGroupTableKind : public GroupTableKind {
 public:
-  explicit RangeGroupTableKind(int64_t low) : low_(low) {}
-
   StringRef name() const override { return rangeGroupTableKind; }
 
   std::unique_ptr<GroupTableSlots> open(GroupTableSite &site) const override {
@@ -118,7 +120,7 @@ public:
       return refuse(site, what);
     }
 
-    return std::make_unique<RangeSlots>(site, low_);
+    return std::make_unique<RangeSlots>(site);
   }
 
 private:
@@ -127,8 +129,6 @@ private:
                           << "' addresses a single integer key directly, and this unit " << what;
     return nullptr;
   }
-
-  int64_t low_;
 };
 
 } // namespace
@@ -139,10 +139,10 @@ private:
 
 void mlir::meld::registerRangeGroupTable(int64_t low, int64_t slots) {
   // Never torn down, Meld holding the pointer for as long as the process
-  // runs, and settable twice so that a program may change the range.
-  static std::optional<RangeGroupTableKind> kind;
-  kind.emplace(low);
-  registerGroupTableKind(&*kind);
+  // runs. Nothing of the range is in here: it reaches the code this writes
+  // through the table the storage hands over.
+  static RangeGroupTableKind kind;
+  registerGroupTableKind(&kind);
 
   registerRangeGroupTableStorage(low, slots);
 #if MELD_ENABLE_CUDA
