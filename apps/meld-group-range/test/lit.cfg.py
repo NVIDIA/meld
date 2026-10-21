@@ -23,3 +23,7 @@ config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py", "Inputs", 
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 
 llvm_config.add_tool_substitutions(["meld-group-range-run"], [config.meld_group_range_tools_dir])
+
+# The runs on a card are skipped where this build cannot reach one.
+if config.meld_enable_cuda:
+    config.available_features.add("cuda")

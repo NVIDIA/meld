@@ -5,14 +5,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 //===----------------------------------------------------------------------===//
+//
+// Finding the slot is a subtraction, which is the whole point of this
+// table. What happens to the slot afterwards is `meld_group_claim`, which
+// is Meld's and is the same whatever chose the slot — so there is no code
+// here that a card could not run, and the device half of this table is
+// only a question of where the memory comes from.
+//
+//===----------------------------------------------------------------------===//
 
 #include "RangeTable.h"
 
 #include "meldgrouprange/RangeGroupTable.h"
 
+#include "meld/Config.h"
 #include "meld/Conversion/GroupTableKind.h"
 #include "meld/Execution/ExecutionUnitABI.h"
-#include "meld/Runtime/RuntimeSymbols.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
@@ -20,6 +28,7 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <optional>
 #include <string>
 
 using namespace mlir;
@@ -27,18 +36,16 @@ using namespace mlir::meld;
 
 namespace {
 
-/// Where this table's description sits among the pointers that follow the
-/// unit's output columns. There is only one of them, and what is in it is
-/// this application's own business.
-constexpr int64_t descriptorPointerOffset = 0;
-
 class RangeSlots : public GroupTableSlots {
 public:
-  explicit RangeSlots(GroupTableSite &site) : site_(site) {
+  RangeSlots(GroupTableSite &site, int64_t low) : site_(site) {
     OpBuilder &builder = site_.builder();
+    Type i64 = builder.getI64Type();
 
     table_ = site_.bufferPointerAt(site_.fieldTypes().size() * ExecutionUnitABI::pointersPerColumn +
-                                   descriptorPointerOffset);
+                                   rangeDescriptorPointer);
+    keyWords_ = site_.wordBuffer(1);
+    low_ = site_.constantOf(builder.getI64IntegerAttr(low));
 
     // Where every measure of a new group starts, written once above the
     // loops and read at every claim.
@@ -48,10 +55,9 @@ public:
                       return FieldValue{identity, Value()};
                     }));
 
-    Type i64 = builder.getI64Type();
     Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
-    find_ = site_.runtimeFunction("meld_range_group_slot", i64,
-                                  {pointer, pointer, i64, builder.getI1Type(), pointer});
+    claim_ = site_.runtimeFunction("meld_group_claim", i64,
+                                   {pointer, pointer, i64, pointer, i64, pointer});
   }
 
   GroupSlot emitSlotOf(ArrayRef<FieldValue> keys) override {
@@ -59,18 +65,21 @@ public:
     Location loc = site_.loc();
     Type i64 = builder.getI64Type();
 
-    // One key, and a number, so it goes over as itself rather than packed
-    // into a buffer the way a table taking any number of them needs.
-    FieldValue key = keys.front();
-    Value word = key.payload.getType() == i64
-                     ? key.payload
-                     : builder.create<arith::ExtUIOp>(loc, i64, key.payload).getResult();
-    Value isNull = key.isNull ? key.isNull : site_.constantOf(builder.getBoolAttr(false));
+    // The key goes over twice: as the number the slot is counted from, and
+    // as the word the claim writes into the slot it takes.
+    Value keyNulls = site_.packWords(keyWords_, keys);
+    Value key = keys.front().payload;
+    Value word =
+        key.getType() == i64 ? key : builder.create<arith::ExtUIOp>(loc, i64, key).getResult();
+
+    // The slot is the key counted from the bottom of the range. A key below
+    // it wraps to a very large number, which is outside the table the same
+    // way a key above it is, and the claim rejects both with one comparison.
+    Value slot = builder.create<arith::SubIOp>(loc, word, low_);
 
     auto callOp = builder.create<LLVM::CallOp>(
-        loc, find_, ValueRange{table_, site_.status(), word, isNull, identities_});
+        loc, claim_, ValueRange{table_, site_.status(), slot, keyWords_, keyNulls, identities_});
 
-    // A slot, or a negative number where the key was outside the range.
     Value found = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, callOp.getResult(),
                                                 site_.zeroOf(i64));
     Value index =
@@ -82,18 +91,23 @@ private:
   GroupTableSite &site_;
 
   Value table_;
+  Value keyWords_;
   Value identities_;
-  LLVM::LLVMFuncOp find_;
+  Value low_;
+  LLVM::LLVMFuncOp claim_;
 };
 
 class RangeGroupTableKind : public GroupTableKind {
 public:
+  explicit RangeGroupTableKind(int64_t low) : low_(low) {}
+
   StringRef name() const override { return rangeGroupTableKind; }
 
   std::unique_ptr<GroupTableSlots> open(GroupTableSite &site) const override {
     // A slot is an offset into a dense key range, so there is one key and
-    // it is a number. Refused here rather than answered wrongly, which is
-    // what a kind answering with nothing is for.
+    // it is a number. A key admitting NULL is a type of its own and so is
+    // turned down here too, which is as it should be: a NULL is not a
+    // number and is in no range of them.
     if (site.keyColumns() != 1)
       return refuse(site, "groups by " + Twine(site.keyColumns()) + " keys");
 
@@ -104,7 +118,7 @@ public:
       return refuse(site, what);
     }
 
-    return std::make_unique<RangeSlots>(site);
+    return std::make_unique<RangeSlots>(site, low_);
   }
 
 private:
@@ -113,6 +127,8 @@ private:
                           << "' addresses a single integer key directly, and this unit " << what;
     return nullptr;
   }
+
+  int64_t low_;
 };
 
 } // namespace
@@ -122,15 +138,14 @@ private:
 //===----------------------------------------------------------------------===//
 
 void mlir::meld::registerRangeGroupTable(int64_t low, int64_t slots) {
-  static const RangeGroupTableKind kind;
-  registerGroupTableKind(&kind);
-
-  // The code above emits a call to this by name, and the JIT is told where
-  // every name it may call is rather than looking any of them up, so a
-  // function of an application's own has to be handed over the same way
-  // Meld hands over its runtime's.
-  registerRuntimeSymbol(
-      {"meld_range_group_slot", reinterpret_cast<void *>(&meld_range_group_slot)});
+  // Never torn down, Meld holding the pointer for as long as the process
+  // runs, and settable twice so that a program may change the range.
+  static std::optional<RangeGroupTableKind> kind;
+  kind.emplace(low);
+  registerGroupTableKind(&*kind);
 
   registerRangeGroupTableStorage(low, slots);
+#if MELD_ENABLE_CUDA
+  registerRangeGroupTableOnDevice(low, slots);
+#endif
 }

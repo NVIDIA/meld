@@ -20,26 +20,27 @@ and Meld lowers and runs the plan through it.
 Three things, all registered under the one name `range`:
 
 - **The emitted half** (`lib/RangeGroupTableKind.cpp`), a `GroupTableKind`.
-  Meld asks it to write the code a row finds its slot with. This one hands
-  the key to a function of its own and gets a slot back.
-- **The storage** (`lib/RangeGroupTableStorage.cpp`), a
-  `GroupTableAllocator` and the `GroupTableStorage` it makes. Meld asks it
-  for a table before a launch and for the groups afterwards.
+  Meld asks it to write the code a row finds its slot with. Here that is a
+  subtraction — the range is known when the table is registered, so `low`
+  goes into the unit as a constant — followed by `meld_group_claim`, which
+  is Meld's and is the same whatever chose the slot.
+- **The storage** (`lib/RangeGroupTableStorage.cpp`, and
+  `lib/RangeGroupTableDevice.cpp` for a card), a `GroupTableAllocator` and
+  the `GroupTableStorage` it makes. Meld asks it for a table before a launch
+  and for the groups afterwards. The two differ only in where the memory is.
 - **How big it is** (the `GroupTableSizing` in the same file). The range
   says how many slots there are, so unlike a hash table this one is never
   resized and never runs out of room by accident.
 
-The function the emitted code calls (`lib/RangeGroupSlot.cpp`) is this
-application's own, and the JIT finds it the same way it finds Meld's
-runtime: by looking it up in the process it is running in.
+Nothing here is compiled for the device. There is no need: the only code
+this emits is arithmetic, and the one function it calls is in the runtime
+Meld already compiles for both machines.
 
 ## What it does not do
 
-Only the CPU target, and only one key, which has to be a non-negative
-integer inside the range. A plan asking for anything else is refused while
-it is lowered, which is a thing a `GroupTableKind` is allowed to do.
+One key, which has to be a non-negative integer inside the range, and
+admitting no NULL. A plan asking for anything else is refused while it is
+lowered, which is a thing a `GroupTableKind` is allowed to do.
 
-The GPU target is not a choice this makes. A table there lives in the
-card's memory, and what allocates that is still inside Meld; until a device
-buffer is something an application can be handed, the device half of a
-table cannot be written out here.
+The range is not guessed and never grows. A key outside it stops the
+query, because a wider table would not be this table.

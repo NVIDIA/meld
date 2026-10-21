@@ -24,12 +24,12 @@ namespace {
 /// unit is handed is a pointer into it.
 class RangeTableStorage : public GroupTableStorage {
 public:
-  static arrow::Result<std::unique_ptr<RangeTableStorage>>
-  over(ArrayRef<MeldColumn> columns, GroupShape groups, int64_t slots, int64_t low) {
+  static arrow::Result<std::unique_ptr<RangeTableStorage>> over(ArrayRef<MeldColumn> columns,
+                                                                GroupShape groups, int64_t slots) {
     // One bit per slot. Nothing shares this table: a CPU launch has its own.
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> claims, arrow::AllocateEmptyBitmap(slots));
     return std::unique_ptr<RangeTableStorage>(
-        new RangeTableStorage(columns, std::move(claims), groups, slots, low));
+        new RangeTableStorage(columns, std::move(claims), groups, slots));
   }
 
   ArrayRef<void *> unitPointers() const override { return unitPointers_; }
@@ -38,20 +38,22 @@ public:
   /// them hold a group, so the answer's rows are squeezed together the same
   /// way a hash table's are. Meld's own function does it, from the
   /// `MeldGroupTable` this keeps for the purpose.
-  arrow::Result<int64_t> compact() override { return compactGroupTable(range_.table); }
+  arrow::Result<int64_t> compact() override { return compactGroupTable(table_); }
 
 private:
   RangeTableStorage(ArrayRef<MeldColumn> columns, std::shared_ptr<arrow::Buffer> claims,
-                    GroupShape groups, int64_t slots, int64_t low)
-      : columns_(columns), claims_(std::move(claims)),
-        range_{{columns_.data(), static_cast<int32_t>(columns_.size()), groups.keyColumns,
-                claims_->mutable_data(), slots, /*probeLimit=*/0},
-               low},
-        unitPointers_{&range_} {}
+                    GroupShape groups, int64_t slots)
+      : columns_(columns), claims_(std::move(claims)), table_{columns_.data(),
+                                                              static_cast<int32_t>(columns_.size()),
+                                                              groups.keyColumns,
+                                                              claims_->mutable_data(),
+                                                              slots,
+                                                              /*probeLimit=*/0},
+        unitPointers_{&table_} {}
 
   SmallVector<MeldColumn> columns_;
   std::shared_ptr<arrow::Buffer> claims_;
-  MeldRangeTable range_;
+  MeldGroupTable table_;
   SmallVector<void *, 1> unitPointers_;
 };
 
@@ -72,7 +74,7 @@ private:
 
 class RangeAllocator : public GroupTableAllocator {
 public:
-  RangeAllocator(int64_t low, int64_t slots) : low_(low), slots_(slots) {}
+  explicit RangeAllocator(int64_t slots) : slots_(slots) {}
 
   StringRef name() const override { return rangeGroupTableKind; }
 
@@ -89,21 +91,20 @@ public:
     // The answer is assembled from the very buffers the launch wrote, so
     // the second set of columns says nothing this one does not.
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableStorage> table,
-                          RangeTableStorage::over(columns, groups, slots, low_));
+                          RangeTableStorage::over(columns, groups, slots));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
   }
 
 private:
-  int64_t low_;
   int64_t slots_;
 };
 
 } // namespace
 
-void mlir::meld::registerRangeGroupTableStorage(int64_t low, int64_t slots) {
+void mlir::meld::registerRangeGroupTableStorage(int64_t, int64_t slots) {
   // Never torn down, Meld holding the pointer for as long as the process
   // runs, and settable twice so that a program may change the range.
   static std::optional<RangeAllocator> allocator;
-  allocator.emplace(low, slots);
+  allocator.emplace(slots);
   registerGroupTableAllocator(Target::Cpu, &*allocator);
 }

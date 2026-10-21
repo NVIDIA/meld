@@ -22,3 +22,9 @@
 # RUN:   --range-low 1 --range-slots 2 2>&1 | FileCheck %s --check-prefix=OUTSIDE
 
 # OUTSIDE: had no room for the groups the launch met
+
+# A card says so the same way, through the one word a launch reports in.
+# RUN: %if cuda %{ not meld-group-range-run %S/Inputs/monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range-low 1 --range-slots 2 --target gpu 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=OUTSIDE %}

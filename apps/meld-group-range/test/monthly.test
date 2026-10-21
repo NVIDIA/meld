@@ -12,6 +12,13 @@
 # RUN:   --table sales=%S/Inputs/monthly-sales.csv \
 # RUN:   --range-low 1 --range-slots 12 | FileCheck %s
 
+# The same table on a card, and the same answer. Only where the slots are
+# differs: the code a row finds its slot with is what this application
+# emits, and it is the same code either way.
+# RUN: %if cuda %{ meld-group-range-run %S/Inputs/monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range-low 1 --range-slots 12 --target gpu | FileCheck %s %}
+
 # CHECK: month: int32 not null
 # CHECK: total: double
 # CHECK: orders: int64 not null

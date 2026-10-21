@@ -32,6 +32,9 @@ target_link_libraries(meld-group-range-run
   MeldBuiltinExecution
   MeldGroupRange)
 
+# ON and OFF are not words Python knows.
+llvm_canonicalize_cmake_booleans(MELD_ENABLE_CUDA)
+
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
   ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py

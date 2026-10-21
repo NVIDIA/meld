@@ -8,10 +8,17 @@
 # This is an application and not part of Meld. It links Meld's public
 # libraries and includes its public headers; it reaches into neither.
 
-add_library(MeldGroupRange STATIC
-  lib/RangeGroupSlot.cpp
+set(MELD_GROUP_RANGE_SOURCES
   lib/RangeGroupTableKind.cpp
   lib/RangeGroupTableStorage.cpp)
+
+# A table on a card needs a build that can reach one. The emitted half is
+# the same code either way, so this is the whole of the difference.
+if(MELD_ENABLE_CUDA)
+  list(APPEND MELD_GROUP_RANGE_SOURCES lib/RangeGroupTableDevice.cpp)
+endif()
+
+add_library(MeldGroupRange STATIC ${MELD_GROUP_RANGE_SOURCES})
 
 # Meld is built with LLVM's flags, and a library linked into the same binary
 # has to agree with it about RTTI and exceptions.

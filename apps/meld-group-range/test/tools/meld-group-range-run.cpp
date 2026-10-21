@@ -17,9 +17,12 @@
 
 #include "meld-builtin/Builtin.h"
 
+#include "meld/Config.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/JitEngine.h"
+#include "meld/Execution/PtxCompiler.h"
 #include "meld/Execution/RunPlan.h"
+#include "meld/Execution/Target.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -55,6 +58,10 @@ cl::opt<int64_t> rangeLow("range-low", cl::desc("The key the table's first slot 
 cl::opt<int64_t> rangeSlots("range-slots", cl::desc("How many keys the range holds"),
                             cl::value_desc("n"), cl::init(16));
 
+cl::opt<Target> target("target", cl::desc("Where to run the plan"), cl::init(Target::Cpu),
+                       cl::values(clEnumValN(Target::Cpu, "cpu", "This machine"),
+                                  clEnumValN(Target::Gpu, "gpu", "An NVIDIA GPU")));
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -76,6 +83,9 @@ int main(int argc, char **argv) {
 
   DialectRegistry registry;
   registerJitDialects(registry);
+#if MELD_ENABLE_NVPTX
+  registerPtxDialects(registry);
+#endif
   MLIRContext context(registry);
 
   llvm::SourceMgr sourceManager;
@@ -125,7 +135,7 @@ int main(int argc, char **argv) {
   }
 
   RunOptions options;
-  options.target = Target::Cpu;
+  options.target = target;
   options.threads = 1;
   options.groupTable = rangeGroupTableKind;
 
