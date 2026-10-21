@@ -31,13 +31,4 @@ std::vector<RuntimeSymbol> &registry() {
 
 } // namespace
 
-void mlir::meld::registerRuntimeSymbol(RuntimeSymbol symbol) {
-  for (RuntimeSymbol &registered : registry())
-    if (std::strcmp(registered.name, symbol.name) == 0) {
-      registered.address = symbol.address;
-      return;
-    }
-  registry().push_back(symbol);
-}
-
 std::span<const RuntimeSymbol> mlir::meld::runtimeSymbols() { return registry(); }

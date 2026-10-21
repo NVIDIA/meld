@@ -19,8 +19,6 @@ struct RuntimeSymbol {
   void *address;
 };
 
-void registerRuntimeSymbol(RuntimeSymbol symbol);
-
 /// Every function a compiled unit may call.
 ///
 /// The JIT is told these outright rather than left to look them up in this
