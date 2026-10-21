@@ -142,6 +142,16 @@ MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
                                 const uint64_t *keyWords, uint64_t keyNulls,
                                 const uint64_t *measureWords);
 
+/// Makes the group at `slot` exist, and answers with `slot` or with
+/// `meldNoGroupSlot` where the table has no such slot, having put
+/// `meldStatusGroupTableFull` in `status`.
+///
+/// `slot` is read as an unsigned number against the table's slot count, so
+/// one comparison catches a slot below the table and one above it at once.
+MELD_RT int64_t meld_group_claim(const MeldGroupTable *table, MeldStatus *status, int64_t slot,
+                                 const uint64_t *keyWords, uint64_t keyNulls,
+                                 const uint64_t *measureWords);
+
 } // extern "C"
 
 #endif // MELD_RUNTIME_GROUPTABLE_H

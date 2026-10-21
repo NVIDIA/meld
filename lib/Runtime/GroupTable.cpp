@@ -274,3 +274,26 @@ MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
 
   return slotFor(*table, status, keys, keyNulls, measureWords);
 }
+
+MELD_RT int64_t meld_group_claim(const MeldGroupTable *table, MeldStatus *status, int64_t slot,
+                                 const uint64_t *keyWords, uint64_t keyNulls,
+                                 const uint64_t *measureWords) {
+  if (static_cast<uint64_t>(slot) >= static_cast<uint64_t>(table->slots)) {
+    report(status, meldStatusGroupTableFull);
+    return meldNoGroupSlot;
+  }
+
+  // Lost it means somebody else filled it in, which `takeSlot` waited for:
+  // there is nothing to compare against here the way there is under a
+  // hash, because a slot a key was counted into is that key's and no
+  // other's.
+  if (takeSlot(*table, slot)) {
+    uint64_t keys[meldMaxGroupKeys];
+    for (int32_t key = 0; key < table->keyCount; ++key)
+      keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
+
+    fillSlot(*table, slot, keys, keyNulls, measureWords);
+    publishSlot(*table, slot);
+  }
+  return slot;
+}

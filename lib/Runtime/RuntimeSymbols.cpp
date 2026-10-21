@@ -22,6 +22,7 @@ namespace {
 /// this library.
 std::vector<RuntimeSymbol> &registry() {
   static auto *symbols = new std::vector<RuntimeSymbol>{
+      {"meld_group_claim", reinterpret_cast<void *>(&meld_group_claim)},
       {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
       {"meld_join_rows", reinterpret_cast<void *>(&meld_join_rows)},
   };
