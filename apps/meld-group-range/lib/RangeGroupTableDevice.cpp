@@ -125,7 +125,8 @@ public:
 
   StringRef name() const override { return rangeGroupTableKind; }
 
-  std::unique_ptr<GroupTableSizing> sizingFor(const GroupTableDemand &) const override {
+  arrow::Result<std::unique_ptr<GroupTableSizing>>
+  sizingFor(const GroupTableDemand &) const override {
     return std::make_unique<RangeSizingOnDevice>(slots_);
   }
 

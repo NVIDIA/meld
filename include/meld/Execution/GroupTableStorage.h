@@ -126,8 +126,9 @@ public:
   virtual StringRef name() const = 0;
 
   /// How big to make the tables of one launch, which is asked before any
-  /// of them is allocated.
-  virtual std::unique_ptr<GroupTableSizing> sizingFor(const GroupTableDemand &demand) const = 0;
+  /// of them is allocated, or an error if can't meet the demand.
+  virtual arrow::Result<std::unique_ptr<GroupTableSizing>>
+  sizingFor(const GroupTableDemand &demand) const = 0;
 
   /// A table of `slots` slots over `columns` — the output columns as the
   /// launch writes them — which arrives cleared and ready to fill in.

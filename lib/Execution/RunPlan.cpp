@@ -315,9 +315,10 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
       return arrow::Status::NotImplemented(
           targetName(target).str(), " puts no group table of kind '", unit.groupTable.str(), "'");
 
-    std::unique_ptr<GroupTableSizing> sizing =
+    ARROW_ASSIGN_OR_RAISE(
+        std::unique_ptr<GroupTableSizing> sizing,
         allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit.reach),
-                              unit.groupTableSlots, unit.keyFields});
+                              unit.groupTableSlots, unit.keyFields}));
     for (;;) {
       ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(sizing->slots(), sizing->probeLimit()));
 

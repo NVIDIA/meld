@@ -529,7 +529,8 @@ class DeviceHashTable : public GroupTableAllocator {
 public:
   StringRef name() const override { return "hash"; }
 
-  std::unique_ptr<GroupTableSizing> sizingFor(const GroupTableDemand &demand) const override {
+  arrow::Result<std::unique_ptr<GroupTableSizing>>
+  sizingFor(const GroupTableDemand &demand) const override {
     return std::make_unique<HashTableSizing>(demand);
   }
 

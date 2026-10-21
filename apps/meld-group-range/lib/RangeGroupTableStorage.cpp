@@ -86,7 +86,8 @@ public:
   /// What the launch is up against says nothing here. How many groups there
   /// can be is how many keys the range holds, which was known before the
   /// query.
-  std::unique_ptr<GroupTableSizing> sizingFor(const GroupTableDemand &) const override {
+  arrow::Result<std::unique_ptr<GroupTableSizing>>
+  sizingFor(const GroupTableDemand &) const override {
     return std::make_unique<RangeSizing>(slots_);
   }
 
