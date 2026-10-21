@@ -131,7 +131,7 @@ public:
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields, int64_t slots) const override {
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableOnDevice> table,
                           RangeTableOnDevice::over(columns, answer, groups, low_, slots));
     return std::unique_ptr<GroupTableStorage>(std::move(table));

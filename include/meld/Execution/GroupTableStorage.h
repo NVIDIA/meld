@@ -33,6 +33,19 @@
 
 namespace mlir::meld {
 
+/// The columns a unit groups by, as the tables they were read from
+/// describe them: the name, the type, and whatever metadata came with
+/// them. One per key, in the order the keys come in, and null where a key
+/// computes rather than reading a column.
+///
+/// This is how a table learns what is true of the values it will be
+/// grouping — that they run between two bounds, that they are dense —
+/// none of which Meld knows the meaning of. A key that computes has no
+/// column for such a claim to be about, which is why an entry may be
+/// null, and a table those claims are the point of should turn such a
+/// unit down.
+using GroupKeyFields = ArrayRef<std::shared_ptr<arrow::Field>>;
+
 /// A group table for one launch. Held where nothing moves it, because
 /// what a unit is handed are pointers into it.
 class GroupTableStorage {
@@ -78,6 +91,10 @@ struct GroupTableDemand {
 
   /// The slots the run asked for, or nothing to be guessed at.
   int64_t asked = 0;
+
+  /// The columns being grouped by, for a table whose size is a fact
+  /// about them rather than a guess from the rows.
+  GroupKeyFields keyFields;
 };
 
 /// How big a table of one kind is made, and how much bigger after one
@@ -116,9 +133,10 @@ public:
   /// launch writes them — which arrives cleared and ready to fill in.
   /// `answer` is those same columns as the answer is assembled from them,
   /// which on a card are this process's copies rather than the card's.
+  /// `keyFields` is the columns being grouped by.
   virtual arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, int64_t slots) const = 0;
+           GroupShape groups, GroupKeyFields keyFields, int64_t slots) const = 0;
 };
 
 /// Makes `allocator` where `target` puts the tables of the kind it names,

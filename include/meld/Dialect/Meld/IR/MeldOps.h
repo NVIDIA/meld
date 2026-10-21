@@ -99,6 +99,27 @@ struct EquiJoin {
 /// Reads every join of `rootOp`, outermost first and left to right.
 SmallVector<EquiJoin> equiJoinsOf(RootOp rootOp);
 
+/// The column a grouping key reads, where it reads one.
+///
+/// What is true of a column is true of a key that is that column and of
+/// nothing else: that its values run from one bound to another, that it
+/// is dense, that it is already in order. A backend with a use for such a
+/// fact has to know which column it is being told about, and a key is an
+/// expression, so for most keys the answer is that there is no column.
+struct GroupKeyColumn {
+  /// The table's name, in the parts the plan gave it, and the column's
+  /// among the ones that table is read for. Both null where the key
+  /// computes rather than reads.
+  ArrayAttr table;
+  StringAttr column;
+
+  explicit operator bool() const { return static_cast<bool>(column); }
+};
+
+/// One per key of `aggregateOp`, in the order it yields them. Only
+/// meaningful on a verified operation.
+SmallVector<GroupKeyColumn> groupKeyColumnsOf(AggregateOp aggregateOp);
+
 /// The domain the string constant `value` turns out to be a string of:
 /// inherits it from `!meld.dict_string` which is compared against.
 llvm::StringRef domainOfStringConstant(Value value);

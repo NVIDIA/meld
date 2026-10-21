@@ -92,7 +92,7 @@ public:
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>>,
-           GroupShape groups, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields, int64_t slots) const override {
     // The answer is assembled from the very buffers the launch wrote, so
     // the second set of columns says nothing this one does not.
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableStorage> table,

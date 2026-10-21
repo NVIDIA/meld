@@ -157,11 +157,11 @@ public:
   /// What runs over the buffers is `CudaLaunchExecutor::run`. The two are
   /// separate because they are different work: this moves a launch's worth
   /// of memory, and that launches a kernel.
-  arrow::Result<CudaLaunchExecutor>
-  prepareInputAndOutput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
-                        ArrayRef<int64_t> fragmentCounts,
-                        const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-                        GroupShape groups = {}, ArrayRef<const MeldJoinTable *> joins = {});
+  arrow::Result<CudaLaunchExecutor> prepareInputAndOutput(
+      ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
+      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
+      GroupShape groups = {}, ArrayRef<std::shared_ptr<arrow::Field>> keyFields = {},
+      ArrayRef<const MeldJoinTable *> joins = {});
 
 private:
   friend class CudaLaunchExecutor;

@@ -294,6 +294,58 @@ SmallVector<EquiJoin> mlir::meld::equiJoinsOf(RootOp rootOp) {
   return joins;
 }
 
+/// The column field `field` of `relation` reads, walking down the stages
+/// it was computed by until one of them says.
+static GroupKeyColumn columnOfField(Value relation, unsigned field) {
+  Operation *definingOp = relation.getDefiningOp();
+  if (!definingOp)
+    return {};
+
+  // A scan is where a field stops being a position and becomes a name.
+  if (auto scanOp = dyn_cast<NamedTableOp>(definingOp))
+    return {scanOp.getTableAttr(), cast<StringAttr>(scanOp.getColumns()[field])};
+
+  // Stages that keep the fields they were handed: one drops rows, one
+  // puts them in order and one takes a window of them, and a field is in
+  // the same place above all three as below.
+  if (isa<FilterOp, SortOp, FetchOp>(definingOp))
+    return columnOfField(definingOp->getOperand(0), field);
+
+  // A projection is the one stage that moves a field, and only where it
+  // computes nothing is there a field below to point at.
+  if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
+    std::optional<SmallVector<unsigned>> chosen = projectOp.getChosenFields();
+    if (!chosen)
+      return {};
+    return columnOfField(projectOp.getInput(), (*chosen)[field]);
+  }
+
+  // A pairing's fields are the left's followed by the right's.
+  if (auto joinOp = dyn_cast<CrossJoinOp>(definingOp)) {
+    auto left = cast<RelationType>(joinOp.getLeft().getType());
+    unsigned fields = left.getFieldTypes().size();
+    return field < fields ? columnOfField(joinOp.getLeft(), field)
+                          : columnOfField(joinOp.getRight(), field - fields);
+  }
+
+  return {};
+}
+
+SmallVector<GroupKeyColumn> mlir::meld::groupKeyColumnsOf(AggregateOp aggregateOp) {
+  Block &keys = aggregateOp.getKeys().front();
+  auto keysYield = cast<YieldOp>(keys.getTerminator());
+
+  return llvm::map_to_vector(keysYield.getValues(), [&](Value key) -> GroupKeyColumn {
+    // The block arguments are the input's fields, so a key that is one is
+    // a field read and a key that is anything else is worked out from
+    // them.
+    auto field = dyn_cast<BlockArgument>(key);
+    if (!field || field.getOwner() != &keys)
+      return {};
+    return columnOfField(aggregateOp.getInput(), field.getArgNumber());
+  });
+}
+
 StringRef mlir::meld::domainOfStringConstant(Value value) {
   for (Operation *user : value.getUsers()) {
     auto callOp = dyn_cast<CallOp>(user);

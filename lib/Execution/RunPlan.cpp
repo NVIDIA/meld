@@ -51,15 +51,24 @@ using namespace mlir::meld;
 
 namespace {
 
-/// The dotted name a scan is known by.
-std::string tableName(NamedTableOp scanOp) {
+/// The dotted name a table named in `parts` is known by.
+std::string tableName(ArrayAttr parts) {
   std::string name;
   llvm::raw_string_ostream stream(name);
   llvm::interleave(
-      scanOp.getTable().getAsValueRange<StringAttr>(), stream,
-      [&](StringRef part) { stream << part; }, ".");
+      parts.getAsValueRange<StringAttr>(), stream, [&](StringRef part) { stream << part; }, ".");
   return name;
 }
+
+/// The dotted name a scan is known by.
+std::string tableName(NamedTableOp scanOp) { return tableName(scanOp.getTable()); }
+
+/// A column a grouping key reads, named as the plan named it. Both parts
+/// are empty for a key that computes rather than reading one.
+struct KeyColumn {
+  std::string table;
+  std::string column;
+};
 
 /// What one call of a unit reads, laid out as the ABI hands it over: every
 /// fragment of every input, one input's after the ones before it, and how
@@ -218,6 +227,10 @@ struct CompiledUnit {
   int64_t groupTableSlots = 0;
   StringRef groupTable;
 
+  /// The columns the unit groups by, as the tables they were read from
+  /// describe them, which is what a group table is told about its keys.
+  SmallVector<std::shared_ptr<arrow::Field>> keyFields;
+
   /// The tables the unit pairs by key, in the order it probes them.
   SmallVector<const MeldJoinTable *> joins;
 
@@ -302,8 +315,9 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
       return arrow::Status::NotImplemented(
           targetName(target).str(), " puts no group table of kind '", unit.groupTable.str(), "'");
 
-    std::unique_ptr<GroupTableSizing> sizing = allocator->sizingFor(
-        {launch.drivingRows(), mostGroupsOf(launch, unit.reach), unit.groupTableSlots});
+    std::unique_ptr<GroupTableSizing> sizing =
+        allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit.reach),
+                              unit.groupTableSlots, unit.keyFields});
     for (;;) {
       ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(sizing->slots(), sizing->probeLimit()));
 
@@ -350,10 +364,10 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
       unit, launch, /*lanes=*/1, Target::Cpu,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
-        ARROW_ASSIGN_OR_RAISE(
-            CpuLaunchExecutor prepared,
-            CpuLaunchExecutor::prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
-                                                     outputSchema, capacity, groups, unit.joins));
+        ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared,
+                              CpuLaunchExecutor::prepareInputAndOutput(
+                                  launch.fragments, launch.fragmentCounts, outputSchema, capacity,
+                                  groups, unit.keyFields, unit.joins));
         return prepared.run(unit.code, unit.literals);
       });
 }
@@ -375,10 +389,10 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
       unit, launch, shape.lanes(), Target::Gpu,
       [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
-        ARROW_ASSIGN_OR_RAISE(
-            CudaLaunchExecutor prepared,
-            unit.device->prepareInputAndOutput(launch.fragments, launch.fragmentCounts,
-                                               outputSchema, capacity, groups, unit.joins));
+        ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
+                              unit.device->prepareInputAndOutput(
+                                  launch.fragments, launch.fragmentCounts, outputSchema, capacity,
+                                  groups, unit.keyFields, unit.joins));
         return prepared.run(unit.kernel, shape, unit.literals);
       });
 }
@@ -638,6 +652,11 @@ struct RootShape {
   /// together, or nothing much when the root does not aggregate.
   Aggregation aggregation;
 
+  /// The column each of its keys reads, which is read off the plan here
+  /// for the reason the rest of this is, and looked up in the tables
+  /// bound to it once those are in hand.
+  SmallVector<KeyColumn> keyColumns;
+
   /// The joins its unit pairs by key.
   SmallVector<BuildSide> joins;
 
@@ -674,11 +693,18 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
   if (failed(ordering))
     return failure();
 
+  SmallVector<KeyColumn> keyColumns;
+  if (answer.aggregateOp)
+    keyColumns = llvm::map_to_vector(groupKeyColumnsOf(answer.aggregateOp), [](GroupKeyColumn key) {
+      return key ? KeyColumn{tableName(key.table), key.column.str()} : KeyColumn{};
+    });
+
   RootShape shape{input,
                   *answerSchema,
                   *answerSchema,
                   {},
                   std::move(unit->aggregation),
+                  std::move(keyColumns),
                   buildSidesOf(rootOp),
                   decodedColumnsOf(rootOp.getRelationType(), dictionaries),
                   std::move(*ordering)};
@@ -738,6 +764,17 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
+
+    // A group table is told the columns it is grouping as the tables
+    // bound to the plan describe them, metadata and all, rather than as
+    // the plan restated their types: what is true of a column is the
+    // data's to say. Null for a key that reads no column, and for one
+    // whose table was bound without it.
+    for (const KeyColumn &key : shape.keyColumns) {
+      auto table = key.table.empty() ? tables.end() : tables.find(key.table);
+      unit->keyFields.push_back(
+          table == tables.end() ? nullptr : table->second->schema()->GetFieldByName(key.column));
+    }
 
     // One table is bound per name, and two scans may read different
     // columns of it, in different orders. The unit was compiled to read

@@ -535,7 +535,7 @@ public:
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields, int64_t slots) const override {
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<DeviceGroupTable> table,
                           DeviceGroupTable::over(columns, answer, groups, slots));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
@@ -967,7 +967,7 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
 arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
     ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
     const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
-    ArrayRef<const MeldJoinTable *> joins) {
+    GroupKeyFields keyFields, ArrayRef<const MeldJoinTable *> joins) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
   auto prepared = std::make_unique<CudaLaunchExecutor::State>();
@@ -1000,7 +1000,7 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
     }
 
     ARROW_ASSIGN_OR_RAISE(prepared->table, allocator->allocate(columns, prepared->outputs.host,
-                                                               groups, outputCapacity));
+                                                               groups, keyFields, outputCapacity));
 
     // What the columns cannot say about the table follows them, exactly
     // as on the CPU: the table's own pointers after the last column's
