@@ -103,7 +103,7 @@ struct RunOptions {
   /// own: the hash table rounds it up to a power of two.
   int64_t groupTableSlots = 0;
 
-  GroupTableChooser chooseGroupTable = alwaysGroupTable(defaultGroupTableKind);
+  GroupTableChooser chooseGroupTable = alwaysGroupTable(openAddressingGroupTableKind);
 
   /// How many bytes of fragment columns to keep in this machine's memory,
   /// and how many on each card. Nothing leaves each cache the default it

@@ -44,11 +44,11 @@
 
 namespace mlir::meld {
 
-/// The kind of table a plan that names none is given. A kind's name is
-/// what both halves of it answer to: the code that fills a table in
-/// (`Conversion/GroupTableKind.h`) and the storage it is filled into
+/// Meld's own table, and what a plan that names none is given. A kind's
+/// name is what both halves of it answer to: the code that fills a table
+/// in (`Conversion/GroupTableKind.h`) and the storage it is filled into
 /// (`Execution/GroupTableStorage.h`).
-inline constexpr StringLiteral defaultGroupTableKind = "hash";
+inline constexpr StringLiteral openAddressingGroupTableKind = "open-addressing";
 
 /// How a unit that groups reads its output buffers: the first
 /// `keyColumns` of them hold a group's keys and the rest its measures,
@@ -62,7 +62,7 @@ struct GroupShape {
 
   /// Which kind of table, which whoever runs the unit has to put where
   /// the unit will look for it. Has to outlive the launch.
-  StringRef tableKind = defaultGroupTableKind;
+  StringRef tableKind = openAddressingGroupTableKind;
 
   bool groups() const { return keyColumns != 0; }
 

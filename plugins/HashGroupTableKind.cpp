@@ -95,7 +95,7 @@ private:
 
 class HashGroupTable : public GroupTableKind {
 public:
-  StringRef name() const override { return "hash"; }
+  StringRef name() const override { return openAddressingGroupTableKind; }
 
   std::unique_ptr<GroupTableSlots> open(GroupTableSite &site) const override {
     return std::make_unique<HashSlots>(site);

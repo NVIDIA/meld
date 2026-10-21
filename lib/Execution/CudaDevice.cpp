@@ -527,7 +527,7 @@ DeviceGroupTable::over(ArrayRef<MeldColumn> columns,
 
 class DeviceHashTable : public GroupTableAllocator {
 public:
-  StringRef name() const override { return "hash"; }
+  StringRef name() const override { return openAddressingGroupTableKind; }
 
   arrow::Result<std::unique_ptr<GroupTableSizing>>
   sizingFor(const GroupTableDemand &demand) const override {

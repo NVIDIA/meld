@@ -22,8 +22,8 @@ namespace meld {
 
 class AggregateOp;
 
-/// The kind of table to emit a group-by with. Empty is `defaultGroupTableKind`
-/// for every group-by.
+/// The kind of table to emit a group-by with. Empty is
+/// `openAddressingGroupTableKind` for every group-by.
 using GroupTableChooser = std::function<StringRef(AggregateOp)>;
 
 GroupTableChooser alwaysGroupTable(StringRef kind);

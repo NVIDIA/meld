@@ -1,10 +1,10 @@
-// RUN: meld-opt %s --meld-to-execution-unit=group-table=hash | FileCheck %s
+// RUN: meld-opt %s --meld-to-execution-unit=group-table=open-addressing | FileCheck %s
 // RUN: meld-opt %s --meld-to-execution-unit=group-table=sorted \
 // RUN:   --verify-diagnostics
 
 // Which kind of table a grouped unit keeps its running totals in is asked
 // for by name, and the name reaches a registered kind or the plan does not
-// lower. Only Meld's own hash table is registered here; a kind added from
+// lower. Only Meld's own open-addressing table is registered here; a kind added from
 // outside answers to its own name the same way.
 //
 // Whoever runs the units is told the same name, so that the table it puts

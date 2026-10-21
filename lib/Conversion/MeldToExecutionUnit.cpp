@@ -965,7 +965,7 @@ struct ConvertMeldToExecutionUnitPass
   Option<std::string> groupTable{
       *this, "group-table",
       llvm::cl::desc("The kind of table a grouped unit keeps its running totals in"),
-      llvm::cl::init(defaultGroupTableKind.str())};
+      llvm::cl::init(openAddressingGroupTableKind.str())};
 
   // Not an option: a dictionary is not something a command line can carry.
   // Run from `meld-opt`, the pass has none and a plan that needs one fails.

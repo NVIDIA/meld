@@ -104,7 +104,7 @@ cl::opt<int64_t>
 cl::opt<std::string>
     groupTable("group-table",
                cl::desc("The kind of table a grouped unit keeps its running totals in"),
-               cl::value_desc("kind"), cl::init(mlir::meld::defaultGroupTableKind.str()));
+               cl::value_desc("kind"), cl::init(mlir::meld::openAddressingGroupTableKind.str()));
 
 cl::opt<int64_t>
     fragmentCacheBytes("fragment-cache-bytes",

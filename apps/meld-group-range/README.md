@@ -18,7 +18,7 @@ whichever one it groups by.
 It exists to be an example. Nothing in Meld mentions it, and Meld is built
 and tested without it. The tool under `test/tools` registers it and hands
 Meld `rangeGroupTableChooser`, which picks `range` for a group-by whose one
-key reads a column with a range and `hash` for every other.
+key reads a column with a range and `open-addressing` for every other.
 
 ## What it takes to be a group table
 
@@ -48,7 +48,7 @@ Meld already compiles for both machines.
 ## What it does not do
 
 One key, which has to be a non-negative integer inside the range, and
-admitting no NULL. The chooser sends anything else to `hash`.
+admitting no NULL. The chooser sends anything else to `open-addressing`.
 
 The range is not guessed and never grows. A key outside the range stops the
 query, because a wider table would not be this table.

@@ -57,16 +57,16 @@ mlir::meld::rangeGroupTableChooser(const llvm::StringMap<std::shared_ptr<arrow::
   return [&tables](AggregateOp aggregateOp) -> StringRef {
     SmallVector<GroupKeyColumn> keys = groupKeyColumnsOf(aggregateOp);
     if (keys.size() != 1 || !keys.front())
-      return defaultGroupTableKind;
+      return openAddressingGroupTableKind;
 
     auto table = tables.find(llvm::join(keys.front().table.getAsValueRange<StringAttr>(), "."));
     if (table == tables.end())
-      return defaultGroupTableKind;
+      return openAddressingGroupTableKind;
 
     std::shared_ptr<arrow::Field> field =
         table->second->schema()->GetFieldByName(keys.front().column.str());
     if (!field || !keyRangeOf({field}).ok())
-      return defaultGroupTableKind;
+      return openAddressingGroupTableKind;
     return rangeGroupTableKind;
   };
 }
