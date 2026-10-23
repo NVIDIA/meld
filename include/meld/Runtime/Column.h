@@ -58,9 +58,18 @@ MELD_RT inline bool meldBitAt(const uint8_t *bitmap, int64_t index) {
 }
 
 MELD_RT inline void meldSetBitTo(uint8_t *bitmap, int64_t index, bool value) {
+#if defined(__CUDA_ARCH__)
+  auto *word = reinterpret_cast<unsigned int *>(bitmap) + (index >> 5);
+  unsigned int mask = 1u << (index & 31);
+  if (value)
+    atomicOr(word, mask);
+  else
+    atomicAnd(word, ~mask);
+#else
   auto mask = static_cast<uint8_t>(uint8_t{1} << (index & 7));
   uint8_t &byte = bitmap[index >> 3];
   byte = static_cast<uint8_t>(value ? byte | mask : byte & ~mask);
+#endif
 }
 
 /// Whether the slot holds a value rather than a NULL. A column whose type
