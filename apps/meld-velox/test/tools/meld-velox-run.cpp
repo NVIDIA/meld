@@ -25,6 +25,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,13 +46,14 @@ struct Arguments {
   int64_t batchRows = 1024;
   uint32_t jobs = 1;
   uint32_t target = MELD_VELOX_TARGET_CPU;
+  int repeat = 1;
   bool checkOnly = false;
   bool renameColumns = false;
 };
 
 const char *usage = "usage: meld-velox-run <plan> --library <path> --table <path>\n"
                     "         [--batch-rows <n>] [--jobs <n>] [--target cpu|gpu|cudf]\n"
-                    "         [--check] [--rename-columns]\n";
+                    "         [--repeat <n>] [--check] [--rename-columns]\n";
 
 bool parse(int argc, char **argv, Arguments &arguments) {
   for (int index = 1; index < argc; ++index) {
@@ -76,7 +78,9 @@ bool parse(int argc, char **argv, Arguments &arguments) {
         arguments.target = MELD_VELOX_TARGET_CUDF;
       else
         return false;
-    } else if (argument == "--check")
+    } else if (argument == "--repeat" && (next = value()))
+      arguments.repeat = std::atoi(next);
+    else if (argument == "--check")
       arguments.checkOnly = true;
     else if (argument == "--rename-columns")
       arguments.renameColumns = true;
@@ -86,12 +90,17 @@ bool parse(int argc, char **argv, Arguments &arguments) {
       return false;
   }
   return !arguments.plan.empty() && !arguments.library.empty() && !arguments.table.empty() &&
-         arguments.batchRows > 0;
+         arguments.batchRows > 0 && arguments.repeat > 0;
 }
 
 int failWith(const std::string &message) {
   std::cerr << "meld-velox-run: " << message << "\n";
   return 1;
+}
+
+double millisecondsSince(std::chrono::steady_clock::time_point started) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+      .count();
 }
 
 struct Library {
@@ -195,8 +204,11 @@ int main(int argc, char **argv) {
   MeldVeloxOptions options{arguments.jobs, arguments.target};
   char *error = nullptr;
   ArrowSchema checkedSchema;
+  auto started = std::chrono::steady_clock::now();
   if (library.check(plan.data(), plan.size(), &options, &checkedSchema, &error))
     return library.failWith(error);
+  if (arguments.repeat > 1)
+    std::cerr << "check: " << millisecondsSince(started) << " ms\n";
   arrow::Result<std::shared_ptr<arrow::Schema>> answers = arrow::ImportSchema(&checkedSchema);
   if (!answers.ok())
     return failWith("cannot read what the plan answers: " + answers.status().ToString());
@@ -224,32 +236,41 @@ int main(int argc, char **argv) {
     sentSchema = *sentSchema->WithNames(names);
   }
 
-  std::vector<ArrowArray> batches;
+  // What a run is handed it releases, so every run is handed its own.
   arrow::TableBatchReader reader(**table);
   reader.set_chunksize(arguments.batchRows);
+  std::vector<std::shared_ptr<arrow::RecordBatch>> rows;
   std::shared_ptr<arrow::RecordBatch> batch;
-  while (reader.ReadNext(&batch).ok() && batch) {
-    batches.emplace_back();
-    arrow::Status status =
-        arrow::ExportRecordBatch(*batch->ReplaceSchema(sentSchema).ValueOrDie(), &batches.back());
-    if (!status.ok())
-      return failWith("cannot export a batch: " + status.ToString());
+  while (reader.ReadNext(&batch).ok() && batch)
+    rows.push_back(*batch->ReplaceSchema(sentSchema));
+
+  std::shared_ptr<arrow::RecordBatch> answered;
+  for (int call = 0; call < arguments.repeat; ++call) {
+    std::vector<ArrowArray> batches(rows.size());
+    for (size_t index = 0; index < rows.size(); ++index)
+      if (arrow::Status status = arrow::ExportRecordBatch(*rows[index], &batches[index]);
+          !status.ok())
+        return failWith("cannot export a batch: " + status.ToString());
+
+    ArrowSchema schema;
+    if (arrow::Status status = arrow::ExportSchema(*sentSchema, &schema); !status.ok())
+      return failWith("cannot export the schema: " + status.ToString());
+
+    ArrowSchema answerSchema;
+    ArrowArray answer;
+    started = std::chrono::steady_clock::now();
+    if (library.run(plan.data(), plan.size(), &options, &schema, batches.data(), batches.size(),
+                    &answerSchema, &answer, &error))
+      return library.failWith(error);
+    if (arguments.repeat > 1)
+      std::cerr << "run " << call << ": " << millisecondsSince(started) << " ms\n";
+
+    arrow::Result<std::shared_ptr<arrow::RecordBatch>> imported =
+        arrow::ImportRecordBatch(&answer, &answerSchema);
+    if (!imported.ok())
+      return failWith("cannot read the answer: " + imported.status().ToString());
+    answered = *imported;
   }
-
-  ArrowSchema schema;
-  if (arrow::Status status = arrow::ExportSchema(*sentSchema, &schema); !status.ok())
-    return failWith("cannot export the schema: " + status.ToString());
-
-  ArrowSchema answerSchema;
-  ArrowArray answer;
-  if (library.run(plan.data(), plan.size(), &options, &schema, batches.data(), batches.size(),
-                  &answerSchema, &answer, &error))
-    return library.failWith(error);
-
-  arrow::Result<std::shared_ptr<arrow::RecordBatch>> answered =
-      arrow::ImportRecordBatch(&answer, &answerSchema);
-  if (!answered.ok())
-    return failWith("cannot read the answer: " + answered.status().ToString());
-  std::cout << (*answered)->schema()->ToString() << "\n" << (*answered)->ToString() << "\n";
+  std::cout << answered->schema()->ToString() << "\n" << answered->ToString() << "\n";
   return 0;
 }
