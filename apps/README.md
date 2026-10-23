@@ -30,3 +30,4 @@ Rules:
 | [meld-sql](./meld-sql) | Runs SQL on Meld, by planning the query with DuckDB and importing the Substrait plan that comes out |
 | [meld-server](./meld-server) | Serves SQL on Meld over Arrow Flight SQL, by putting a socket in front of what `meld-sql` does |
 | [meld-store](./meld-store) | Holds the strings a dictionary-encoded column's codes stand for, and answers Meld's `Dictionary` with them |
+| [meld-velox](./meld-velox) | Runs Velox's partial aggregations on Meld, and so Presto's, behind a driver adapter that loads Meld rather than links it |

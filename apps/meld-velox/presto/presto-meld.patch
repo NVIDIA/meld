@@ -1,0 +1,78 @@
+diff --git a/presto-native-execution/CMakeLists.txt b/presto-native-execution/CMakeLists.txt
+index 15182582ad..8d4a4491eb 100644
+--- a/presto-native-execution/CMakeLists.txt
++++ b/presto-native-execution/CMakeLists.txt
+@@ -111,6 +111,15 @@ if(PRESTO_ENABLE_REMOTE_FUNCTIONS)
+   add_compile_definitions(PRESTO_ENABLE_REMOTE_FUNCTIONS)
+ endif()
+ 
++option(PRESTO_ENABLE_MELD "Enable handing pipelines to Meld" OFF)
++set(PRESTO_MELD_SOURCE_DIR "" CACHE PATH "Meld's apps/meld-velox directory")
++if(PRESTO_ENABLE_MELD)
++  if(NOT EXISTS "${PRESTO_MELD_SOURCE_DIR}/velox/CMakeLists.txt")
++    message(FATAL_ERROR "PRESTO_ENABLE_MELD needs PRESTO_MELD_SOURCE_DIR to be Meld's apps/meld-velox")
++  endif()
++  add_compile_definitions(PRESTO_ENABLE_MELD)
++endif()
++
+ set(VELOX_ENABLE_CUDF ${PRESTO_ENABLE_CUDF} CACHE BOOL "Enable cuDF support")
+ if(PRESTO_ENABLE_CUDF)
+   add_compile_definitions(PRESTO_ENABLE_CUDF)
+diff --git a/presto-native-execution/presto_cpp/main/CMakeLists.txt b/presto-native-execution/presto_cpp/main/CMakeLists.txt
+index f07ec50534..ca1ce01c2d 100644
+--- a/presto-native-execution/presto_cpp/main/CMakeLists.txt
++++ b/presto-native-execution/presto_cpp/main/CMakeLists.txt
+@@ -82,6 +82,11 @@ if(PRESTO_ENABLE_CUDF)
+   target_link_libraries(presto_server_lib velox_cudf_exec)
+ endif()
+ 
++if(PRESTO_ENABLE_MELD)
++  add_subdirectory(${PRESTO_MELD_SOURCE_DIR}/velox ${CMAKE_CURRENT_BINARY_DIR}/meld)
++  target_link_libraries(presto_server_lib presto_meld)
++endif()
++
+ if(PRESTO_ENABLE_REMOTE_FUNCTIONS)
+   add_library(presto_server_remote_function JsonSignatureParser.cpp RemoteFunctionRegisterer.cpp)
+ 
+diff --git a/presto-native-execution/presto_cpp/main/PrestoServer.cpp b/presto-native-execution/presto_cpp/main/PrestoServer.cpp
+index d3a73dc2b7..cc8c52a682 100644
+--- a/presto-native-execution/presto_cpp/main/PrestoServer.cpp
++++ b/presto-native-execution/presto_cpp/main/PrestoServer.cpp
+@@ -95,6 +95,10 @@
+ #include "velox/experimental/cudf/expression/PrestoFunctions.h"
+ #endif
+ 
++#ifdef PRESTO_ENABLE_MELD
++#include "MeldDriverAdapter.h"
++#endif
++
+ #ifdef PRESTO_ENABLE_REMOTE_FUNCTIONS
+ #include "presto_cpp/main/RemoteFunctionRegisterer.h"
+ #endif
+@@ -214,6 +218,18 @@ void registerVeloxCudf() {
+ #endif
+ }
+ 
++void registerMeld() {
++#ifdef PRESTO_ENABLE_MELD
++  auto systemConfig = SystemConfig::instance();
++  auto config = meld::MeldConfig::from(systemConfig->values());
++  if (config.enabled) {
++    meld::registerMeld(config, systemConfig->prestoDefaultNamespacePrefix());
++    PRESTO_STARTUP_LOG(INFO) << "Meld is registered, from "
++                             << config.libraryPath;
++  }
++#endif
++}
++
+ void unregisterVeloxCudf() {
+ #ifdef PRESTO_ENABLE_CUDF
+   auto systemConfig = SystemConfig::instance();
+@@ -338,6 +354,7 @@ void PrestoServer::run() {
+   // We need to register cuDF before the connectors so that the cuDF connector
+   // factories can be used.
+   registerVeloxCudf();
++  registerMeld();
+ 
+   // Register Presto connector factories and connectors
+   registerConnectors();
