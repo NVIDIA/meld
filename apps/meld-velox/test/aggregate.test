@@ -1,0 +1,17 @@
+# TPC-H Q6 without its date range, run through the C interface. The answer
+# is the one Meld's own run of the same plan checks for, however the rows
+# are cut into batches and however many calls read them.
+
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv | FileCheck %s
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --batch-rows 3 --jobs 4 | FileCheck %s
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --batch-rows 1 --jobs 8 | FileCheck %s
+
+# A host names its columns as it likes; they are matched by place.
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --batch-rows 2 --rename-columns | FileCheck %s
+
+# CHECK: revenue:
+# CHECK: 1718.742

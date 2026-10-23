@@ -1,0 +1,32 @@
+# A plan as the Velox half writes one: TPC-H Q6's filter and revenue,
+# grouped by supplier as a partial aggregation, over columns Velox can only
+# ever say may be NULL. Its literals are written as their bits, its four
+# conditions as nested ANDs, and its names after their places.
+#
+# Of the seven rows, one ships too early, one is discounted too much, one
+# has a quantity of 24 and one has none at all, which is NULL rather than
+# false and drops the row just the same.
+
+# RUN: meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
+# RUN:   --table %S/Inputs/lineitem.csv | FileCheck %s
+# RUN: meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
+# RUN:   --table %S/Inputs/lineitem.csv --batch-rows 2 --jobs 3 | FileCheck %s
+
+# The count promises no NULLs, and Velox's BIGINT is happy to hold that.
+# CHECK:      o0: int64
+# CHECK-NEXT: o1: double
+# CHECK-NEXT: o2: int64 not null
+# CHECK-NEXT: o3: double
+
+# CHECK:      o0:
+# CHECK:      1,
+# CHECK-NEXT: 2
+# CHECK:      o1:
+# CHECK:      1587.821,
+# CHECK-NEXT: 100
+# CHECK:      o2:
+# CHECK:      2,
+# CHECK-NEXT: 1
+# CHECK:      o3:
+# CHECK:      510.548,
+# CHECK-NEXT: 100

@@ -1,0 +1,20 @@
+# What a host cannot hand over through this interface is refused when it
+# asks, before it has sent a row, so that it can run the plan itself.
+
+# A join reads two tables, and a host sends one.
+# RUN: not meld-velox-run %execution/hash-join.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/orders.csv --check 2>&1 | FileCheck %s --check-prefix=JOIN
+# JOIN: Meld cannot read the plan: {{.*}}one root reading one table; this one has 1 roots reading 2 tables
+
+# A plan that does not parse says where.
+# RUN: echo 'meld.plan version "0.99.0" {' > %t.mlir
+# RUN: not meld-velox-run %t.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --check 2>&1 | FileCheck %s --check-prefix=PARSE
+# PARSE: Meld cannot read the plan: {{.+}}
+
+# A plan that can run says so, and says what it answers before it has read
+# a row.
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --check | FileCheck %s --check-prefix=OK
+# OK: the plan can run, answering
+# OK-NEXT: revenue: double

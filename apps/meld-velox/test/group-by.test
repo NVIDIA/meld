@@ -1,0 +1,19 @@
+# A grouped aggregation through the C interface: the groups come back in
+# the order of their keys, as they do from Meld directly.
+
+# RUN: meld-velox-run %execution/group-by-average-narrow.mlir \
+# RUN:   --library %meld_velox_library --table %execution/Inputs/lineitem-wide.csv \
+# RUN:   | FileCheck %s
+# RUN: meld-velox-run %execution/group-by-average-narrow.mlir \
+# RUN:   --library %meld_velox_library --table %execution/Inputs/lineitem-wide.csv \
+# RUN:   --batch-rows 1 --jobs 4 | FileCheck %s
+
+# CHECK:      flag:
+# CHECK:      0,
+# CHECK-NEXT: 1
+# CHECK:      mean_partkey:
+# CHECK:      2000000000,
+# CHECK-NEXT: 1500000000
+# CHECK:      mean_discount:
+# CHECK:      2e+38,
+# CHECK-NEXT: 3e+38

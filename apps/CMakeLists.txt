@@ -12,6 +12,7 @@
 add_subdirectory(meld-group-range)
 add_subdirectory(meld-sql)
 add_subdirectory(meld-store)
+add_subdirectory(meld-velox)
 
 # After meld-sql, whose front end it serves and whose DuckDB it finds by
 # the property that one sets.
