@@ -14,6 +14,14 @@
 # it is this application's own dependency. A build that cannot find it
 # leaves this program out and says so, rather than failing: `check-meld`
 # and the other applications do not need it.
+#
+# Flight SQL is linked shared, and its Arrow with it, so a build that links
+# Arrow's archives leaves this program out too.
+if(MELD_ARROW_STATIC)
+  message(STATUS "Not building meld-server: Arrow is linked from its archives")
+  return()
+endif()
+
 find_package(ArrowFlight CONFIG QUIET)
 find_package(ArrowFlightSql CONFIG QUIET)
 

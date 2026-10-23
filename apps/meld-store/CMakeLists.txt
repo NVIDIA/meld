@@ -25,7 +25,7 @@ target_include_directories(MeldStore
 # in, and the binary can end up with a second copy of them. What LLVM this
 # uses is the LLVM the executable already had.
 target_link_libraries(MeldStore
-  PUBLIC Arrow::arrow_shared)
+  PUBLIC ${MELD_ARROW})
 
 set(LLVM_LINK_COMPONENTS Support)
 

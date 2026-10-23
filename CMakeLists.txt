@@ -31,6 +31,31 @@ message(STATUS "Using ArrowConfig.cmake in ${Arrow_DIR}")
 find_package(ArrowCompute REQUIRED CONFIG)
 message(STATUS "Using ArrowComputeConfig.cmake in ${ArrowCompute_DIR}")
 
+# Arrow's archives rather than its shared libraries, for a Meld that a host
+# with an Arrow of its own is going to load: what is linked from an archive
+# can be kept inside the library that links it, and what is linked from a
+# shared library is looked up wherever the host says. Everything that links
+# Arrow names it through these two, since a program with one of each has two
+# Arrows.
+option(MELD_ARROW_STATIC "Link Arrow's archives rather than its shared libraries" OFF)
+if(MELD_ARROW_STATIC)
+  # Arrow's allocator, which its archive calls and its CMake package does
+  # not name. A distribution may ship it without the unversioned name.
+  find_library(MELD_ARROW_MIMALLOC_LIBRARY
+    NAMES mimalloc libmimalloc.so.3 libmimalloc.so.2
+    DOC "Path to the mimalloc that Arrow's archive was built against")
+  if(MELD_ARROW_MIMALLOC_LIBRARY)
+    set_property(TARGET Arrow::arrow_static APPEND PROPERTY
+      INTERFACE_LINK_LIBRARIES ${MELD_ARROW_MIMALLOC_LIBRARY})
+  endif()
+  set(MELD_ARROW Arrow::arrow_static)
+  set(MELD_ARROW_COMPUTE ArrowCompute::arrow_compute_static)
+else()
+  set(MELD_ARROW Arrow::arrow_shared)
+  set(MELD_ARROW_COMPUTE ArrowCompute::arrow_compute_shared)
+endif()
+message(STATUS "Linking Arrow's archives: ${MELD_ARROW_STATIC}")
+
 find_package(MLIR REQUIRED CONFIG)
 message(STATUS "Using MLIRConfig.cmake in ${MLIR_DIR}")
 message(STATUS "Using LLVMConfig.cmake in ${LLVM_DIR}")

@@ -60,8 +60,8 @@ add_mlir_library(MLIRMeldExecution
   MLIRReconcileUnrealizedCasts
   MLIRSCFToControlFlow
   MLIRTransforms
-  Arrow::arrow_shared
-  ArrowCompute::arrow_compute_shared
+  ${MELD_ARROW}
+  ${MELD_ARROW_COMPUTE}
   )
 
 if(MELD_ENABLE_NVPTX)

@@ -36,7 +36,7 @@ target_include_directories(MeldSqlFrontend
 # DuckDB, which is this library's alone, and the MLIR this library calls is
 # the MLIR the executable already had.
 target_link_libraries(MeldSqlFrontend
-  PUBLIC Arrow::arrow_shared
+  PUBLIC ${MELD_ARROW}
   PRIVATE DuckDB::duckdb)
 
 add_llvm_executable(meld-sql tools/meld-sql.cpp)
