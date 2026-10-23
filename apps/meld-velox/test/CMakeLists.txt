@@ -15,6 +15,9 @@ set(MELD_VELOX_LIBRARY $<TARGET_FILE:MeldVelox>)
 # interface. It links none of Meld, MLIR or LLVM, because a host does not,
 # and a library that only works where they are already loaded would pass
 # here and fail there.
+#
+# It links Arrow's shared library whichever Meld links, as a host links its
+# own Arrow whatever the library has inside it.
 add_executable(meld-velox-run tools/meld-velox-run.cpp)
 set_target_properties(meld-velox-run PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${MELD_VELOX_TOOLS_DIR})

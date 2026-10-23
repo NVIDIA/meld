@@ -27,13 +27,25 @@ So Meld is never linked into Velox. It is loaded beside it:
   includes that one C header and links nothing of Meld's.
 
 Velox loads the library with `RTLD_LOCAL`, so nothing it defines is in the
-scope Velox's own references are looked up in. It refuses to load it at all
-if the process already exports an Arrow C++ symbol, since the library's
-Arrow would then bind to it.
+scope Velox's own references are looked up in. That keeps the library out
+of Velox, and not Velox out of the library: what the library needs is
+looked up in the process's scope first. `presto_server` is linked with
+`-export-dynamic`, for the plugins it loads, and so exports its Arrow C++,
+of another version than Meld's. So the library keeps its Arrow to itself:
 
-The library does export everything it has. Meld's MLIR is both the archives
-it names and `libMLIR.so`, and there has to be one copy of what the two
-share: libMLIR.so binds to the library's, as it binds to a Meld
+* Meld built with `-DMELD_ARROW_STATIC=ON` links Arrow's archives rather
+  than its shared libraries, and the library hides what it links from them.
+  There is nothing of Arrow left for it to look up.
+* The library is linked `-Bsymbolic`, so that what it does define binds to
+  itself: Arrow's inline functions and templates are compiled into Meld's
+  own objects, and `presto_server` exports the same names.
+* Velox reads which shared libraries the library needs before loading it,
+  and refuses to load one that needs a shared Arrow into a process that
+  exports Arrow C++ symbols.
+
+The library does export everything else it has. Meld's MLIR is both the
+archives it names and `libMLIR.so`, and there has to be one copy of what
+the two share: libMLIR.so binds to the library's, as it binds to a Meld
 executable's. Hiding them gave libMLIR.so its own copy, and the first
 location it made belonged to the wrong one.
 
@@ -75,11 +87,22 @@ text, and Meld compiles it once.
 
 ## Building and configuration
 
+A Meld for Presto is a build of its own, without CUDA, whose library then
+needs neither the CUDA driver nor cuDF, and with Arrow's archives:
+
+```console
+$ cmake -S . -B build-cpu -G Ninja -DMELD_ENABLE_CUDA=OFF -DMELD_ARROW_STATIC=ON
+$ ninja -C build-cpu MeldVelox
+```
+
+`meld-server` is left out of that build, since Flight SQL comes only as a
+shared library and would bring a shared Arrow with it.
+
 In the worker's `config.properties`:
 
 ```properties
 meld.enabled=true
-meld.library-path=/data/asuhan/meld/build/apps/meld-velox/libmeld-velox.so
+meld.library-path=/data/asuhan/meld/build-cpu/apps/meld-velox/libmeld-velox.so
 # Optional.
 meld.rows-per-run=1048576
 meld.threads=1
@@ -90,15 +113,27 @@ Presto is built with `-DPRESTO_ENABLE_MELD=ON
 to Presto that reads those two: a CMake option, a subdirectory, and a call
 beside cuDF's at startup.
 
+The coordinator is Presto's own, configured for native workers. For the
+`tpch` catalog, it has to name columns as the worker's connector does:
+
+```properties
+connector.name=tpch
+tpch.column-naming=STANDARD
+```
+
+`--vmodule=MeldDriverAdapter=1` on the worker says, for every driver, which
+aggregation Meld runs and why it does not run the others.
+
 ## Limitations
 
 * **Meld ending the process ends the worker.** Meld treats corrupt input
   and its own bugs as fatal, which is right for Meld and hard on a server
   running other people's queries beside the one that tripped it.
-* **This build of Meld brings cuDF with it.** It was configured with cuDF
-  and CUDA on, so the library needs libcudf to load even though it only
-  ever runs on the CPU here. A build of Meld without them makes a library
-  without them.
+* **What Arrow's archives need, the library needs shared.** Its
+  compression libraries, re2 and mimalloc are looked up in the process
+  when the library is loaded. They are C libraries or the same ones
+  `presto_server` links, except LZ4, of which `presto_server` exports a
+  copy of its own; LZ4 keeps its interface from one version to the next.
 * **Dictionary and constant columns are copied on the way in.** Meld reads
   plain columns, so dictionary-encoded and constant vectors are expanded into
   flat buffers when they are exported. Flat columns are passed without a
