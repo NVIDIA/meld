@@ -26,11 +26,16 @@ struct MeldConfig {
   static constexpr const char *kRowsPerRun = "meld.rows-per-run";
   /// How many of Meld's own threads each run is made in.
   static constexpr const char *kThreads = "meld.threads";
+  /// Where Meld runs: `cpu`, `gpu` for Meld's own code on an NVIDIA GPU,
+  /// or `cudf` for cuDF's kernels.
+  static constexpr const char *kTarget = "meld.target";
 
   bool enabled{false};
   std::string libraryPath;
   int64_t rowsPerRun{1 << 20};
   uint32_t threads{1};
+  /// A MeldVeloxTarget.
+  uint32_t target{0};
 
   /// Reads the keys above out of `values`, leaving the defaults for the
   /// ones that are not there.

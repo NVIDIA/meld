@@ -87,16 +87,18 @@ text, and Meld compiles it once.
 
 ## Building and configuration
 
-A Meld for Presto is a build of its own, without CUDA, whose library then
-needs neither the CUDA driver nor cuDF, and with Arrow's archives:
+A Meld for Presto is a build of its own, with Arrow's archives. Without
+CUDA, its library needs neither the CUDA driver nor cuDF; with it, the
+library can run on a GPU as well:
 
 ```console
 $ cmake -S . -B build-cpu -G Ninja -DMELD_ENABLE_CUDA=OFF -DMELD_ARROW_STATIC=ON
+$ cmake -S . -B build-gpu -G Ninja -DMELD_ARROW_STATIC=ON
 $ ninja -C build-cpu MeldVelox
 ```
 
-`meld-server` is left out of that build, since Flight SQL comes only as a
-shared library and would bring a shared Arrow with it.
+`meld-server` is left out of either build, since Flight SQL comes only as
+a shared library and would bring a shared Arrow with it.
 
 In the worker's `config.properties`:
 
@@ -106,7 +108,16 @@ meld.library-path=/data/asuhan/meld/build-cpu/apps/meld-velox/libmeld-velox.so
 # Optional.
 meld.rows-per-run=1048576
 meld.threads=1
+meld.target=cpu
 ```
+
+`meld.target` is `cpu`, `gpu` for Meld's own code compiled to PTX, or
+`cudf` for cuDF's kernels. The last two need a library built with CUDA,
+and a plan the target cannot run is refused when the adapter asks, as any
+other is: today cuDF is not asked for a grouped aggregation, so on `cudf`
+only the aggregations without keys go to Meld. A run on a GPU copies the
+rows it gathered to the card and its answer back, every
+`meld.rows-per-run` rows.
 
 Presto is built with `-DPRESTO_ENABLE_MELD=ON
 -DPRESTO_MELD_SOURCE_DIR=<this directory>`. [presto/](presto) is the change

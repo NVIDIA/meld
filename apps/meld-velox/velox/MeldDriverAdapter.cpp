@@ -109,7 +109,7 @@ public:
   }
 
 private:
-  MeldVeloxOptions options() const { return MeldVeloxOptions{config_.threads}; }
+  MeldVeloxOptions options() const { return MeldVeloxOptions{config_.threads, config_.target}; }
 
   Verdict verdictOn(const MeldPlan &plan) {
     {
@@ -178,6 +178,17 @@ MeldConfig MeldConfig::from(const std::unordered_map<std::string, std::string> &
   }
   if (auto *threads = value(kThreads)) {
     config.threads = folly::to<uint32_t>(*threads);
+  }
+  if (auto *target = value(kTarget)) {
+    if (*target == "cpu") {
+      config.target = MELD_VELOX_TARGET_CPU;
+    } else if (*target == "gpu") {
+      config.target = MELD_VELOX_TARGET_GPU;
+    } else if (*target == "cudf") {
+      config.target = MELD_VELOX_TARGET_CUDF;
+    } else {
+      VELOX_USER_FAIL("{} is cpu, gpu or cudf, not {}", kTarget, *target);
+    }
   }
   return config;
 }

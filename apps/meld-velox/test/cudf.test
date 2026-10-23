@@ -1,0 +1,19 @@
+# REQUIRES: cudf
+#
+# TPC-H Q6 through the C interface, run through cuDF's kernels, with the
+# answer the CPU gives.
+
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --target cudf | FileCheck %s --check-prefix=Q6
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --target cudf --batch-rows 3 \
+# RUN:   | FileCheck %s --check-prefix=Q6
+# Q6: revenue:
+# Q6: 1718.742
+
+# cuDF is not asked for a grouped aggregation, so a plan as the Velox half
+# writes one is refused when the host asks, and the host runs it itself.
+# RUN: not meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
+# RUN:   --table %S/Inputs/lineitem.csv --target cudf --check 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=GROUPED
+# GROUPED: Meld cannot run the plan: cuDF is not asked for a grouped aggregation

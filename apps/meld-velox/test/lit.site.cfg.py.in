@@ -5,6 +5,8 @@ config.meld_velox_obj_root = "@MELD_VELOX_BINARY_DIR@"
 config.meld_velox_tools_dir = lit_config.substitute("@MELD_VELOX_TOOLS_DIR@")
 config.meld_velox_library = "@MELD_VELOX_LIBRARY@"
 config.llvm_tools_dir = lit_config.substitute("@LLVM_TOOLS_DIR@")
+config.meld_enable_cuda = @MELD_ENABLE_CUDA@
+config.meld_enable_cudf = @MELD_ENABLE_CUDF@
 
 import lit.llvm
 lit.llvm.initialize(lit_config, config)

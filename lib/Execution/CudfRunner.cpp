@@ -564,12 +564,14 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
   return cudf::cast(answer->view(), resultType);
 }
 
-/// Reduces `table`, the rows that reached the aggregate, to the one row it
-/// answers with: a column per measure, in the order they are yielded.
+/// Reduces `table`, the `rows` rows that reached the aggregate, to the one
+/// row it answers with: a column per measure, in the order they are
+/// yielded. The rows are counted apart from the table, since a table of no
+/// columns, which is what COUNT(*) reads, has no column to count them by.
 FailureOr<std::unique_ptr<cudf::table>> reduceTable(AggregateOp aggregateOp,
                                                     SymbolTable &planSymbols,
                                                     const DictionaryMap &dictionaries,
-                                                    cudf::table_view table) {
+                                                    cudf::table_view table, int64_t rows) {
   auto keysYield = cast<YieldOp>(aggregateOp.getKeys().front().getTerminator());
   if (!keysYield.getValues().empty())
     return aggregateOp.emitError() << "cuDF is not asked for a grouped aggregation yet; this "
@@ -591,7 +593,7 @@ FailureOr<std::unique_ptr<cudf::table>> reduceTable(AggregateOp aggregateOp,
     // What a measure reduces is an expression of the incoming row, and a
     // column once cuDF has evaluated it. `count()` reduces nothing at all
     // and only needs the row count.
-    cudf::column_view over = table.column(0);
+    cudf::column_view over;
     std::unique_ptr<cudf::column> owned;
     if (!measureOp.getArguments().empty()) {
       TreeBuilder builder(planSymbols, dictionaries);
@@ -608,7 +610,7 @@ FailureOr<std::unique_ptr<cudf::table>> reduceTable(AggregateOp aggregateOp,
       return failure();
 
     FailureOr<std::unique_ptr<cudf::column>> column =
-        reduceColumn(measureOp, measureName, over, *resultType, table.num_rows());
+        reduceColumn(measureOp, measureName, over, *resultType, rows);
     if (failed(column))
       return failure();
     reduced.push_back(std::move(*column));
@@ -700,6 +702,9 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
         return emitError(loc) << input.status().message();
 
       std::unique_ptr<cudf::table> current = std::move(*input);
+      // cuDF counts a table's rows by its first column, so a table of no
+      // columns, which is what COUNT(*) reads, has its rows counted here.
+      int64_t rows = read->num_rows();
       // The rows an ordering gathered, which the answer is a view of and
       // so has to outlive it.
       std::unique_ptr<cudf::table> ordered;
@@ -707,6 +712,13 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
 
       try {
         for (Operation *stage : ArrayRef(*pipeline).drop_front()) {
+          // What cuDF computes over a table is as long as its columns, and
+          // over none it would not know how many rows to compute for.
+          if (current->num_columns() == 0 &&
+              (isa<FilterOp>(stage) || !cast<ProjectOp>(stage).getExpressions().empty()))
+            return stage->emitError() << "cuDF is not asked to compute over a table of no "
+                                         "columns yet";
+
           if (auto filterOp = dyn_cast<FilterOp>(stage)) {
             TreeBuilder builder(planSymbols, dictionaries);
             FailureOr<SmallVector<const ast::expression *>> condition =
@@ -720,6 +732,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
             std::unique_ptr<cudf::column> mask =
                 cudf::compute_column(current->view(), *condition->front());
             current = cudf::apply_retention_mask(current->view(), mask->view());
+            rows = current->num_rows();
             continue;
           }
 
@@ -738,7 +751,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
 
         if (answer.aggregateOp) {
           FailureOr<std::unique_ptr<cudf::table>> reduced =
-              reduceTable(answer.aggregateOp, planSymbols, dictionaries, current->view());
+              reduceTable(answer.aggregateOp, planSymbols, dictionaries, current->view(), rows);
           if (failed(reduced))
             return failure();
           current = std::move(*reduced);

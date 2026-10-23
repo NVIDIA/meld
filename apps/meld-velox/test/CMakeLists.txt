@@ -29,6 +29,10 @@ target_link_libraries(meld-velox-run
   ${CMAKE_DL_LIBS})
 add_dependencies(meld-velox-run MeldVelox)
 
+llvm_canonicalize_cmake_booleans(
+  MELD_ENABLE_CUDA
+  MELD_ENABLE_CUDF)
+
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
   ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py.configured

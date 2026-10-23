@@ -33,6 +33,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -43,12 +44,14 @@ struct Arguments {
   std::string table;
   int64_t batchRows = 1024;
   uint32_t jobs = 1;
+  uint32_t target = MELD_VELOX_TARGET_CPU;
   bool checkOnly = false;
   bool renameColumns = false;
 };
 
 const char *usage = "usage: meld-velox-run <plan> --library <path> --table <path>\n"
-                    "         [--batch-rows <n>] [--jobs <n>] [--check] [--rename-columns]\n";
+                    "         [--batch-rows <n>] [--jobs <n>] [--target cpu|gpu|cudf]\n"
+                    "         [--check] [--rename-columns]\n";
 
 bool parse(int argc, char **argv, Arguments &arguments) {
   for (int index = 1; index < argc; ++index) {
@@ -63,7 +66,17 @@ bool parse(int argc, char **argv, Arguments &arguments) {
       arguments.batchRows = std::atoll(next);
     else if (argument == "--jobs" && (next = value()))
       arguments.jobs = static_cast<uint32_t>(std::atoi(next));
-    else if (argument == "--check")
+    else if (argument == "--target" && (next = value())) {
+      std::string_view name = next;
+      if (name == "cpu")
+        arguments.target = MELD_VELOX_TARGET_CPU;
+      else if (name == "gpu")
+        arguments.target = MELD_VELOX_TARGET_GPU;
+      else if (name == "cudf")
+        arguments.target = MELD_VELOX_TARGET_CUDF;
+      else
+        return false;
+    } else if (argument == "--check")
       arguments.checkOnly = true;
     else if (argument == "--rename-columns")
       arguments.renameColumns = true;
@@ -141,6 +154,10 @@ arrow::Result<std::shared_ptr<arrow::Table>> readCsv(const std::string &path,
                                                       arrow::csv::ParseOptions::Defaults(),
                                                       convert));
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->Read());
+  // A plan that reads no columns still reads the rows, as COUNT(*) does,
+  // and an empty list of columns to include asks for all of them.
+  if (schema->num_fields() == 0)
+    return table->SelectColumns({});
   return table->RenameColumns(schema->field_names());
 }
 
@@ -175,7 +192,7 @@ int main(int argc, char **argv) {
     return failWith("the library speaks version " + std::to_string(library.abiVersion()) +
                     " of the interface and this speaks " + std::to_string(MELD_VELOX_ABI_VERSION));
 
-  MeldVeloxOptions options{arguments.jobs};
+  MeldVeloxOptions options{arguments.jobs, arguments.target};
   char *error = nullptr;
   ArrowSchema checkedSchema;
   if (library.check(plan.data(), plan.size(), &options, &checkedSchema, &error))

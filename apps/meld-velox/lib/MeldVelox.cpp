@@ -10,8 +10,10 @@
 
 #include "meld-builtin/Builtin.h"
 
+#include "meld/Config.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/JitEngine.h"
+#include "meld/Execution/PtxCompiler.h"
 #include "meld/Execution/RunPlan.h"
 #include "meld/Execution/Target.h"
 
@@ -86,6 +88,9 @@ private:
   static DialectRegistry makeRegistry() {
     DialectRegistry registry;
     registerJitDialects(registry);
+#if MELD_ENABLE_NVPTX
+    registerPtxDialects(registry);
+#endif
     return registry;
   }
 
@@ -125,10 +130,23 @@ FailureOr<Bound> bind(Session &session, const char *plan, size_t length) {
   return bound;
 }
 
-RunOptions runOptionsOf(const MeldVeloxOptions *options) {
+FailureOr<RunOptions> runOptionsOf(const MeldVeloxOptions *options) {
   RunOptions run;
-  run.target = Target::Cpu;
   run.threads = options && options->threads ? options->threads : 1;
+  uint32_t target = options ? options->target : uint32_t{MELD_VELOX_TARGET_CPU};
+  switch (target) {
+  case MELD_VELOX_TARGET_CPU:
+    run.target = Target::Cpu;
+    break;
+  case MELD_VELOX_TARGET_GPU:
+    run.target = Target::Gpu;
+    break;
+  case MELD_VELOX_TARGET_CUDF:
+    run.target = Target::Cudf;
+    break;
+  default:
+    return failure();
+  }
 
   // A column the cache kept would keep the host's buffers alive after the
   // host has let them go, and an engine that accounts for its memory by the
@@ -181,6 +199,12 @@ importTable(const std::shared_ptr<arrow::Schema> &expected, ArrowSchema *schema,
     return arrow::Status::Invalid("the plan reads ", expected->num_fields(),
                                   " columns and was sent ", (*sent)->num_fields());
 
+  // Counted from the batches, since a plan that reads no columns, as
+  // COUNT(*) does, has no column to count them from.
+  int64_t rows = 0;
+  for (const std::shared_ptr<arrow::RecordBatch> &batch : imported)
+    rows += batch->num_rows();
+
   std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
   for (int field = 0; field < expected->num_fields(); ++field) {
     const std::shared_ptr<arrow::DataType> &wanted = expected->field(field)->type();
@@ -196,7 +220,7 @@ importTable(const std::shared_ptr<arrow::Schema> &expected, ArrowSchema *schema,
       chunks.push_back(batch->column(field));
     columns.push_back(std::make_shared<arrow::ChunkedArray>(std::move(chunks), wanted));
   }
-  return arrow::Table::Make(expected, std::move(columns));
+  return arrow::Table::Make(expected, std::move(columns), rows);
 }
 
 arrow::Status exportAnswer(const std::shared_ptr<arrow::Table> &table, ArrowSchema *schema,
@@ -235,6 +259,9 @@ int meld_velox_check(const char *plan, size_t plan_length, const MeldVeloxOption
                      ArrowSchema *answer_schema, char **error) {
   registerOnce();
   Session session;
+  FailureOr<RunOptions> run = runOptionsOf(options);
+  if (failed(run))
+    return session.fail("Meld has no target " + std::to_string(options->target), error);
   FailureOr<Bound> bound = bind(session, plan, plan_length);
   if (failed(bound))
     return session.fail("Meld cannot read the plan", error);
@@ -246,7 +273,7 @@ int meld_velox_check(const char *plan, size_t plan_length, const MeldVeloxOption
   llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
   tables[bound->table.tableName] = *empty;
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> answers =
-      runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), runOptionsOf(options));
+      runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), *run);
   if (failed(answers))
     return session.fail("Meld cannot run the plan", error);
 
@@ -263,6 +290,11 @@ int meld_velox_run(const char *plan, size_t plan_length, const MeldVeloxOptions 
                    ArrowSchema *answer_schema, ArrowArray *answer, char **error) {
   registerOnce();
   Session session;
+  FailureOr<RunOptions> run = runOptionsOf(options);
+  if (failed(run)) {
+    releaseAll(schema, batches, count);
+    return session.fail("Meld has no target " + std::to_string(options->target), error);
+  }
   FailureOr<Bound> bound = bind(session, plan, plan_length);
   if (failed(bound)) {
     releaseAll(schema, batches, count);
@@ -278,7 +310,7 @@ int meld_velox_run(const char *plan, size_t plan_length, const MeldVeloxOptions 
   llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
   tables[bound->table.tableName] = *table;
   FailureOr<std::vector<std::shared_ptr<arrow::Table>>> answers =
-      runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), runOptionsOf(options));
+      runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), *run);
   if (failed(answers))
     return session.fail("Meld could not run the plan", error);
 

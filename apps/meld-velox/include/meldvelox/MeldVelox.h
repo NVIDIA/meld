@@ -67,15 +67,28 @@ struct ArrowArray {
 /* Bumped whenever a declaration below changes. A host that loads the
  * library at run time compares it with what `meld_velox_abi_version`
  * answers, and does not call anything else when they differ. */
-#define MELD_VELOX_ABI_VERSION 1
+#define MELD_VELOX_ABI_VERSION 2
 
 uint32_t meld_velox_abi_version(void);
+
+/* Where a run is made. A library built without a GPU target refuses a plan
+ * for it, as it refuses any plan it cannot run. */
+enum MeldVeloxTarget {
+  /* Meld's own code, on this machine's cores. */
+  MELD_VELOX_TARGET_CPU = 0,
+  /* Meld's own code, compiled to PTX and run on an NVIDIA GPU. */
+  MELD_VELOX_TARGET_GPU = 1,
+  /* cuDF's kernels, on an NVIDIA GPU. */
+  MELD_VELOX_TARGET_CUDF = 2,
+};
 
 /* How a run is to be made. */
 struct MeldVeloxOptions {
   /* How many calls of a unit the input is read in, each over a share of
    * its batches. Zero is one. */
   uint32_t threads;
+  /* A MeldVeloxTarget. */
+  uint32_t target;
 };
 
 /* Fills `schema` with the columns the one table `plan` reads, under the

@@ -1,0 +1,35 @@
+// COUNT(*) reads no columns, so what it counts are the rows the batches say
+// they have. The table has 10.
+
+// RUN: meld-velox-run %s --library %meld_velox_library \
+// RUN:   --table %execution/Inputs/lineitem.csv | FileCheck %s
+// RUN: meld-velox-run %s --library %meld_velox_library \
+// RUN:   --table %execution/Inputs/lineitem.csv --batch-rows 3 --jobs 4 | FileCheck %s
+// RUN: %if cuda %{ meld-velox-run %s --library %meld_velox_library \
+// RUN:   --table %execution/Inputs/lineitem.csv --batch-rows 2 --target gpu | FileCheck %s %}
+// RUN: %if cudf %{ meld-velox-run %s --library %meld_velox_library \
+// RUN:   --table %execution/Inputs/lineitem.csv --batch-rows 2 --target cudf | FileCheck %s %}
+
+// CHECK: o0: int64
+// CHECK-NEXT: o0: [
+// CHECK-NEXT: 10
+
+meld.plan version "0.99.0" {
+  meld.extension_urn @u0 "https://github.com/substrait-io/substrait/blob/main/extensions/functions_aggregate_generic.yaml"
+  meld.function @f0 in @u0 "count:"
+
+  meld.root names ["o0"] {
+    %input = meld.named_table ["velox", "input"] columns []
+        : !meld.relation<>
+
+    %r0 = meld.aggregate %input keys {
+    ^bb0:
+      meld.yield
+    } measures {
+    ^bb0:
+      %v0 = meld.measure all @f0() : () -> i64
+      meld.yield %v0 : i64
+    } : !meld.relation<i64>
+    meld.yield %r0 : !meld.relation<i64>
+  }
+}

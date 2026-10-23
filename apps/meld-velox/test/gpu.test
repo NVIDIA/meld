@@ -1,0 +1,27 @@
+# REQUIRES: cuda
+#
+# The plans the CPU runs through the C interface, run on the GPU, with the
+# same answers: TPC-H Q6, and a plan as the Velox half writes one.
+
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --target gpu | FileCheck %s --check-prefix=Q6
+# RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --target gpu --batch-rows 3 --jobs 4 \
+# RUN:   | FileCheck %s --check-prefix=Q6
+# Q6: revenue:
+# Q6: 1718.742
+
+# RUN: meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
+# RUN:   --table %S/Inputs/lineitem.csv --target gpu | FileCheck %s --check-prefix=VELOX
+# VELOX:      o0:
+# VELOX:      1,
+# VELOX-NEXT: 2
+# VELOX:      o1:
+# VELOX:      1587.821,
+# VELOX-NEXT: 100
+# VELOX:      o2:
+# VELOX:      2,
+# VELOX-NEXT: 1
+# VELOX:      o3:
+# VELOX:      510.548,
+# VELOX-NEXT: 100

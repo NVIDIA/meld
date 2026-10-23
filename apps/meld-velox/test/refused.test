@@ -12,6 +12,13 @@
 # RUN:   --table %execution/Inputs/lineitem.csv --check 2>&1 | FileCheck %s --check-prefix=PARSE
 # PARSE: Meld cannot read the plan: {{.+}}
 
+# A target the library was built without refuses every plan, which leaves
+# a host running them itself.
+# RUN: %if !cuda %{ not meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \
+# RUN:   --table %execution/Inputs/lineitem.csv --target gpu --check 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NO-GPU %}
+# NO-GPU: Meld cannot run the plan: {{.*}}cannot run on the gpu target
+
 # A plan that can run says so, and says what it answers before it has read
 # a row.
 # RUN: meld-velox-run %execution/tpch-q6.mlir --library %meld_velox_library \

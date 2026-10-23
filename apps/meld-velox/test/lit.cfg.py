@@ -24,6 +24,13 @@ llvm_config.add_tool_substitutions(["meld-velox-run"], [config.meld_velox_tools_
 
 config.substitutions.append(("%meld_velox_library", config.meld_velox_library))
 
+# As in Meld's own tests: a run on a target this build does not have is
+# reported unsupported rather than failing.
+if config.meld_enable_cuda:
+    config.available_features.add("cuda")
+if config.meld_enable_cudf:
+    config.available_features.add("cudf")
+
 # The plans Meld's own execution tests run, and the rows they run them over,
 # so that an answer that went through the C interface is comparable with
 # the same answer computed directly.
