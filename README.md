@@ -99,7 +99,7 @@ What is there:
   `--gpu-block-size` and `--gpu-grid-size` shape the launch, and `--print-ptx` shows what was
   compiled without needing a GPU to look at it.
 - `cudf`: not Meld's code at all, but cuDF's kernels — a filter becomes a mask and a gather, an
-  aggregate a reduction. It is there to be compared against.
+  aggregate a reduction, and a grouped one cuDF's groupby.
 
 A filter on the GPU answers with the same rows as one on the CPU but not in the same order: lanes
 claim their output rows as they reach them, and nothing decides which lane gets there first. An

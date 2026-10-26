@@ -11,9 +11,25 @@
 # Q6: revenue:
 # Q6: 1718.742
 
-# cuDF is not asked for a grouped aggregation, so a plan as the Velox half
-# writes one is refused when the host asks, and the host runs it itself.
-# RUN: not meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
-# RUN:   --table %S/Inputs/lineitem.csv --target cudf --check 2>&1 \
+# A partial aggregation as the Velox half writes one, grouped by supplier,
+# is one cuDF runs too: the host is told so when it asks, and the groups
+# come back in the order of their keys, which here is the CPU's order.
+# RUN: meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
+# RUN:   --table %S/Inputs/lineitem.csv --target cudf --check \
+# RUN:   | FileCheck %s --check-prefix=CHECKED
+# RUN: meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
+# RUN:   --table %S/Inputs/lineitem.csv --target cudf --batch-rows 2 \
 # RUN:   | FileCheck %s --check-prefix=GROUPED
-# GROUPED: Meld cannot run the plan: cuDF is not asked for a grouped aggregation
+# CHECKED: the plan can run
+# GROUPED:      o0:
+# GROUPED:      1,
+# GROUPED-NEXT: 2
+# GROUPED:      o1:
+# GROUPED:      1587.821,
+# GROUPED-NEXT: 100
+# GROUPED:      o2:
+# GROUPED:      2,
+# GROUPED-NEXT: 1
+# GROUPED:      o3:
+# GROUPED:      510.548,
+# GROUPED-NEXT: 100

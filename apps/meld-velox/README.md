@@ -114,8 +114,7 @@ meld.target=cpu
 `meld.target` is `cpu`, `gpu` for Meld's own code compiled to PTX, or
 `cudf` for cuDF's kernels. The last two need a library built with CUDA,
 and a plan the target cannot run is refused when the adapter asks, as any
-other is: today cuDF is not asked for a grouped aggregation, so on `cudf`
-only the aggregations without keys go to Meld. A run on a GPU copies the
+other is. A run on a GPU copies the
 rows it gathered to the card and its answer back, every
 `meld.rows-per-run` rows.
 

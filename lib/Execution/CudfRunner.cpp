@@ -30,6 +30,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/groupby.hpp>
 #include <cudf/interop.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -44,6 +45,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 using namespace mlir;
@@ -564,53 +566,171 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
   return cudf::cast(answer->view(), resultType);
 }
 
-/// Reduces `table`, the `rows` rows that reached the aggregate, to the one
-/// row it answers with: a column per measure, in the order they are
-/// yielded. The rows are counted apart from the table, since a table of no
-/// columns, which is what COUNT(*) reads, has no column to count them by.
+/// The aggregate function `measureOp` calls, by its name and without its
+/// signature.
+FailureOr<StringRef> measureNameOf(MeasureOp measureOp, SymbolTable &planSymbols) {
+  auto functionOp = planSymbols.lookup<FunctionOp>(measureOp.getCallee());
+  if (!functionOp)
+    return measureOp.emitError() << "callee is not declared in this plan";
+  StringRef key = functionOp.getName();
+  return key.take_front(key.find(':'));
+}
+
+/// What `measureOp` folds, evaluated over `table`, or null for `count()`.
+FailureOr<std::unique_ptr<cudf::column>>
+measureArgumentOf(AggregateOp aggregateOp, MeasureOp measureOp, SymbolTable &planSymbols,
+                  const DictionaryMap &dictionaries, cudf::table_view table) {
+  if (measureOp.getArguments().empty())
+    return std::unique_ptr<cudf::column>();
+  TreeBuilder builder(planSymbols, dictionaries);
+  const auto argument =
+      builder.buildValue(aggregateOp.getMeasures(), measureOp.getArguments().front());
+  if (failed(argument))
+    return failure();
+  return cudf::compute_column(table, **argument);
+}
+
+/// The aggregation cuDF folds a group's values with to answer `name`.
+FailureOr<std::unique_ptr<cudf::groupby_aggregation>> groupAggregationOf(MeasureOp measureOp,
+                                                                         StringRef name) {
+  // `count()` counts a group's rows and `count(x)` the values of x it has,
+  // which are the rows where x is not NULL.
+  if (name == "count")
+    return cudf::make_count_aggregation<cudf::groupby_aggregation>(
+        measureOp.getArguments().empty() ? cudf::null_policy::INCLUDE : cudf::null_policy::EXCLUDE);
+  if (name == "sum")
+    return cudf::make_sum_aggregation<cudf::groupby_aggregation>();
+  if (name == "min")
+    return cudf::make_min_aggregation<cudf::groupby_aggregation>();
+  if (name == "max")
+    return cudf::make_max_aggregation<cudf::groupby_aggregation>();
+  // A mean, for the same reason an ungrouped average is one: cuDF sees
+  // every row of a group at once, so there are no partials to fold.
+  if (name == "avg")
+    return cudf::make_mean_aggregation<cudf::groupby_aggregation>();
+  return measureOp.emitError() << "cuDF has no grouped aggregation for the aggregate function '"
+                               << name << "'";
+}
+
+/// Groups `table`, the rows that reached the aggregate, by the aggregate's
+/// keys, and answers with a row per group: the keys first and the measures
+/// after, in the order they are yielded, which is how the aggregate lays
+/// out its result.
+FailureOr<std::unique_ptr<cudf::table>> groupTable(AggregateOp aggregateOp,
+                                                   SymbolTable &planSymbols,
+                                                   const DictionaryMap &dictionaries,
+                                                   cudf::table_view table) {
+  if (table.num_columns() == 0)
+    return aggregateOp.emitError() << "grouping a table with no columns";
+
+  TreeBuilder keyBuilder(planSymbols, dictionaries);
+  const auto keyExpressions = keyBuilder.build(aggregateOp.getKeys());
+  if (failed(keyExpressions))
+    return failure();
+  std::vector<std::unique_ptr<cudf::column>> keyColumns;
+  for (const ast::expression *expression : *keyExpressions)
+    keyColumns.push_back(cudf::compute_column(table, *expression));
+  cudf::table keys(std::move(keyColumns));
+
+  auto measuresYield = cast<YieldOp>(aggregateOp.getMeasures().front().getTerminator());
+  std::vector<std::unique_ptr<cudf::column>> arguments;
+  std::vector<cudf::groupby::aggregation_request> requests;
+  std::vector<cudf::data_type> resultTypes;
+  for (Value yielded : measuresYield.getValues()) {
+    auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
+    if (measureOp.getInvocation() == AggregateInvocation::Distinct)
+      return measureOp.emitError() << "cuDF is not asked for a distinct aggregate yet";
+
+    const auto name = measureNameOf(measureOp, planSymbols);
+    if (failed(name))
+      return failure();
+    auto aggregation = groupAggregationOf(measureOp, *name);
+    if (failed(aggregation))
+      return failure();
+    const auto resultType = cudfType(measureOp, measureOp.getResult().getType());
+    if (failed(resultType))
+      return failure();
+    auto argument = measureArgumentOf(aggregateOp, measureOp, planSymbols, dictionaries, table);
+    if (failed(argument))
+      return failure();
+
+    // cuDF's grouped mean sums a floating-point column in its own type, and
+    // two floats near the top of theirs sum to infinity. The quotient has
+    // to be arrived at in a type wide enough to hold the sum.
+    if (*name == "avg" && (*argument)->type().id() == cudf::type_id::FLOAT32)
+      *argument = cudf::cast((*argument)->view(), cudf::data_type(cudf::type_id::FLOAT64));
+
+    // `count()` is over no column, and cuDF still needs one with a row for
+    // every row it groups. A key is always there, and a count that
+    // includes NULLs counts its rows whatever they hold.
+    cudf::groupby::aggregation_request request;
+    request.values = *argument ? (*argument)->view() : keys.get_column(0).view();
+    request.aggregations.push_back(std::move(*aggregation));
+    requests.push_back(std::move(request));
+    arguments.push_back(std::move(*argument));
+    resultTypes.push_back(*resultType);
+  }
+
+  // NULL is a group like any other, where cuDF's default is to drop the
+  // rows whose keys have one.
+  cudf::groupby::groupby grouping(keys.view(), cudf::null_policy::INCLUDE);
+  auto [groupKeys, results] = grouping.aggregate(requests);
+
+  // cuDF answers each fold in a type of its own choosing: a count in its
+  // size type, a sum in the widest of its kind, a mean in a double. Each is
+  // put in the type the plan asked for, which is the last step a unit's
+  // measure takes too.
+  auto columns = groupKeys->release();
+  for (auto [result, resultType] : llvm::zip_equal(results, resultTypes)) {
+    auto column = std::move(result.results.front());
+    if (column->type() != resultType)
+      column = cudf::cast(column->view(), resultType);
+    columns.push_back(std::move(column));
+  }
+  cudf::table grouped(std::move(columns));
+
+  std::vector<cudf::size_type> keyIndices(keys.num_columns());
+  std::iota(keyIndices.begin(), keyIndices.end(), 0);
+  std::vector<cudf::order> columnOrder(keyIndices.size(), cudf::order::ASCENDING);
+  std::vector<cudf::null_order> nullPrecedence(keyIndices.size(), cudf::null_order::AFTER);
+  return cudf::sort_by_key(grouped.view(), grouped.view().select(keyIndices), columnOrder,
+                           nullPrecedence);
+}
+
+/// Reduces `table`, the `rows` rows that reached the aggregate, to what it
+/// answers with: the one row of an aggregate with no keys, a column per
+/// measure in the order they are yielded, or a row per group of one that
+/// has keys. The rows are counted apart from the table, since a table of
+/// no columns, which is what COUNT(*) reads, has no column to count them
+/// by.
 FailureOr<std::unique_ptr<cudf::table>> reduceTable(AggregateOp aggregateOp,
                                                     SymbolTable &planSymbols,
                                                     const DictionaryMap &dictionaries,
                                                     cudf::table_view table, int64_t rows) {
   auto keysYield = cast<YieldOp>(aggregateOp.getKeys().front().getTerminator());
   if (!keysYield.getValues().empty())
-    return aggregateOp.emitError() << "cuDF is not asked for a grouped aggregation yet; this "
-                                      "one groups by "
-                                   << keysYield.getValues().size() << " key(s)";
+    return groupTable(aggregateOp, planSymbols, dictionaries, table);
 
-  // The measures region computes what the measures are over, so it is a
-  // projection standing in front of the reductions.
   auto measuresYield = cast<YieldOp>(aggregateOp.getMeasures().front().getTerminator());
   std::vector<std::unique_ptr<cudf::column>> reduced;
   for (Value yielded : measuresYield.getValues()) {
     auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
-    auto functionOp = planSymbols.lookup<FunctionOp>(measureOp.getCallee());
-    if (!functionOp)
-      return measureOp.emitError() << "callee is not declared in this plan";
-    StringRef key = functionOp.getName();
-    StringRef measureName = key.take_front(key.find(':'));
+    const auto measureName = measureNameOf(measureOp, planSymbols);
+    if (failed(measureName))
+      return failure();
 
-    // What a measure reduces is an expression of the incoming row, and a
-    // column once cuDF has evaluated it. `count()` reduces nothing at all
-    // and only needs the row count.
-    cudf::column_view over;
-    std::unique_ptr<cudf::column> owned;
-    if (!measureOp.getArguments().empty()) {
-      TreeBuilder builder(planSymbols, dictionaries);
-      FailureOr<const ast::expression *> argument =
-          builder.buildValue(aggregateOp.getMeasures(), measureOp.getArguments().front());
-      if (failed(argument))
-        return failure();
-      owned = cudf::compute_column(table, **argument);
-      over = owned->view();
-    }
+    // `count()` reduces nothing at all and only needs the row count.
+    const auto argument =
+        measureArgumentOf(aggregateOp, measureOp, planSymbols, dictionaries, table);
+    if (failed(argument))
+      return failure();
+    cudf::column_view over = *argument ? (*argument)->view() : cudf::column_view();
 
-    FailureOr<cudf::data_type> resultType = cudfType(measureOp, measureOp.getResult().getType());
+    const auto resultType = cudfType(measureOp, measureOp.getResult().getType());
     if (failed(resultType))
       return failure();
 
-    FailureOr<std::unique_ptr<cudf::column>> column =
-        reduceColumn(measureOp, measureName, over, *resultType, rows);
+    auto column = reduceColumn(measureOp, *measureName, over, *resultType, rows);
     if (failed(column))
       return failure();
     reduced.push_back(std::move(*column));

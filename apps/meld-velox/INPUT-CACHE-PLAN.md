@@ -206,5 +206,3 @@ no rows cross the boundary, the cost of talking to another process is per call, 
   running an already-compiled plan public. `compilePlan` and `runCompiledPlan` in
   `lib/Execution/RunPlan.cpp` exist but are internal. It matters more once the scan is
   Meld's, because then nothing else is left in a call.
-- **cuDF and grouped aggregation.** The cuDF path refuses grouped aggregations, so with
-  `meld.target=cudf` only ungrouped plans reach Meld.
