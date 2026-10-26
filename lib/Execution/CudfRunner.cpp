@@ -30,9 +30,12 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/interop.hpp>
+#include <cudf/join/join.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/reshape.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
@@ -44,6 +47,7 @@
 #include <cudf/wrappers/timestamps.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -380,43 +384,219 @@ FailureOr<const ast::expression *> TreeBuilder::buildValue(Region &region, Value
 // The pipeline
 //===----------------------------------------------------------------------===//
 
-/// The relational operations between a root's scan and the rows that
-/// reach `aggregateOp`, or what the root yields when it does not
-/// aggregate, scan first.
-FailureOr<SmallVector<Operation *>> pipelineOf(RootOp rootOp, AggregateOp aggregateOp) {
-  SmallVector<Operation *> pipeline;
+/// A relation as cuDF holds it: its columns, and how many rows it has.
+/// cuDF counts a table's rows by its first column, so a table of no
+/// columns, which is what COUNT(*) reads, has its rows counted here.
+struct Rows {
+  std::unique_ptr<cudf::table> table;
+  int64_t count = 0;
+};
 
-  // The ordering a root ends in is not part of the pipeline: cuDF sorts a
-  // table it has and the pipeline is how that table is arrived at, so the
-  // ordering runs over the answer and is asked for separately.
-  Value relation = aggregateOp ? aggregateOp.getInput() : rootOrderingOf(rootOp).rows;
-  while (Operation *definingOp = relation.getDefiningOp()) {
-    if (isa<NamedTableOp>(definingOp)) {
-      pipeline.push_back(definingOp);
-      std::reverse(pipeline.begin(), pipeline.end());
-      return pipeline;
-    }
-    if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
-      pipeline.push_back(definingOp);
-      relation = filterOp.getInput();
-      continue;
-    }
-    if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
-      pipeline.push_back(definingOp);
-      relation = projectOp.getInput();
-      continue;
-    }
-    // An aggregation is reached here only when something between it and
-    // the yield kept it from being the root's own: a projection over the
-    // groups that computes rather than chooses, or a filter over them.
-    // Either is a second pass, and cuDF is not asked for one.
-    if (isa<AggregateOp>(definingOp))
-      return definingOp->emitError()
-             << "cuDF has no operation for what stands above this aggregation: a projection "
-                "there may only reorder, drop and repeat the keys and the measures";
-    return definingOp->emitError() << "cuDF has no operation for this relational operation";
+/// Works out the rows of a relation the way the plan computes them, one
+/// cuDF call to a relational operation, from the scans up.
+class RelationRunner {
+public:
+  RelationRunner(RootOp rootOp, SymbolTable &planSymbols, const DictionaryMap &dictionaries,
+                 const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables)
+      : planSymbols_(planSymbols), dictionaries_(dictionaries), tables_(tables) {
+    for (EquiJoin &join : equiJoinsOf(rootOp))
+      equiJoins_.try_emplace(join.filterOp, std::move(join));
   }
-  return rootOp.emitError() << "the root does not read a table";
+
+  FailureOr<Rows> run(Value relation);
+
+private:
+  FailureOr<Rows> scan(NamedTableOp scanOp);
+  FailureOr<Rows> filter(FilterOp filterOp, Rows input);
+  FailureOr<Rows> project(ProjectOp projectOp, Rows input);
+  FailureOr<Rows> pair(CrossJoinOp joinOp);
+  FailureOr<Rows> join(const EquiJoin &join);
+
+  SymbolTable &planSymbols_;
+  const DictionaryMap &dictionaries_;
+  const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables_;
+  /// The filters that narrow a pairing by key, which cuDF answers with a
+  /// hash join rather than a cartesian product.
+  DenseMap<Operation *, EquiJoin> equiJoins_;
+};
+
+FailureOr<Rows> RelationRunner::run(Value relation) {
+  Operation *definingOp = relation.getDefiningOp();
+  if (!definingOp)
+    return emitError(relation.getLoc()) << "the relation is not computed by any operation";
+
+  if (auto scanOp = dyn_cast<NamedTableOp>(definingOp))
+    return scan(scanOp);
+
+  if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
+    if (auto equiJoin = equiJoins_.find(filterOp); equiJoin != equiJoins_.end())
+      return join(equiJoin->second);
+    FailureOr<Rows> input = run(filterOp.getInput());
+    if (failed(input))
+      return failure();
+    return filter(filterOp, std::move(*input));
+  }
+
+  if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
+    FailureOr<Rows> input = run(projectOp.getInput());
+    if (failed(input))
+      return failure();
+    return project(projectOp, std::move(*input));
+  }
+
+  if (auto joinOp = dyn_cast<CrossJoinOp>(definingOp))
+    return pair(joinOp);
+
+  // An aggregation is reached here only when something between it and
+  // the yield kept it from being the root's own: a projection over the
+  // groups that computes rather than chooses, or a filter over them.
+  // Either is a second pass, and cuDF is not asked for one.
+  if (isa<AggregateOp>(definingOp))
+    return definingOp->emitError() << "multiple steps not supported yet";
+  return definingOp->emitError() << "cuDF has no operation for this relational operation";
+}
+
+FailureOr<Rows> RelationRunner::scan(NamedTableOp scanOp) {
+  std::string name;
+  llvm::raw_string_ostream stream(name);
+  llvm::interleave(
+      scanOp.getTable().getAsValueRange<StringAttr>(), stream,
+      [&](StringRef part) { stream << part; }, ".");
+  auto table = tables_.find(name);
+  if (table == tables_.end())
+    fatal(Twine("no table bound to '") + name + "'");
+  // The bound table covers every root that names it, so this scan's own
+  // columns are picked out of it, in the order it reads them.
+  const auto scanned = llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
+  const auto schema = toArrowSchema(scanOp.getResult().getType(), scanned);
+  if (!schema.ok())
+    return scanOp.emitError() << "the table has no Arrow schema: " << schema.status().message();
+  const auto read = selectColumns(*table->second, *schema, Twine("table '") + name + "'");
+  // cuDF works on whole columns, so the table goes over whole. What
+  // Meld's own backends gain from splitting a table into fragments, cuDF
+  // finds inside its kernels instead.
+  auto input = toCudf(*read);
+  if (!input.ok())
+    return scanOp.emitError() << input.status().message();
+  return Rows{std::move(*input), read->num_rows()};
+}
+
+FailureOr<Rows> RelationRunner::filter(FilterOp filterOp, Rows input) {
+  // What cuDF computes over a table is as long as its columns, and over
+  // none it would not know how many rows to compute for.
+  if (input.table->num_columns() == 0)
+    return filterOp.emitError() << "filter over a table with no columns not supported";
+  TreeBuilder builder(planSymbols_, dictionaries_);
+  const auto condition = builder.build(filterOp.getCondition());
+  if (failed(condition))
+    return failure();
+  // A row is kept when the condition is true, and cuDF drops a row whose
+  // mask is NULL, which is what a NULL condition should do.
+  const auto mask = cudf::compute_column(input.table->view(), *condition->front());
+  auto kept = cudf::apply_retention_mask(input.table->view(), mask->view());
+  int64_t count = kept->num_rows();
+  return Rows{std::move(kept), count};
+}
+
+FailureOr<Rows> RelationRunner::project(ProjectOp projectOp, Rows input) {
+  Block &expressionsBlock = projectOp.getExpressions().front();
+  if (input.table->num_columns() == 0 &&
+      !cast<YieldOp>(expressionsBlock.getTerminator()).getValues().empty())
+    return projectOp.emitError() << "project over a table with no columns not supported";
+  TreeBuilder builder(planSymbols_, dictionaries_);
+  FailureOr<SmallVector<const ast::expression *>> expressions =
+      builder.build(projectOp.getExpressions());
+  if (failed(expressions))
+    return failure();
+  std::vector<std::unique_ptr<cudf::column>> projected;
+  for (const ast::expression *expression : *expressions)
+    projected.push_back(cudf::compute_column(input.table->view(), *expression));
+  return Rows{std::make_unique<cudf::table>(std::move(projected)), input.count};
+}
+
+/// The columns of `left` followed by those of `right`, which is how a
+/// pairing lays out its rows.
+std::unique_ptr<cudf::table> sideBySide(std::unique_ptr<cudf::table> left,
+                                        std::unique_ptr<cudf::table> right) {
+  auto columns = left->release();
+  for (auto &column : right->release())
+    columns.push_back(std::move(column));
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+FailureOr<Rows> RelationRunner::pair(CrossJoinOp joinOp) {
+  const auto left = run(joinOp.getLeft());
+  if (failed(left))
+    return failure();
+  const auto right = run(joinOp.getRight());
+  if (failed(right))
+    return failure();
+
+  // cuDF indexes a column's rows with its size type, so a pairing that
+  // makes more rows than that holds is refused rather than left to wrap.
+  int64_t count = 0;
+  if (__builtin_mul_overflow(left->count, right->count, &count) ||
+      count > std::numeric_limits<cudf::size_type>::max())
+    return joinOp.emitError() << "the pairing of " << left->count << " rows with " << right->count
+                              << " makes more rows than a cuDF column holds";
+
+  // Every row of the left against every row of the right, the left
+  // outside and the right inside, which is the order cuDF pairs them in
+  // and the order the loop nest of Meld's own units does. A side of no
+  // columns contributes only its count: the other side's rows are
+  // repeated that many times, in the same nesting.
+  cudf::table_view leftView = left->table->view();
+  cudf::table_view rightView = right->table->view();
+  std::unique_ptr<cudf::table> paired;
+  if (leftView.num_columns() == 0 && rightView.num_columns() == 0)
+    paired = std::make_unique<cudf::table>();
+  else if (leftView.num_columns() == 0)
+    paired = cudf::tile(rightView, static_cast<cudf::size_type>(left->count));
+  else if (rightView.num_columns() == 0)
+    paired = cudf::repeat(leftView, static_cast<cudf::size_type>(right->count));
+  else
+    paired = cudf::cross_join(leftView, rightView);
+  return Rows{std::move(paired), count};
+}
+
+FailureOr<Rows> RelationRunner::join(const EquiJoin &join) {
+  CrossJoinOp joinOp = join.joinOp;
+  const auto left = run(joinOp.getLeft());
+  if (failed(left))
+    return failure();
+  const auto right = run(joinOp.getRight());
+  if (failed(right))
+    return failure();
+
+  cudf::table_view leftView = left->table->view();
+  cudf::table_view rightView = right->table->view();
+  std::vector<cudf::size_type> probeColumns(join.probeFields.begin(), join.probeFields.end());
+  std::vector<cudf::size_type> buildColumns(join.buildColumns.begin(), join.buildColumns.end());
+
+  // An equality with a NULL on either side is NULL, and a NULL condition
+  // drops the pair, so a NULL key pairs with nothing, another NULL
+  // included.
+  auto [leftIndices, rightIndices] = cudf::inner_join(
+      leftView.select(probeColumns), rightView.select(buildColumns), cudf::null_equality::UNEQUAL);
+
+  // cuDF answers with the pairs in whatever order its table found them.
+  // Ordered by the left row and then the right, they are each probing row
+  // in turn with its partners in the order the build side was read, which
+  // is the order Meld's own units answer in.
+  cudf::table_view indices(
+      {cudf::column_view(cudf::device_span<cudf::size_type const>(*leftIndices)),
+       cudf::column_view(cudf::device_span<cudf::size_type const>(*rightIndices))});
+  const auto ordered = cudf::sort(indices);
+
+  auto paired = sideBySide(
+      cudf::gather(leftView, ordered->get_column(0).view(), cudf::out_of_bounds_policy::DONT_CHECK),
+      cudf::gather(rightView, ordered->get_column(1).view(),
+                   cudf::out_of_bounds_policy::DONT_CHECK));
+  int64_t count = paired->num_rows();
+
+  // The keys only say which pairs to look at. The condition is the whole
+  // of what decides one, and may ask for more than the keys agreeing.
+  return filter(join.filterOp, Rows{std::move(paired), count});
 }
 
 //===----------------------------------------------------------------------===//
@@ -756,9 +936,6 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
 
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
       AggregateAnswer answer = aggregateAnswerOf(rootOp);
-      FailureOr<SmallVector<Operation *>> pipeline = pipelineOf(rootOp, answer.aggregateOp);
-      if (failed(pipeline))
-        return failure();
 
       FailureOr<Ordering> ordering = orderingOf(rootOrderingOf(rootOp).stages);
       if (failed(ordering))
@@ -782,30 +959,6 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
                      << " while it still holds codes, which are not in the order of the "
                         "strings they stand for";
 
-      auto scanOp = cast<NamedTableOp>(pipeline->front());
-      std::string name;
-      llvm::raw_string_ostream stream(name);
-      llvm::interleave(
-          scanOp.getTable().getAsValueRange<StringAttr>(), stream,
-          [&](StringRef part) { stream << part; }, ".");
-
-      auto table = tables.find(name);
-      if (table == tables.end())
-        fatal(Twine("no table bound to '") + name + "'");
-
-      // The bound table covers every root that names it, so this root's
-      // own columns are picked out of it, in the order it reads them.
-      SmallVector<StringRef> scanned =
-          llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
-      arrow::Result<std::shared_ptr<arrow::Schema>> inputSchema =
-          toArrowSchema(scanOp.getResult().getType(), scanned);
-      if (!inputSchema.ok())
-        return scanOp.emitError() << "the table has no Arrow schema: "
-                                  << inputSchema.status().message();
-
-      std::shared_ptr<arrow::Table> read =
-          selectColumns(*table->second, *inputSchema, Twine("table '") + name + "'");
-
       SmallVector<StringRef> resultNames =
           llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
       arrow::Result<std::shared_ptr<arrow::Schema>> outputSchema =
@@ -814,64 +967,23 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
         return rootOp.emitError() << "the result has no Arrow schema: "
                                   << outputSchema.status().message();
 
-      // cuDF works on whole columns, so the table goes over whole. What
-      // Meld's own backends gain from splitting a table into fragments,
-      // cuDF finds inside its kernels instead.
-      arrow::Result<std::unique_ptr<cudf::table>> input = toCudf(*read);
-      if (!input.ok())
-        return emitError(loc) << input.status().message();
-
-      std::unique_ptr<cudf::table> current = std::move(*input);
-      // cuDF counts a table's rows by its first column, so a table of no
-      // columns, which is what COUNT(*) reads, has its rows counted here.
-      int64_t rows = read->num_rows();
+      std::unique_ptr<cudf::table> current;
       // The rows an ordering gathered, which the answer is a view of and
       // so has to outlive it.
       std::unique_ptr<cudf::table> ordered;
       cudf::table_view answered;
 
       try {
-        for (Operation *stage : ArrayRef(*pipeline).drop_front()) {
-          // What cuDF computes over a table is as long as its columns, and
-          // over none it would not know how many rows to compute for.
-          if (current->num_columns() == 0 &&
-              (isa<FilterOp>(stage) || !cast<ProjectOp>(stage).getExpressions().empty()))
-            return stage->emitError() << "cuDF is not asked to compute over a table of no "
-                                         "columns yet";
-
-          if (auto filterOp = dyn_cast<FilterOp>(stage)) {
-            TreeBuilder builder(planSymbols, dictionaries);
-            FailureOr<SmallVector<const ast::expression *>> condition =
-                builder.build(filterOp.getCondition());
-            if (failed(condition))
-              return failure();
-
-            // A row is kept when the condition is true, and cuDF drops a
-            // row whose mask is NULL, which is what a NULL condition
-            // should do.
-            std::unique_ptr<cudf::column> mask =
-                cudf::compute_column(current->view(), *condition->front());
-            current = cudf::apply_retention_mask(current->view(), mask->view());
-            rows = current->num_rows();
-            continue;
-          }
-
-          auto projectOp = cast<ProjectOp>(stage);
-          TreeBuilder builder(planSymbols, dictionaries);
-          FailureOr<SmallVector<const ast::expression *>> expressions =
-              builder.build(projectOp.getExpressions());
-          if (failed(expressions))
-            return failure();
-
-          std::vector<std::unique_ptr<cudf::column>> projected;
-          for (const ast::expression *expression : *expressions)
-            projected.push_back(cudf::compute_column(current->view(), *expression));
-          current = std::make_unique<cudf::table>(std::move(projected));
-        }
+        RelationRunner runner(rootOp, planSymbols, dictionaries, tables);
+        FailureOr<Rows> rows = runner.run(answer.aggregateOp ? answer.aggregateOp.getInput()
+                                                             : rootOrderingOf(rootOp).rows);
+        if (failed(rows))
+          return failure();
+        current = std::move(rows->table);
 
         if (answer.aggregateOp) {
-          FailureOr<std::unique_ptr<cudf::table>> reduced =
-              reduceTable(answer.aggregateOp, planSymbols, dictionaries, current->view(), rows);
+          FailureOr<std::unique_ptr<cudf::table>> reduced = reduceTable(
+              answer.aggregateOp, planSymbols, dictionaries, current->view(), rows->count);
           if (failed(reduced))
             return failure();
           current = std::move(*reduced);
