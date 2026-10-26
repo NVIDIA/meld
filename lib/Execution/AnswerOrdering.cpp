@@ -60,12 +60,12 @@ arrow::Result<std::shared_ptr<arrow::Table>> orderTable(const std::shared_ptr<ar
 
   compute::NullPlacement placement = nullPlacementOf(keys.front().direction);
 
-  std::shared_ptr<arrow::Table> ordered = table;
+  auto ordered = table;
   std::vector<compute::SortKey> sortKeys;
   sortKeys.reserve(keys.size());
   for (const SortKey &key : keys) {
     auto column = static_cast<int>(key.column);
-    const std::shared_ptr<arrow::Field> &field = table->field(column);
+    const auto &field = table->field(column);
 
     if (field->nullable() && nullPlacementOf(key.direction) != placement) {
       ARROW_ASSIGN_OR_RAISE(arrow::Datum valid,
@@ -119,7 +119,7 @@ FailureOr<Ordering> mlir::meld::orderingOf(ArrayRef<Operation *> stages) {
     }
 
     auto sortOp = cast<SortOp>(stage);
-    std::optional<SmallVector<unsigned>> keyFields = sortOp.getKeyFields();
+    auto keyFields = sortOp.getKeyFields();
     if (!keyFields)
       return sortOp.emitError() << "no ordering by a key that is not a field of the rows "
                                    "ordered: a sort is a pipeline breaker, so the rows a "

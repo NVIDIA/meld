@@ -30,7 +30,7 @@ public:
     // The sum does not go in the column the average would have answered
     // from, because it does not fit there: values near the top of their
     // type add up past it long before their average leaves it.
-    std::optional<Type> sumType = averageSumType(fieldType);
+    auto sumType = averageSumType(fieldType);
     if (!sumType)
       return measureOp.emitError() << "no lowering for an average of " << fieldType;
 

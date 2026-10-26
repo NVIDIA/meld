@@ -26,7 +26,7 @@ encodeColumn(const arrow::ChunkedArray &strings, const meldstore::FixtureDiction
   arrow::Int32Builder codes;
   ARROW_RETURN_NOT_OK(codes.Reserve(strings.length()));
 
-  for (const std::shared_ptr<arrow::Array> &chunk : strings.chunks()) {
+  for (const auto &chunk : strings.chunks()) {
     const auto &values = static_cast<const arrow::StringArray &>(*chunk);
     for (int64_t row = 0; row != values.length(); ++row) {
       if (values.IsNull(row)) {
@@ -78,11 +78,10 @@ arrow::Status meldstore::dictionaryEncode(StringRef path, ArrayRef<EncodedColumn
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ChunkedArray> codes,
                           encodeColumn(*table->column(index), *dictionary));
 
-    std::shared_ptr<arrow::Field> field =
-        table->field(index)
-            ->WithType(arrow::int32())
-            ->WithMetadata(arrow::key_value_metadata({std::string(mlir::meld::dictionaryDomainKey)},
-                                                     {column.domain}));
+    auto field = table->field(index)
+                     ->WithType(arrow::int32())
+                     ->WithMetadata(arrow::key_value_metadata(
+                         {std::string(mlir::meld::dictionaryDomainKey)}, {column.domain}));
     ARROW_ASSIGN_OR_RAISE(table, table->SetColumn(index, std::move(field), std::move(codes)));
   }
 

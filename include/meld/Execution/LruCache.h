@@ -95,7 +95,7 @@ public:
       return found->second->entry.value;
     }
 
-    std::shared_ptr<Value> value = made.value;
+    auto value = made.value;
     byUse.push_front(Node{key, std::move(made)});
     index.emplace(key, byUse.begin());
     counted.bytes += byUse.front().entry.bytes;

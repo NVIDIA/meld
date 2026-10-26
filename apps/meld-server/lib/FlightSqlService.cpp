@@ -246,7 +246,7 @@ meldserver::FlightSqlService::GetFlightInfoStatement(const flight::ServerCallCon
 arrow::Result<std::unique_ptr<flight::FlightDataStream>>
 meldserver::FlightSqlService::DoGetStatement(const flight::ServerCallContext &,
                                              const flightsql::StatementQueryTicket &command) {
-  std::unique_ptr<MLIRContext> context = openContext();
+  auto context = openContext();
 
   std::string reported;
   ScopedDiagnosticHandler capture(context.get(), [&reported](Diagnostic &diagnostic) {

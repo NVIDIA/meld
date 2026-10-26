@@ -99,8 +99,7 @@ FailureOr<std::shared_ptr<JitEngine>> JitEngine::compile(ModuleOp module,
   options.transformer = transformer;
   options.jitCodeGenOptLevel = llvm::CodeGenOptLevel::Aggressive;
 
-  llvm::Expected<std::unique_ptr<ExecutionEngine>> engine =
-      ExecutionEngine::create(module, options);
+  auto engine = ExecutionEngine::create(module, options);
   if (!engine) {
     module.emitError() << "could not build a JIT engine: " << llvm::toString(engine.takeError());
     return failure();
@@ -119,7 +118,7 @@ FailureOr<std::shared_ptr<JitEngine>> JitEngine::compile(ModuleOp module,
   });
 
   std::lock_guard<std::mutex> held(nativeCode->mutex);
-  std::shared_ptr<JitEngine> &cached = nativeCode->byUnits[units];
+  auto &cached = nativeCode->byUnits[units];
   if (!cached)
     cached = std::shared_ptr<JitEngine>(new JitEngine(std::move(*engine)));
   return cached;
@@ -127,7 +126,7 @@ FailureOr<std::shared_ptr<JitEngine>> JitEngine::compile(ModuleOp module,
 
 FailureOr<ExecutionUnitFn> JitEngine::lookupUnit(unsigned index) {
   std::string name = executionUnitPrefix + std::to_string(index);
-  llvm::Expected<void *> symbol = engine->lookup(name);
+  auto symbol = engine->lookup(name);
   if (!symbol) {
     llvm::consumeError(symbol.takeError());
     return failure();

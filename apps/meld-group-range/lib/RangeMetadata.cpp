@@ -29,7 +29,7 @@ arrow::Result<KeyRange> mlir::meld::keyRangeOf(GroupKeyFields keyFields) {
                                   "something worked out rather than read");
 
   const arrow::Field &key = *keyFields.front();
-  const std::shared_ptr<const arrow::KeyValueMetadata> &metadata = key.metadata();
+  const auto &metadata = key.metadata();
 
   auto read = [&](const char *name, int64_t &into) -> arrow::Status {
     int found = metadata ? metadata->FindKey(name) : -1;
@@ -55,7 +55,7 @@ arrow::Result<KeyRange> mlir::meld::keyRangeOf(GroupKeyFields keyFields) {
 GroupTableChooser
 mlir::meld::rangeGroupTableChooser(const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
   return [&tables](AggregateOp aggregateOp) -> StringRef {
-    SmallVector<GroupKeyColumn> keys = groupKeyColumnsOf(aggregateOp);
+    auto keys = groupKeyColumnsOf(aggregateOp);
     if (keys.size() != 1 || !keys.front())
       return openAddressingGroupTableKind;
 
@@ -63,8 +63,7 @@ mlir::meld::rangeGroupTableChooser(const llvm::StringMap<std::shared_ptr<arrow::
     if (table == tables.end())
       return openAddressingGroupTableKind;
 
-    std::shared_ptr<arrow::Field> field =
-        table->second->schema()->GetFieldByName(keys.front().column.str());
+    auto field = table->second->schema()->GetFieldByName(keys.front().column.str());
     if (!field || !keyRangeOf({field}).ok())
       return openAddressingGroupTableKind;
     return rangeGroupTableKind;

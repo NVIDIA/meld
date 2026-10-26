@@ -28,7 +28,7 @@ arrow::Result<MeldColumn> keyColumn(std::shared_ptr<arrow::Array> &array) {
     ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
   }
 
-  std::optional<int32_t> bytes = valueBytesOf(*array->type());
+  auto bytes = valueBytesOf(*array->type());
   if (!bytes)
     return arrow::Status::NotImplemented("no pairing on a column of type ",
                                          array->type()->ToString());

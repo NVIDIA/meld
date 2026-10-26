@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
   cl::ParseCommandLineOptions(argc, argv, "Meld execution driver\n");
 
   std::string errorMessage;
-  std::unique_ptr<llvm::MemoryBuffer> planBuffer = openInputFile(planFilename, &errorMessage);
+  auto planBuffer = openInputFile(planFilename, &errorMessage);
   if (!planBuffer) {
     llvm::errs() << "meld-run: " << errorMessage << "\n";
     return 1;
@@ -197,7 +197,7 @@ int main(int argc, char **argv) {
   sourceManager.AddNewSourceBuffer(std::move(planBuffer), SMLoc());
   SourceMgrDiagnosticHandler diagnosticHandler(sourceManager, &context);
 
-  OwningOpRef<ModuleOp> module = parseSourceFile<ModuleOp>(sourceManager, &context);
+  auto module = parseSourceFile<ModuleOp>(sourceManager, &context);
   if (!module)
     return 1;
 
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    std::unique_ptr<llvm::MemoryBuffer> buffer = openInputFile(path, &errorMessage);
+    auto buffer = openInputFile(path, &errorMessage);
     if (!buffer) {
       llvm::errs() << "meld-run: could not read the dictionary of '" << domain
                    << "': " << errorMessage << "\n";
@@ -226,8 +226,8 @@ int main(int argc, char **argv) {
   // Compiling a plan for a GPU does not need one, and neither does reading
   // what came out, so this happens before any table is opened.
   if (printPtx) {
-    FailureOr<std::string> ptx = compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3,
-                                              alwaysGroupTable(groupTable));
+    auto ptx = compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3,
+                            alwaysGroupTable(groupTable));
     if (failed(ptx))
       return 1;
     llvm::outs() << *ptx;
@@ -247,14 +247,14 @@ int main(int argc, char **argv) {
 
   // A plan states the type of every column it reads, so the files only have
   // to supply values.
-  FailureOr<PlanInputs> inputs = planInputs(*module);
+  auto inputs = planInputs(*module);
   if (failed(inputs))
     return 1;
 
   // One file is read per table however many roots read it, with every
   // column any of them asks for: a root that reads fewer, or reads them in
   // another order, is given its own view of the one table.
-  FailureOr<std::vector<TableInput>> bind = tablesToBind(*inputs, module->getLoc());
+  auto bind = tablesToBind(*inputs, module->getLoc());
   if (failed(bind))
     return 1;
 
@@ -267,7 +267,7 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    arrow::Result<std::shared_ptr<arrow::Table>> table = readTable(path->second, schema);
+    auto table = readTable(path->second, schema);
     if (!table.ok()) {
       llvm::errs() << "meld-run: could not read table '" << name << "' from " << path->second
                    << ": " << table.status().message() << "\n";
@@ -293,12 +293,11 @@ int main(int argc, char **argv) {
   if (gpuFragmentCacheBytes >= 0)
     options.deviceFragmentCacheBytes = gpuFragmentCacheBytes;
 
-  FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(*module, *inputs, tables, dictionaries, options);
+  auto outputs = runPlan(*module, *inputs, tables, dictionaries, options);
   if (failed(outputs))
     return 1;
 
-  for (const std::shared_ptr<arrow::Table> &output : *outputs) {
+  for (const auto &output : *outputs) {
     if (outputFilename.empty()) {
       llvm::outs() << output->ToString() << "\n";
       continue;

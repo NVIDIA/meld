@@ -66,7 +66,7 @@ void MeldOperator::run() {
 
   ArrowSchema answerSchema;
   ArrowArray answer;
-  std::vector<ArrowArray> batches = std::move(gathered_);
+  auto batches = std::move(gathered_);
   gathered_.clear();
   gatheredRows_ = 0;
   library_->run(plan_->text, options_, schema, batches.data(), batches.size(), answerSchema,

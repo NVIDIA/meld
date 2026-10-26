@@ -122,7 +122,7 @@ FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef archi
   }
 
   llvm::LLVMContext llvmContext;
-  std::unique_ptr<llvm::Module> llvmModule = translateModuleToLLVMIR(module, llvmContext);
+  auto llvmModule = translateModuleToLLVMIR(module, llvmContext);
   if (!llvmModule)
     return module.emitError() << "could not translate the plan to LLVM IR";
 

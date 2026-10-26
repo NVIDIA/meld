@@ -54,8 +54,8 @@ arrow::Result<SmallVector<MeldColumn>>
 mlir::meld::answerColumns(ArrayRef<std::shared_ptr<arrow::ArrayData>> answer) {
   SmallVector<MeldColumn> columns;
   columns.reserve(answer.size());
-  for (const std::shared_ptr<arrow::ArrayData> &column : answer) {
-    std::optional<int32_t> bytes = valueBytesOf(*column->type);
+  for (const auto &column : answer) {
+    auto bytes = valueBytesOf(*column->type);
     if (!bytes)
       return arrow::Status::NotImplemented("no grouping of a column of type ",
                                            column->type->ToString());

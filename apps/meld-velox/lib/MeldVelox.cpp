@@ -110,11 +110,11 @@ FailureOr<Bound> bind(Session &session, const char *plan, size_t length) {
   if (!bound.module)
     return failure();
 
-  FailureOr<PlanInputs> inputs = planInputs(*bound.module);
+  auto inputs = planInputs(*bound.module);
   if (failed(inputs))
     return failure();
 
-  FailureOr<std::vector<TableInput>> tables = tablesToBind(*inputs, bound.module->getLoc());
+  auto tables = tablesToBind(*inputs, bound.module->getLoc());
   if (failed(tables))
     return failure();
 
@@ -172,7 +172,7 @@ importTable(const std::shared_ptr<arrow::Schema> &expected, ArrowSchema *schema,
             ArrowArray *batches, size_t count) {
   // Imported first, so that whatever fails after it, each batch is released
   // by what it was imported into rather than by hand.
-  arrow::Result<std::shared_ptr<arrow::Schema>> sent = arrow::ImportSchema(schema);
+  auto sent = arrow::ImportSchema(schema);
   if (!sent.ok()) {
     releaseAll(nullptr, batches, count);
     return sent.status();
@@ -186,8 +186,7 @@ importTable(const std::shared_ptr<arrow::Schema> &expected, ArrowSchema *schema,
       batches[index].release(&batches[index]);
       continue;
     }
-    arrow::Result<std::shared_ptr<arrow::RecordBatch>> batch =
-        arrow::ImportRecordBatch(&batches[index], *sent);
+    auto batch = arrow::ImportRecordBatch(&batches[index], *sent);
     if (batch.ok())
       imported.push_back(std::move(*batch));
     else
@@ -202,13 +201,13 @@ importTable(const std::shared_ptr<arrow::Schema> &expected, ArrowSchema *schema,
   // Counted from the batches, since a plan that reads no columns, as
   // COUNT(*) does, has no column to count them from.
   int64_t rows = 0;
-  for (const std::shared_ptr<arrow::RecordBatch> &batch : imported)
+  for (const auto &batch : imported)
     rows += batch->num_rows();
 
   std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
   for (int field = 0; field < expected->num_fields(); ++field) {
-    const std::shared_ptr<arrow::DataType> &wanted = expected->field(field)->type();
-    const std::shared_ptr<arrow::DataType> &got = (*sent)->field(field)->type();
+    const auto &wanted = expected->field(field)->type();
+    const auto &got = (*sent)->field(field)->type();
     if (!wanted->Equals(*got))
       return arrow::Status::TypeError("column ", field, " ('", expected->field(field)->name(),
                                       "') is read as ", wanted->ToString(), " and was sent as ",
@@ -216,7 +215,7 @@ importTable(const std::shared_ptr<arrow::Schema> &expected, ArrowSchema *schema,
 
     arrow::ArrayVector chunks;
     chunks.reserve(imported.size());
-    for (const std::shared_ptr<arrow::RecordBatch> &batch : imported)
+    for (const auto &batch : imported)
       chunks.push_back(batch->column(field));
     columns.push_back(std::make_shared<arrow::ChunkedArray>(std::move(chunks), wanted));
   }
@@ -246,7 +245,7 @@ int meld_velox_input_schema(const char *plan, size_t plan_length, ArrowSchema *s
                             char **error) {
   registerOnce();
   Session session;
-  FailureOr<Bound> bound = bind(session, plan, plan_length);
+  auto bound = bind(session, plan, plan_length);
   if (failed(bound))
     return session.fail("Meld cannot read the plan", error);
 
@@ -259,21 +258,20 @@ int meld_velox_check(const char *plan, size_t plan_length, const MeldVeloxOption
                      ArrowSchema *answer_schema, char **error) {
   registerOnce();
   Session session;
-  FailureOr<RunOptions> run = runOptionsOf(options);
+  auto run = runOptionsOf(options);
   if (failed(run))
     return session.fail("Meld has no target " + std::to_string(options->target), error);
-  FailureOr<Bound> bound = bind(session, plan, plan_length);
+  auto bound = bind(session, plan, plan_length);
   if (failed(bound))
     return session.fail("Meld cannot read the plan", error);
 
-  arrow::Result<std::shared_ptr<arrow::Table>> empty = arrow::Table::MakeEmpty(bound->table.schema);
+  auto empty = arrow::Table::MakeEmpty(bound->table.schema);
   if (!empty.ok())
     return session.fail("Meld cannot make an empty table: " + empty.status().ToString(), error);
 
   llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
   tables[bound->table.tableName] = *empty;
-  FailureOr<std::vector<std::shared_ptr<arrow::Table>>> answers =
-      runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), *run);
+  auto answers = runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), *run);
   if (failed(answers))
     return session.fail("Meld cannot run the plan", error);
 
@@ -290,27 +288,25 @@ int meld_velox_run(const char *plan, size_t plan_length, const MeldVeloxOptions 
                    ArrowSchema *answer_schema, ArrowArray *answer, char **error) {
   registerOnce();
   Session session;
-  FailureOr<RunOptions> run = runOptionsOf(options);
+  auto run = runOptionsOf(options);
   if (failed(run)) {
     releaseAll(schema, batches, count);
     return session.fail("Meld has no target " + std::to_string(options->target), error);
   }
-  FailureOr<Bound> bound = bind(session, plan, plan_length);
+  auto bound = bind(session, plan, plan_length);
   if (failed(bound)) {
     releaseAll(schema, batches, count);
     return session.fail("Meld cannot read the plan", error);
   }
 
-  arrow::Result<std::shared_ptr<arrow::Table>> table =
-      importTable(bound->table.schema, schema, batches, count);
+  auto table = importTable(bound->table.schema, schema, batches, count);
   if (!table.ok())
     return session.fail("Meld cannot read the rows it was sent: " + table.status().ToString(),
                         error);
 
   llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
   tables[bound->table.tableName] = *table;
-  FailureOr<std::vector<std::shared_ptr<arrow::Table>>> answers =
-      runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), *run);
+  auto answers = runPlan(*bound->module, bound->inputs, tables, DictionaryMap(), *run);
   if (failed(answers))
     return session.fail("Meld could not run the plan", error);
 

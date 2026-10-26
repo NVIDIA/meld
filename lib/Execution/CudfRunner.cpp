@@ -109,7 +109,7 @@ arrow::Result<std::unique_ptr<cudf::table>> toCudf(const arrow::Table &table) {
 arrow::Result<std::shared_ptr<arrow::Table>> toArrow(cudf::table_view view,
                                                      const std::shared_ptr<arrow::Schema> &schema) {
   std::vector<cudf::column_metadata> metadata;
-  for (const std::shared_ptr<arrow::Field> &field : schema->fields())
+  for (const auto &field : schema->fields())
     metadata.emplace_back(field->name());
 
   cudf::unique_schema_t cudfSchema = cudf::to_arrow_schema(view, metadata);
@@ -123,7 +123,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> toArrow(cudf::table_view view,
   // plan's schema is the one kept, once the types have been checked.
   arrow::ArrayVector columns;
   for (auto [index, field] : llvm::enumerate(schema->fields())) {
-    std::shared_ptr<arrow::Array> column = batch->column(index);
+    auto column = batch->column(index);
     if (!column->type()->Equals(field->type()))
       return arrow::Status::TypeError("cuDF answered '", field->name(), "' as ",
                                       column->type()->ToString(), " where the plan says ",
@@ -251,8 +251,8 @@ FailureOr<const ast::expression *> TreeBuilder::buildCall(CallOp callOp) {
   StringRef key = functionOp.getName();
   StringRef name = key.take_front(key.find(':'));
 
-  SmallVector<const ast::expression *> arguments = llvm::map_to_vector(
-      callOp.getArguments(), [&](Value operand) { return bindings_.lookup(operand); });
+  auto arguments = llvm::map_to_vector(callOp.getArguments(),
+                                       [&](Value operand) { return bindings_.lookup(operand); });
 
   auto wrongArity = [&](unsigned expected) {
     return callOp.emitError() << "'" << name << "' takes " << expected << " arguments, got "
@@ -356,7 +356,7 @@ LogicalResult TreeBuilder::populate(Region &region) {
     if (isa<YieldOp, MeasureOp>(op))
       continue;
 
-    FailureOr<const ast::expression *> built = buildOp(&op);
+    auto built = buildOp(&op);
     if (failed(built))
       return failure();
     bindings_[op.getResult(0)] = *built;
@@ -431,14 +431,14 @@ FailureOr<Rows> RelationRunner::run(Value relation) {
   if (auto filterOp = dyn_cast<FilterOp>(definingOp)) {
     if (auto equiJoin = equiJoins_.find(filterOp); equiJoin != equiJoins_.end())
       return join(equiJoin->second);
-    FailureOr<Rows> input = run(filterOp.getInput());
+    auto input = run(filterOp.getInput());
     if (failed(input))
       return failure();
     return filter(filterOp, std::move(*input));
   }
 
   if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
-    FailureOr<Rows> input = run(projectOp.getInput());
+    auto input = run(projectOp.getInput());
     if (failed(input))
       return failure();
     return project(projectOp, std::move(*input));
@@ -504,8 +504,7 @@ FailureOr<Rows> RelationRunner::project(ProjectOp projectOp, Rows input) {
       !cast<YieldOp>(expressionsBlock.getTerminator()).getValues().empty())
     return projectOp.emitError() << "project over a table with no columns not supported";
   TreeBuilder builder(planSymbols_, dictionaries_);
-  FailureOr<SmallVector<const ast::expression *>> expressions =
-      builder.build(projectOp.getExpressions());
+  auto expressions = builder.build(projectOp.getExpressions());
   if (failed(expressions))
     return failure();
   std::vector<std::unique_ptr<cudf::column>> projected;
@@ -737,10 +736,10 @@ FailureOr<std::unique_ptr<cudf::column>> reduceColumn(MeasureOp measureOp, Strin
   if (name == "avg")
     reductionType = cudf::data_type(cudf::type_id::FLOAT64);
 
-  std::unique_ptr<cudf::scalar> reduced = cudf::reduce(column, *aggregation, reductionType);
+  auto reduced = cudf::reduce(column, *aggregation, reductionType);
   // A reduction over no values answers with a scalar that is not valid,
   // which is a NULL: a sum of nothing is not zero.
-  std::unique_ptr<cudf::column> answer = cudf::make_column_from_scalar(*reduced, 1);
+  auto answer = cudf::make_column_from_scalar(*reduced, 1);
   if (reductionType == resultType)
     return answer;
   return cudf::cast(answer->view(), resultType);
@@ -937,14 +936,13 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
       AggregateAnswer answer = aggregateAnswerOf(rootOp);
 
-      FailureOr<Ordering> ordering = orderingOf(rootOrderingOf(rootOp).stages);
+      auto ordering = orderingOf(rootOrderingOf(rootOp).stages);
       if (failed(ordering))
         return failure();
 
       // Before the query runs, so that a domain with no dictionary is
       // found now rather than after the work.
-      SmallVector<DecodedColumn> decodedColumns =
-          decodedColumnsOf(rootOp.getRelationType(), dictionaries);
+      auto decodedColumns = decodedColumnsOf(rootOp.getRelationType(), dictionaries);
 
       // cuDF orders the rows while they are still its own columns, which
       // is before the codes have become the strings they stand for, and
@@ -959,10 +957,8 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
                      << " while it still holds codes, which are not in the order of the "
                         "strings they stand for";
 
-      SmallVector<StringRef> resultNames =
-          llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
-      arrow::Result<std::shared_ptr<arrow::Schema>> outputSchema =
-          toArrowSchema(rootOp.getRelationType(), resultNames);
+      auto resultNames = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
+      auto outputSchema = toArrowSchema(rootOp.getRelationType(), resultNames);
       if (!outputSchema.ok())
         return rootOp.emitError() << "the result has no Arrow schema: "
                                   << outputSchema.status().message();
@@ -975,15 +971,15 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
 
       try {
         RelationRunner runner(rootOp, planSymbols, dictionaries, tables);
-        FailureOr<Rows> rows = runner.run(answer.aggregateOp ? answer.aggregateOp.getInput()
-                                                             : rootOrderingOf(rootOp).rows);
+        auto rows = runner.run(answer.aggregateOp ? answer.aggregateOp.getInput()
+                                                  : rootOrderingOf(rootOp).rows);
         if (failed(rows))
           return failure();
         current = std::move(rows->table);
 
         if (answer.aggregateOp) {
-          FailureOr<std::unique_ptr<cudf::table>> reduced = reduceTable(
-              answer.aggregateOp, planSymbols, dictionaries, current->view(), rows->count);
+          auto reduced = reduceTable(answer.aggregateOp, planSymbols, dictionaries, current->view(),
+                                     rows->count);
           if (failed(reduced))
             return failure();
           current = std::move(*reduced);
@@ -1004,7 +1000,7 @@ mlir::meld::runPlanWithCudf(ModuleOp module,
         return emitError(loc) << "cuDF could not run the plan: " << error.what();
       }
 
-      arrow::Result<std::shared_ptr<arrow::Table>> result = toArrow(answered, *outputSchema);
+      auto result = toArrow(answered, *outputSchema);
       if (!result.ok())
         return emitError(loc) << result.status().message();
 

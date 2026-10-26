@@ -361,7 +361,7 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
     // Arrow's own offset is not passed on. The fragments a launch is
     // given have none, since the host cache lays out any that do; an
     // array from anywhere else is compacted here, as on the CPU.
-    std::shared_ptr<arrow::Array> array = fragment.column(column);
+    auto array = fragment.column(column);
     if (array->offset() != 0) {
       ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
     }
@@ -397,7 +397,7 @@ inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
 
   llvm::SmallVector<CUdeviceptr> columnTablePointers;
   llvm::SmallVector<int64_t> rows;
-  for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
+  for (const auto &fragment : fragments) {
     ARROW_ASSIGN_OR_RAISE(DeviceTable table, fragmentToDevice(*fragment, card));
     ARROW_ASSIGN_OR_RAISE(DeviceMemory columnTable,
                           DeviceMemory::copyOf(table.pointers.data(), table.pointerBytes()));
@@ -436,7 +436,7 @@ int64_t valuesBytesFor(const arrow::DataType &type, int64_t rows) {
 /// host.
 arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_t capacity) {
   LaunchOutputs outputs;
-  for (const std::shared_ptr<arrow::Field> &field : schema.fields()) {
+  for (const auto &field : schema.fields()) {
     std::shared_ptr<arrow::Buffer> values;
     if (field->type()->id() == arrow::Type::BOOL) {
       ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateEmptyBitmap(capacity));
@@ -722,7 +722,7 @@ arrow::Result<int64_t> DeviceGroupTable::compact() {
 std::shared_ptr<arrow::RecordBatch> toRecordBatch(LaunchOutputs &outputs, int64_t rows,
                                                   const std::shared_ptr<arrow::Schema> &schema) {
   arrow::ArrayVector arrays;
-  for (std::shared_ptr<arrow::ArrayData> &data : outputs.host) {
+  for (auto &data : outputs.host) {
     data->length = rows;
     data->null_count = arrow::kUnknownNullCount;
     arrays.push_back(arrow::MakeArray(data));

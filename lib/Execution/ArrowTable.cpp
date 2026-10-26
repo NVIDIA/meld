@@ -84,7 +84,7 @@ arrow::Result<std::shared_ptr<arrow::DataType>> mlir::meld::toArrowType(Type fie
 
 arrow::Result<std::shared_ptr<arrow::Schema>> mlir::meld::toArrowSchema(RelationType relationType,
                                                                         ArrayRef<StringRef> names) {
-  ArrayRef<Type> fieldTypes = relationType.getFieldTypes();
+  auto fieldTypes = relationType.getFieldTypes();
   if (names.size() != fieldTypes.size())
     fatal(Twine("got ") + Twine(names.size()) + " names for " + Twine(fieldTypes.size()) +
           " fields");
@@ -106,18 +106,18 @@ mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow
   selected.reserve(schema->num_fields());
   std::string reading = ("reading " + source + ": ").str();
 
-  for (const std::shared_ptr<arrow::Field> &expected : schema->fields()) {
+  for (const auto &expected : schema->fields()) {
     int index = table.schema()->GetFieldIndex(expected->name());
     if (index < 0)
       fatal(Twine(reading) + "the plan reads a column '" + expected->name() +
             "' the table does not have");
 
-    const std::shared_ptr<arrow::Field> &found = table.field(index);
+    const auto &found = table.field(index);
     if (!found->type()->Equals(*expected->type()))
       fatal(Twine(reading) + "the plan reads '" + expected->name() + "' as " +
             expected->type()->ToString() + " and the table has it as " + found->type()->ToString());
 
-    const std::shared_ptr<arrow::ChunkedArray> &column = table.column(index);
+    const auto &column = table.column(index);
     if (!expected->nullable() && column->null_count() != 0)
       fatal(Twine(reading) + "the plan reads column '" + expected->name() +
             "' as a type with no NULLs, and it has " + Twine(column->null_count()) + " of them");
@@ -139,7 +139,7 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
                         arrow::io::ReadableFile::Open(path));
 
   arrow::csv::ConvertOptions convertOptions = arrow::csv::ConvertOptions::Defaults();
-  for (const std::shared_ptr<arrow::Field> &field : schema->fields())
+  for (const auto &field : schema->fields())
     convertOptions.column_types[field->name()] = field->type();
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::csv::TableReader> reader,

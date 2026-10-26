@@ -430,7 +430,7 @@ private:
     }
 
     auto relation = relationName();
-    std::vector<Value> outputs = keys;
+    auto outputs = keys;
     outputs.insert(outputs.end(), measures.begin(), measures.end());
     body_ += fmt::format(
         "\n    {} = meld.aggregate {} keys {{\n{}      meld.yield{}\n"

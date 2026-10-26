@@ -68,7 +68,7 @@ struct FragmentColumnKey {
 struct HashFragmentColumn {
   size_t operator()(const FragmentColumnKey &key) const {
     llvm::hash_code hash = llvm::hash_combine(key.offset, key.length, key.valueType);
-    for (const std::shared_ptr<arrow::Buffer> &buffer : key.buffers)
+    for (const auto &buffer : key.buffers)
       hash = llvm::hash_combine(hash, buffer.get());
     return static_cast<size_t>(hash);
   }
@@ -94,7 +94,7 @@ llvm::ManagedStatic<HostResidency> resident;
 
 int64_t bytesOf(const arrow::ArrayData &data) {
   int64_t bytes = 0;
-  for (const std::shared_ptr<arrow::Buffer> &buffer : data.buffers)
+  for (const auto &buffer : data.buffers)
     if (buffer)
       bytes += buffer->size();
   return bytes;
@@ -124,7 +124,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 atRowZero(const std::shared_ptr<arrow::RecordBatch> &rows) {
   arrow::ArrayVector columns;
   bool moved = false;
-  for (const std::shared_ptr<arrow::Array> &column : rows->columns()) {
+  for (const auto &column : rows->columns()) {
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> read, atRowZero(column));
     moved |= read != column;
     columns.push_back(std::move(read));

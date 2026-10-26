@@ -127,7 +127,7 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
     prepared->joinPointers.push_back(join);
 
   prepared->fragmentColumns.reserve(fragments.size());
-  for (const std::shared_ptr<arrow::RecordBatch> &fragment : fragments) {
+  for (const auto &fragment : fragments) {
     SmallVector<ColumnBuffers> inputs;
     for (int column = 0; column < fragment->num_columns(); ++column) {
       prepared->inputArrays.push_back(fragment->column(column));
@@ -139,11 +139,11 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
   }
   // Taken after the last fragment is in, because growing the vector of them
   // would move the arrays these point at.
-  for (SmallVector<void *> &columns : prepared->fragmentColumns)
+  for (auto &columns : prepared->fragmentColumns)
     prepared->inputPointers.push_back(columns.data());
 
   SmallVector<ColumnBuffers> outputs;
-  for (const std::shared_ptr<arrow::Field> &field : outputSchema->fields()) {
+  for (const auto &field : outputSchema->fields()) {
     // Where this launch writes, which comes before anything a cache is
     // keeping for a later query, so it takes that room if there is no
     // other.
@@ -200,7 +200,7 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
   }
 
   arrow::ArrayVector arrays;
-  for (std::shared_ptr<arrow::ArrayData> &data : state->outputData) {
+  for (auto &data : state->outputData) {
     data->length = written;
     data->null_count = arrow::kUnknownNullCount;
     arrays.push_back(arrow::MakeArray(data));

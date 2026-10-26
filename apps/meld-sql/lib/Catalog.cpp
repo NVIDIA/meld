@@ -74,10 +74,10 @@ Expected<std::string> sqlTypeOf(const arrow::DataType &type) {
 /// The domain a field's codes come from, which a store records in the
 /// field's metadata, or nothing when the field holds no codes.
 std::string domainOfField(const arrow::Field &field, StringRef path) {
-  const std::shared_ptr<const arrow::KeyValueMetadata> &metadata = field.metadata();
+  const auto &metadata = field.metadata();
   if (!metadata)
     return std::string();
-  arrow::Result<std::string> domain = metadata->Get(mlir::meld::dictionaryDomainKey);
+  auto domain = metadata->Get(mlir::meld::dictionaryDomainKey);
   if (!domain.ok())
     return std::string();
 
@@ -93,25 +93,23 @@ std::string domainOfField(const arrow::Field &field, StringRef path) {
 
 /// The columns of an Arrow IPC file, which states its own schema.
 Expected<std::vector<meldsql::Column>> columnsOfArrowFile(StringRef path) {
-  arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> file =
-      arrow::io::ReadableFile::Open(path.str());
+  auto file = arrow::io::ReadableFile::Open(path.str());
   if (!file.ok())
     return meldsql::fail("could not open " + path + ": " + file.status().message());
 
-  arrow::Result<std::shared_ptr<arrow::ipc::RecordBatchFileReader>> reader =
-      arrow::ipc::RecordBatchFileReader::Open(*file);
+  auto reader = arrow::ipc::RecordBatchFileReader::Open(*file);
   if (!reader.ok())
     return meldsql::fail("could not read " + path + " as Arrow IPC: " + reader.status().message());
 
   std::vector<meldsql::Column> columns;
-  for (const std::shared_ptr<arrow::Field> &field : (*reader)->schema()->fields()) {
+  for (const auto &field : (*reader)->schema()->fields()) {
     std::string domain = domainOfField(*field, path);
     if (!domain.empty()) {
       columns.push_back({field->name(), "VARCHAR", std::move(domain)});
       continue;
     }
 
-    Expected<std::string> sqlType = sqlTypeOf(*field->type());
+    auto sqlType = sqlTypeOf(*field->type());
     if (!sqlType)
       return joinErrors(meldsql::fail("the column '" + field->name() + "' of " + path + ": "),
                         sqlType.takeError());
@@ -128,7 +126,7 @@ Expected<std::vector<meldsql::Column>> columnsOfArrowFile(StringRef path) {
 /// infer separately is how they would come to disagree.
 Expected<std::vector<meldsql::Column>> columnsOfCsvFile(StringRef path,
                                                         meldsql::SqlPlanner &planner) {
-  Expected<std::vector<meldsql::ResultRow>> described =
+  auto described =
       planner.query("DESCRIBE SELECT * FROM read_csv(" + meldsql::quoteLiteral(path) + ")");
   if (!described)
     return joinErrors(meldsql::fail("could not read the columns of " + path + ": "),
@@ -185,9 +183,9 @@ Error meldsql::Catalog::bind(StringRef binding) {
 
 Error meldsql::Catalog::describeIn(SqlPlanner &planner) {
   for (Table &table : tables_) {
-    Expected<std::vector<Column>> columns = sys::path::extension(table.path) == ".arrow"
-                                                ? columnsOfArrowFile(table.path)
-                                                : columnsOfCsvFile(table.path, planner);
+    auto columns = sys::path::extension(table.path) == ".arrow"
+                       ? columnsOfArrowFile(table.path)
+                       : columnsOfCsvFile(table.path, planner);
     if (!columns)
       return columns.takeError();
     table.columns = std::move(*columns);

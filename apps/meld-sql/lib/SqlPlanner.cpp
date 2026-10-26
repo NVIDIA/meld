@@ -245,14 +245,13 @@ Error meldsql::SqlPlanner::rejectDroppedClauses(StringRef sql) {
   // about to plan it does rather than the way a search through the text
   // would. A query DuckDB cannot parse is not turned down here: asking for
   // the plan is next, and that is where it belongs.
-  Expected<std::vector<ResultRow>> rows =
-      query("SELECT json_serialize_sql(" + quoteLiteral(sql) + ")");
+  auto rows = query("SELECT json_serialize_sql(" + quoteLiteral(sql) + ")");
   if (!rows)
     return rows.takeError();
   if (rows->size() != 1 || rows->front().size() != 1 || !rows->front().front())
     return Error::success();
 
-  Expected<json::Value> parsed = json::parse(*rows->front().front());
+  auto parsed = json::parse(*rows->front().front());
   if (!parsed)
     return parsed.takeError();
 
@@ -269,9 +268,8 @@ Expected<std::string> meldsql::SqlPlanner::substraitFor(StringRef sql, bool opti
   if (Error error = rejectDroppedClauses(sql))
     return std::move(error);
 
-  Expected<std::vector<ResultRow>> rows =
-      query("CALL get_substrait_json(" + quoteLiteral(sql) +
-            ", enable_optimizer := " + (optimize ? "true" : "false") + ")");
+  auto rows = query("CALL get_substrait_json(" + quoteLiteral(sql) +
+                    ", enable_optimizer := " + (optimize ? "true" : "false") + ")");
   if (!rows)
     return rows.takeError();
 

@@ -137,7 +137,7 @@ Attribute DateAttr::parse(AsmParser &parser, Type) {
   if (parser.parseLess() || parser.parseString(&text))
     return {};
 
-  std::optional<int32_t> days = daysFromIsoDate(text);
+  auto days = daysFromIsoDate(text);
   if (!days) {
     parser.emitError(loc) << "expected a date of the form YYYY-MM-DD, got '" << text << "'";
     return {};

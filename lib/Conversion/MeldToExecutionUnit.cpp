@@ -517,7 +517,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitAnswer(ArrayRef<FieldValue> row,
 
 FailureOr<SmallVector<Value>> UnitEmitter::emitFiltered(FilterOp filterOp, ArrayRef<FieldValue> row,
                                                         ValueRange carried, RowSink sink) {
-  FailureOr<FieldValue> condition = expressions_.emitScalarRegion(filterOp.getCondition(), row);
+  auto condition = expressions_.emitScalarRegion(filterOp.getCondition(), row);
   if (failed(condition))
     return failure();
 
@@ -530,7 +530,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitFiltered(FilterOp filterOp, Array
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    FailureOr<SmallVector<Value>> advanced = sink(row, carried);
+    auto advanced = sink(row, carried);
     if (failed(advanced))
       ok = false;
     else
@@ -580,7 +580,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitScan(NamedTableOp scanOp, ValueRa
       for (auto [column, fieldType] : llvm::enumerate(scanOp.getResult().getType().getFieldTypes()))
         scanned.push_back(columns_.loadField(table, column, fieldType, rowLoop.getInductionVar()));
 
-      FailureOr<SmallVector<Value>> advanced = sink(scanned, rowLoop.getRegionIterArgs());
+      auto advanced = sink(scanned, rowLoop.getRegionIterArgs());
       if (failed(advanced))
         return failure();
       context_.yieldState(*advanced);
@@ -606,7 +606,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitCrossJoin(CrossJoinOp joinOp, Val
         return emitRelation(joinOp.getRight(), carried,
                             [&](ArrayRef<FieldValue> rightRow,
                                 ValueRange carried) -> FailureOr<SmallVector<Value>> {
-                              SmallVector<FieldValue> pair = left;
+                              auto pair = left;
                               llvm::append_range(pair, rightRow);
                               return sink(pair, carried);
                             });
@@ -647,7 +647,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
 
   // The keys as the runtime reads them, exactly as a group's are.
-  SmallVector<FieldValue> keyValues =
+  auto keyValues =
       llvm::map_to_vector(join.probeFields, [&](unsigned field) { return probeRow[field]; });
   Value keyNulls = keys_.pack(probe.keyWords, keyValues);
 
@@ -675,7 +675,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
   for (auto [column, fieldType] : llvm::enumerate(buildScan.getResult().getType().getFieldTypes()))
     built.push_back(columns_.loadField(table, column, fieldType, row));
 
-  FailureOr<SmallVector<Value>> advanced = sink(built, loop.getRegionIterArgs());
+  auto advanced = sink(built, loop.getRegionIterArgs());
   if (failed(advanced))
     return failure();
   context_.yieldState(*advanced);
@@ -735,7 +735,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitHashJoin(const Probe &probe, Valu
         return emitProbe(probe, left, carried,
                          [&](ArrayRef<FieldValue> rightRow,
                              ValueRange carried) -> FailureOr<SmallVector<Value>> {
-                           SmallVector<FieldValue> pair = left;
+                           auto pair = left;
                            llvm::append_range(pair, rightRow);
                            return emitFiltered(filterOp, pair, carried, sink);
                          });
@@ -758,8 +758,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitRelation(Value relation, ValueRan
     return emitRelation(
         projectOp.getInput(), carried,
         [&](ArrayRef<FieldValue> row, ValueRange carried) -> FailureOr<SmallVector<Value>> {
-          FailureOr<SmallVector<FieldValue>> projected =
-              expressions_.emitRegion(projectOp.getExpressions(), row);
+          auto projected = expressions_.emitRegion(projectOp.getExpressions(), row);
           if (failed(projected))
             return failure();
           return sink(*projected, carried);
@@ -809,7 +808,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   // Which input each scan reads is its place among them, and whoever
   // runs the unit binds the tables in that same order; `scansOf` is
   // where the two ends agree on what the order is.
-  SmallVector<NamedTableOp> scans = scansOf(rootOp);
+  auto scans = scansOf(rootOp);
   if (scans.empty())
     return rootOp.emitError() << "the root does not read a table";
   for (auto [input, scanOp] : llvm::enumerate(scans))
@@ -817,7 +816,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
 
   equiJoins_ = equiJoinsOf(rootOp);
 
-  FailureOr<Value> pipeline = pipelineOf(rootOp);
+  auto pipeline = pipelineOf(rootOp);
   if (failed(pipeline))
     return failure();
 
@@ -876,7 +875,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   else if (!aggregateOp_ && !context_.onGpu())
     initial = SmallVector<Value>{context_.constantIndex(0)};
 
-  FailureOr<SmallVector<Value>> finished =
+  auto finished =
       emitRelation(*pipeline, initial, [&](ArrayRef<FieldValue> row, ValueRange carried) {
         return emitAnswer(row, carried);
       });

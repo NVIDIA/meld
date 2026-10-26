@@ -53,7 +53,7 @@ public:
 
     // Where every measure of a new group starts, written once above the
     // loops and read at every claim.
-    ArrayRef<Value> identities = site_.measureIdentities();
+    auto identities = site_.measureIdentities();
     identities_ = site_.wordBuffer(identities.size());
     site_.packWords(identities_, llvm::map_to_vector(identities, [](Value identity) {
                       return FieldValue{identity, Value()};

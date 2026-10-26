@@ -314,7 +314,7 @@ static GroupKeyColumn columnOfField(Value relation, unsigned field) {
   // A projection is the one stage that moves a field, and only where it
   // computes nothing is there a field below to point at.
   if (auto projectOp = dyn_cast<ProjectOp>(definingOp)) {
-    std::optional<SmallVector<unsigned>> chosen = projectOp.getChosenFields();
+    auto chosen = projectOp.getChosenFields();
     if (!chosen)
       return {};
     return columnOfField(projectOp.getInput(), (*chosen)[field]);
@@ -379,10 +379,10 @@ AggregateAnswer mlir::meld::aggregateAnswerOf(RootOp rootOp) {
   // Composed from the aggregation upwards: each projection chooses among
   // the columns the one below it chose, so folding them in that order
   // leaves one choice made directly on the aggregation.
-  SmallVector<unsigned> columns = llvm::to_vector(
+  auto columns = llvm::to_vector(
       llvm::seq<unsigned>(0, aggregateOp.getResult().getType().getFieldTypes().size()));
   for (ProjectOp projectOp : llvm::reverse(projections)) {
-    std::optional<SmallVector<unsigned>> chosen = projectOp.getChosenFields();
+    auto chosen = projectOp.getChosenFields();
     if (!chosen)
       return answer;
     columns = llvm::map_to_vector(*chosen, [&](unsigned field) { return columns[field]; });
@@ -493,7 +493,7 @@ static std::optional<SmallVector<unsigned>> yieldedFieldsOf(Block &block) {
 /// Checks that `block` takes one argument per field of `relationType`, which
 /// is what makes a field reference a use of argument `i`.
 static LogicalResult verifyFieldArguments(Operation *op, Block &block, RelationType relationType) {
-  ArrayRef<Type> fieldTypes = relationType.getFieldTypes();
+  auto fieldTypes = relationType.getFieldTypes();
   if (block.getNumArguments() != fieldTypes.size())
     return op->emitOpError() << "expected the region to take one argument per field of the "
                                 "input, got "
@@ -584,7 +584,7 @@ LogicalResult ProjectOp::verify() {
     return failure();
 
   auto yieldOp = cast<YieldOp>(block.getTerminator());
-  ArrayRef<Type> resultFieldTypes = getResult().getType().getFieldTypes();
+  auto resultFieldTypes = getResult().getType().getFieldTypes();
   if (yieldOp.getValues().size() != resultFieldTypes.size())
     return yieldOp.emitOpError() << "expected one value per field of the result, got "
                                  << counted(yieldOp.getValues().size(), "value") << " for "
@@ -611,7 +611,7 @@ LogicalResult CrossJoinOp::inferReturnTypes(MLIRContext *context, std::optional<
   // A pair is one row's fields and then the other's, which is the order
   // Substrait's `CrossRel` puts them in too.
   Adaptor adaptor(operands);
-  SmallVector<Type> fieldTypes =
+  auto fieldTypes =
       llvm::to_vector(cast<RelationType>(adaptor.getLeft().getType()).getFieldTypes());
   llvm::append_range(fieldTypes, cast<RelationType>(adaptor.getRight().getType()).getFieldTypes());
   inferredReturnTypes.push_back(RelationType::get(context, fieldTypes));
@@ -813,7 +813,7 @@ LogicalResult AggregateOp::verify() {
   SmallVector<Type> expectedFieldTypes(keysYieldOp.getValues().getTypes());
   llvm::append_range(expectedFieldTypes, measuresYieldOp.getValues().getTypes());
 
-  ArrayRef<Type> resultFieldTypes = getResult().getType().getFieldTypes();
+  auto resultFieldTypes = getResult().getType().getFieldTypes();
   if (resultFieldTypes != ArrayRef<Type>(expectedFieldTypes))
     return emitOpError() << "expected the result to be the "
                          << counted(keysYieldOp.getValues().size(), "key") << " followed by the "
@@ -1016,7 +1016,7 @@ LogicalResult IfThenOp::verify() {
 
   Type resultType = getResult().getType();
   for (unsigned clause = 0, clauses = getNumClauses(); clause < clauses; ++clause) {
-    FailureOr<Type> conditionType =
+    auto conditionType =
         getYieldedType(getCondition(clause), "a clause to yield exactly one condition");
     if (failed(conditionType))
       return failure();
@@ -1024,8 +1024,7 @@ LogicalResult IfThenOp::verify() {
       return emitOpError() << "expected the condition of clause " << clause
                            << " to be of type i1 or !meld.nullable<i1>, got " << *conditionType;
 
-    FailureOr<Type> valueType =
-        getYieldedType(getValue(clause), "a clause to yield exactly one value");
+    auto valueType = getYieldedType(getValue(clause), "a clause to yield exactly one value");
     if (failed(valueType))
       return failure();
     if (*valueType != resultType)
@@ -1033,8 +1032,7 @@ LogicalResult IfThenOp::verify() {
                            << ", the type of the operation, got " << *valueType;
   }
 
-  FailureOr<Type> otherwiseType =
-      getYieldedType(getOtherwise(), "the else arm to yield exactly one value");
+  auto otherwiseType = getYieldedType(getOtherwise(), "the else arm to yield exactly one value");
   if (failed(otherwiseType))
     return failure();
   if (*otherwiseType != resultType)

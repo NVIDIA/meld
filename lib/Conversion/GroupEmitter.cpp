@@ -55,13 +55,13 @@ LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFiel
 //===----------------------------------------------------------------------===//
 
 LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row) {
-  FailureOr<SmallVector<FieldValue>> keys = expressions_.emitRegion(aggregateOp.getKeys(), row);
+  auto keys = expressions_.emitRegion(aggregateOp.getKeys(), row);
   if (failed(keys))
     return failure();
   for (FieldValue &key : *keys)
     key = keys_.canonical(key);
 
-  FailureOr<SmallVector<FieldValue>> arguments = aggregates_.measureArguments(row);
+  auto arguments = aggregates_.measureArguments(row);
   if (failed(arguments))
     return failure();
 
@@ -100,7 +100,7 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
     if (accumulator.tracksSeen())
       state.push_back(context_.constantTrue());
 
-    SmallVector<Value> folded = aggregates_.foldAccumulator(accumulator, state, argument);
+    auto folded = aggregates_.foldAccumulator(accumulator, state, argument);
     columns_.storeField(outputTable_, column, fieldType, slot,
                         FieldValue{folded[0], context_.negate(aggregates_.measureHasAnswer(
                                                   accumulator, argument))});

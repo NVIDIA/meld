@@ -42,7 +42,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
   // The keys are the unit's first columns, in the order the group table
   // keeps them, and the measures write the columns after them.
-  ArrayRef<Type> fieldTypes = aggregate.getResult().getType().getFieldTypes();
+  auto fieldTypes = aggregate.getResult().getType().getFieldTypes();
   unitFieldTypes_ = llvm::to_vector(fieldTypes.take_front(groupKeys_));
 
   auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
@@ -56,7 +56,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
     StringRef key = functionOp.getName();
     StringRef name = key.take_front(key.find(':'));
 
-    FailureOr<SmallVector<MeasureColumn>> columns = measureColumnsOf(measureOp, key);
+    auto columns = measureColumnsOf(measureOp, key);
     if (failed(columns))
       return failure();
 
@@ -270,7 +270,7 @@ FailureOr<SmallVector<FieldValue>> AggregateEmitter::measureArguments(ArrayRef<F
     // what it folds stands before it.
     if (isa<MeasureOp>(op))
       continue;
-    FailureOr<FieldValue> value = expressions_.emitOp(&op);
+    auto value = expressions_.emitOp(&op);
     if (failed(value))
       return failure();
     expressions_.bind(op.getResult(0), *value);
@@ -304,7 +304,7 @@ FieldValue AggregateEmitter::widenToColumn(const Accumulator &accumulator, Field
 
 FailureOr<SmallVector<Value>> AggregateEmitter::updateAccumulators(ArrayRef<FieldValue> row,
                                                                    ValueRange carried) {
-  FailureOr<SmallVector<FieldValue>> arguments = measureArguments(row);
+  auto arguments = measureArguments(row);
   if (failed(arguments))
     return failure();
 

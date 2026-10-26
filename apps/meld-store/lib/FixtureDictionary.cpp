@@ -94,7 +94,7 @@ arrow::Result<FixtureStore> FixtureStore::open() {
 }
 
 const FixtureDictionary *FixtureStore::find(StringRef domain) const {
-  for (const std::shared_ptr<FixtureDictionary> &dictionary : dictionaries_)
+  for (const auto &dictionary : dictionaries_)
     if (dictionary->domain() == domain)
       return dictionary.get();
   return nullptr;

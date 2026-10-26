@@ -73,7 +73,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> withRange(const arrow::Table &table
   if (found < 0)
     return arrow::Status::Invalid("no column '", column.str(), "' to give a range to");
 
-  std::shared_ptr<arrow::Field> ranged = table.field(found)->WithMetadata(
+  auto ranged = table.field(found)->WithMetadata(
       arrow::key_value_metadata({rangeLowMetadata, rangeSlotsMetadata}, {low.str(), slots.str()}));
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Schema> schema,
                         table.schema()->SetField(found, ranged));
@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
   registerRangeGroupTable();
 
   std::string errorMessage;
-  std::unique_ptr<llvm::MemoryBuffer> planBuffer = openInputFile(planFilename, &errorMessage);
+  auto planBuffer = openInputFile(planFilename, &errorMessage);
   if (!planBuffer) {
     llvm::errs() << "meld-group-range-run: " << errorMessage << "\n";
     return 1;
@@ -109,7 +109,7 @@ int main(int argc, char **argv) {
   sourceManager.AddNewSourceBuffer(std::move(planBuffer), SMLoc());
   SourceMgrDiagnosticHandler diagnosticHandler(sourceManager, &context);
 
-  OwningOpRef<ModuleOp> module = parseSourceFile<ModuleOp>(sourceManager, &context);
+  auto module = parseSourceFile<ModuleOp>(sourceManager, &context);
   if (!module)
     return 1;
 
@@ -126,11 +126,11 @@ int main(int argc, char **argv) {
 
   // A plan states the type of every column it reads, so the files only have
   // to supply values.
-  FailureOr<PlanInputs> inputs = planInputs(*module);
+  auto inputs = planInputs(*module);
   if (failed(inputs))
     return 1;
 
-  FailureOr<std::vector<TableInput>> bind = tablesToBind(*inputs, module->getLoc());
+  auto bind = tablesToBind(*inputs, module->getLoc());
   if (failed(bind))
     return 1;
 
@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    arrow::Result<std::shared_ptr<arrow::Table>> table = readTable(path->second, schema);
+    auto table = readTable(path->second, schema);
     if (!table.ok()) {
       llvm::errs() << "meld-group-range-run: could not read table '" << name
                    << "': " << table.status().message() << "\n";
@@ -164,8 +164,7 @@ int main(int argc, char **argv) {
     // table here per plan rather than a catalog to look it up in.
     bool gave = false;
     for (auto &bound : tables) {
-      arrow::Result<std::shared_ptr<arrow::Table>> ranged =
-          withRange(*bound.second, column, low, slots);
+      auto ranged = withRange(*bound.second, column, low, slots);
       if (!ranged.ok())
         continue;
       bound.second = *ranged;
@@ -183,12 +182,11 @@ int main(int argc, char **argv) {
   options.chooseGroupTable = rangeGroupTableChooser(tables);
 
   DictionaryMap dictionaries;
-  FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(*module, *inputs, tables, dictionaries, options);
+  auto outputs = runPlan(*module, *inputs, tables, dictionaries, options);
   if (failed(outputs))
     return 1;
 
-  for (const std::shared_ptr<arrow::Table> &output : *outputs)
+  for (const auto &output : *outputs)
     llvm::outs() << output->ToString() << "\n";
 
   return 0;

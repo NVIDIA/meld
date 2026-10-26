@@ -153,7 +153,7 @@ Expected<std::string> readQuery() {
   if (!command.empty())
     return command.getValue();
 
-  ErrorOr<std::unique_ptr<MemoryBuffer>> buffer =
+  auto buffer =
       MemoryBuffer::getFileOrSTDIN(queryFilename.empty() ? "-" : queryFilename.getValue());
   if (!buffer)
     return meldsql::fail("could not read the query: " + buffer.getError().message());
@@ -162,7 +162,7 @@ Expected<std::string> readQuery() {
 
 /// The storage holding the strings a code column's codes stand for.
 Expected<meldstore::FixtureStore> openStore() {
-  arrow::Result<meldstore::FixtureStore> store = meldstore::FixtureStore::open();
+  auto store = meldstore::FixtureStore::open();
   if (!store.ok())
     return meldsql::fail("could not open the storage: " + store.status().message());
   return std::move(*store);
@@ -170,14 +170,13 @@ Expected<meldstore::FixtureStore> openStore() {
 
 /// Runs everything, so that a failure anywhere is one error to report.
 Error run() {
-  Expected<std::unique_ptr<meldsql::SqlPlanner>> planner =
-      meldsql::SqlPlanner::open(substraitExtension);
+  auto planner = meldsql::SqlPlanner::open(substraitExtension);
   if (!planner)
     return planner.takeError();
   if (checkPlanner)
     return Error::success();
 
-  Expected<std::string> query = readQuery();
+  auto query = readQuery();
   if (!query)
     return query.takeError();
 
@@ -188,7 +187,7 @@ Error run() {
   if (Error error = catalog.describeIn(**planner))
     return error;
 
-  Expected<std::string> substrait = (*planner)->substraitFor(*query, optimize);
+  auto substrait = (*planner)->substraitFor(*query, optimize);
   if (!substrait)
     return substrait.takeError();
   if (emitSubstrait) {
@@ -203,7 +202,7 @@ Error run() {
 #endif
   MLIRContext context(registry);
 
-  Expected<OwningOpRef<ModuleOp>> module = meldsql::importSubstrait(*substrait, catalog, context);
+  auto module = meldsql::importSubstrait(*substrait, catalog, context);
   if (!module)
     return module.takeError();
 
@@ -216,14 +215,14 @@ Error run() {
   // From here on this is what meld-run does, because from here on there is
   // nothing left of SQL: a plan states the type of every column it reads,
   // and the files only have to supply the values.
-  FailureOr<PlanInputs> inputs = planInputs(**module);
+  auto inputs = planInputs(**module);
   if (failed(inputs))
     return meldsql::fail("could not read what the plan reads");
 
   // One file is read per table however many roots read it, with every
   // column any of them asks for: a root that reads fewer, or reads them in
   // another order, is given its own view of the one table.
-  FailureOr<std::vector<TableInput>> bind = tablesToBind(*inputs, (*module)->getLoc());
+  auto bind = tablesToBind(*inputs, (*module)->getLoc());
   if (failed(bind))
     return meldsql::fail("the plan's roots cannot read one bound table");
 
@@ -233,7 +232,7 @@ Error run() {
     if (!bound)
       return meldsql::fail("the plan reads '" + name + "', which no --table binds");
 
-    arrow::Result<std::shared_ptr<arrow::Table>> table = readTable(bound->path, schema);
+    auto table = readTable(bound->path, schema);
     if (!table.ok())
       return meldsql::fail("could not read '" + name + "' from " + bound->path + ": " +
                            table.status().message());
@@ -255,19 +254,18 @@ Error run() {
   // Every domain the storage holds, because a plan that names one names it
   // by the same name the storage does and there is nothing else to look it
   // up in. Which columns are codes was settled when the files were read.
-  Expected<meldstore::FixtureStore> store = openStore();
+  auto store = openStore();
   if (!store)
     return store.takeError();
   DictionaryMap dictionaries;
-  for (const std::shared_ptr<meldstore::FixtureDictionary> &dictionary : store->dictionaries())
+  for (const auto &dictionary : store->dictionaries())
     dictionaries[dictionary->domain()] = dictionary;
 
-  FailureOr<std::vector<std::shared_ptr<arrow::Table>>> outputs =
-      runPlan(**module, *inputs, tables, dictionaries, options);
+  auto outputs = runPlan(**module, *inputs, tables, dictionaries, options);
   if (failed(outputs))
     return meldsql::fail("could not run the query");
 
-  for (const std::shared_ptr<arrow::Table> &output : *outputs) {
+  for (const auto &output : *outputs) {
     if (outputFilename.empty()) {
       outs() << "\n" << output->ToString() << "\n";
       continue;

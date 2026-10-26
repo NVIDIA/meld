@@ -92,8 +92,7 @@ struct Launch {
       first += count;
 
     int64_t total = 0;
-    for (const std::shared_ptr<arrow::RecordBatch> &fragment :
-         ArrayRef(fragments).slice(first, fragmentCounts[input]))
+    for (const auto &fragment : ArrayRef(fragments).slice(first, fragmentCounts[input]))
       total += fragment->num_rows();
     return total;
   }
@@ -182,16 +181,14 @@ std::vector<Launch> launchesOf(ArrayRef<std::vector<Fragment>> inputs, Target ta
     return {};
 
   std::vector<Launch> launches;
-  for (SmallVector<std::shared_ptr<arrow::RecordBatch>> &share :
-       sharesOf(inputs.front(), target, devices, threads)) {
+  for (auto &share : sharesOf(inputs.front(), target, devices, threads)) {
     Launch launch;
     launch.addInput(share);
     launches.push_back(std::move(launch));
   }
 
-  for (const std::vector<Fragment> &input : inputs.drop_front()) {
-    SmallVector<std::shared_ptr<arrow::RecordBatch>> whole =
-        llvm::map_to_vector(input, [](const Fragment &fragment) { return fragment.rows; });
+  for (const auto &input : inputs.drop_front()) {
+    auto whole = llvm::map_to_vector(input, [](const Fragment &fragment) { return fragment.rows; });
     for (Launch &launch : launches)
       launch.addInput(whole);
   }
@@ -253,7 +250,7 @@ struct CompiledUnit {
 /// rows that went in, so what a count running out says here is only that
 /// it is not the thing deciding how big a table may get.
 int64_t mostGroupsOf(const Launch &launch, ArrayRef<int64_t> reach) {
-  arrow::Result<int64_t> pairs = launch.pairedRows(reach);
+  auto pairs = launch.pairedRows(reach);
   return pairs.ok() ? *pairs : -1;
 }
 
@@ -428,7 +425,7 @@ dispatchLaunches(const CompiledUnit &unit, ArrayRef<Launch> launches,
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> results;
   results.reserve(launches.size());
-  for (std::shared_future<LaunchResult> &task : pending) {
+  for (auto &task : pending) {
     LaunchResult result = task.get();
     if (!result.ok())
       return result.status();
@@ -473,7 +470,7 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   }
 #endif
 
-  FailureOr<ExecutionUnitFn> code = plan.engine->lookupUnit(index);
+  auto code = plan.engine->lookupUnit(index);
   if (failed(code))
     return failure();
   unit.code = *code;
@@ -528,7 +525,7 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
   // A key is a column of the unit and of the aggregation alike, and in the
   // same place: the group table keeps the keys first, which is the order
   // the aggregation names them in too.
-  ArrayRef<Type> fieldTypes = aggregateOp.getResult().getType().getFieldTypes();
+  auto fieldTypes = aggregateOp.getResult().getType().getFieldTypes();
   for (auto [key, fieldType] : llvm::enumerate(fieldTypes.take_front(unit.aggregation.keys))) {
     unit.fieldTypes.push_back(fieldType);
     unit.columns.push_back({static_cast<unsigned>(key), std::nullopt});
@@ -542,7 +539,7 @@ FailureOr<UnitAggregation> unitAggregationOf(AggregateOp aggregateOp, SymbolTabl
       return measureOp.emitError() << "callee is not declared in this plan";
 
     StringRef key = functionOp.getName();
-    FailureOr<SmallVector<MeasureColumn>> columns = measureColumnsOf(measureOp, key);
+    auto columns = measureColumnsOf(measureOp, key);
     if (failed(columns))
       return failure();
 
@@ -676,15 +673,14 @@ struct RootShape {
 FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input,
                                  const DictionaryMap &dictionaries,
                                  const GroupTableChooser &chooseGroupTable) {
-  SmallVector<StringRef> names = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
-  arrow::Result<std::shared_ptr<arrow::Schema>> answerSchema =
-      toArrowSchema(rootOp.getRelationType(), names);
+  auto names = llvm::to_vector(rootOp.getNames().getAsValueRange<StringAttr>());
+  auto answerSchema = toArrowSchema(rootOp.getRelationType(), names);
   if (!answerSchema.ok())
     return rootOp.emitError() << "the result has no Arrow schema: "
                               << answerSchema.status().message();
 
   AggregateAnswer answer = aggregateAnswerOf(rootOp);
-  FailureOr<UnitAggregation> unit = unitAggregationOf(answer.aggregateOp, planSymbols);
+  auto unit = unitAggregationOf(answer.aggregateOp, planSymbols);
   if (failed(unit))
     return failure();
 
@@ -692,7 +688,7 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
   // columns of the answer and not of what any unit writes, and it is read
   // here for the same reason the rest of this is: the plan is gone once it
   // has been compiled.
-  FailureOr<Ordering> ordering = orderingOf(rootOrderingOf(rootOp).stages);
+  auto ordering = orderingOf(rootOrderingOf(rootOp).stages);
   if (failed(ordering))
     return failure();
 
@@ -723,7 +719,7 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
   // Composed the way the two were decided: a projection chose among the
   // aggregation's columns, and each of those is read off the unit's. A
   // root with no projection above it chooses them all, in order.
-  SmallVector<unsigned> chosen = answer.columns;
+  auto chosen = answer.columns;
   if (chosen.empty())
     chosen = llvm::to_vector(llvm::seq<unsigned>(0, unit->columns.size()));
   shape.answerColumns =
@@ -731,9 +727,8 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
 
   // A unit writes what it worked out, which the answer is read off, so its
   // columns are the aggregation's rather than the root's.
-  SmallVector<std::string> unitNames =
-      unitColumnNames(names, shape.answerColumns, unit->fieldTypes.size());
-  arrow::Result<std::shared_ptr<arrow::Schema>> unitOutputSchema = toArrowSchema(
+  auto unitNames = unitColumnNames(names, shape.answerColumns, unit->fieldTypes.size());
+  auto unitOutputSchema = toArrowSchema(
       RelationType::get(rootOp.getContext(), unit->fieldTypes),
       llvm::map_to_vector(unitNames, [](const std::string &name) { return StringRef(name); }));
   if (!unitOutputSchema.ok())
@@ -750,7 +745,7 @@ FailureOr<std::vector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     SymbolTable planSymbols(planOp);
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      FailureOr<RootShape> shape =
+      auto shape =
           rootShapeOf(rootOp, planSymbols, inputs[shapes.size()], dictionaries, chooseGroupTable);
       if (failed(shape))
         return failure();
@@ -767,7 +762,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
   Location loc = module.getLoc();
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
-    FailureOr<CompiledUnit> unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
+    auto unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
     unit->groupTable = shape.groupTable;
@@ -795,7 +790,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       if (table == tables.end())
         fatal(Twine("no table bound to '") + input.tableName + "'");
 
-      std::shared_ptr<arrow::Table> read =
+      auto read =
           selectColumns(*table->second, input.schema, Twine("table '") + input.tableName + "'");
 
       // Fragmenting a table finer only buys anything for the one that is
@@ -803,8 +798,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       // read whole by every call however they arrive, so they are left
       // as they came.
       int64_t cap = inputs.empty() ? options.chunkRows : 0;
-      arrow::Result<std::vector<Fragment>> fragments =
-          HostFragmentCache::fragmentsOf(*read, input.tableName, cap);
+      auto fragments = HostFragmentCache::fragmentsOf(*read, input.tableName, cap);
       if (!fragments.ok())
         return emitError(loc) << "could not read '" << input.tableName
                               << "' in fragments: " << fragments.status().message();
@@ -825,10 +819,10 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // Built before any launch and read by all of them.
     std::vector<BuildSideTable> built;
     for (const BuildSide &side : shape.joins) {
-      SmallVector<std::shared_ptr<arrow::RecordBatch>> rows = llvm::map_to_vector(
-          inputs[side.input], [](const Fragment &fragment) { return fragment.rows; });
+      auto rows = llvm::map_to_vector(inputs[side.input],
+                                      [](const Fragment &fragment) { return fragment.rows; });
 
-      arrow::Result<BuildSideTable> table = BuildSideTable::buildOver(rows, side.keyColumns);
+      auto table = BuildSideTable::buildOver(rows, side.keyColumns);
       if (!table.ok())
         return emitError(loc) << "could not build a join's table: " << table.status().message();
 
@@ -853,11 +847,10 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // targets part — a thread's share of the fragments on the CPU, a
     // device's on a GPU, whose parallelism is within a launch rather than
     // across them.
-    std::vector<Launch> launches = launchesOf(inputs, options.target,
-                                              /*devices=*/1, options.threads);
+    auto launches = launchesOf(inputs, options.target,
+                               /*devices=*/1, options.threads);
 
-    arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> results =
-        dispatchLaunches(*unit, launches, shape.unitOutputSchema);
+    auto results = dispatchLaunches(*unit, launches, shape.unitOutputSchema);
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
@@ -868,8 +861,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       // was left by different launches is the rest of the aggregate, and
       // small enough to do here — and there is nothing left of it at all
       // where one launch saw every fragment.
-      arrow::Result<std::shared_ptr<arrow::RecordBatch>> combined =
-          combinePartials(*results, shape.aggregation, shape.unitOutputSchema);
+      auto combined = combinePartials(*results, shape.aggregation, shape.unitOutputSchema);
       if (!combined.ok())
         return emitError(loc) << "could not combine the running totals: "
                               << combined.status().message();
@@ -890,17 +882,15 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // is not even the column it will answer from — and a key is not where
     // it will answer from.
     if (!shape.answerColumns.empty()) {
-      for (std::shared_ptr<arrow::RecordBatch> &rows : *results) {
-        arrow::Result<std::shared_ptr<arrow::RecordBatch>> read =
-            readAnswer(*rows, shape.answerColumns, shape.answerSchema);
+      for (auto &rows : *results) {
+        auto read = readAnswer(*rows, shape.answerColumns, shape.answerSchema);
         if (!read.ok())
           return emitError(loc) << "could not assemble the result: " << read.status().message();
         rows = *read;
       }
     }
 
-    arrow::Result<std::shared_ptr<arrow::Table>> result =
-        arrow::Table::FromRecordBatches(shape.answerSchema, *results);
+    auto result = arrow::Table::FromRecordBatches(shape.answerSchema, *results);
     if (!result.ok())
       return emitError(loc) << "could not assemble the result: " << result.status().message();
 
@@ -929,20 +919,19 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
                                     const RunOptions &options) {
   CompiledPlan compiledPlan;
   if (options.target == Target::Cpu) {
-    FailureOr<std::shared_ptr<JitEngine>> compiled =
+    auto compiled =
         JitEngine::compile(module, &dictionaries, /*optimise=*/3, options.chooseGroupTable);
     if (failed(compiled))
       return failure();
     compiledPlan.engine = std::move(*compiled);
   } else {
 #if MELD_ENABLE_CUDA
-    arrow::Result<std::unique_ptr<CudaDevice>> opened = CudaDevice::open();
+    auto opened = CudaDevice::open();
     if (!opened.ok())
       return emitError(module.getLoc()) << opened.status().message();
     compiledPlan.gpuDevice = std::move(*opened);
-    FailureOr<std::string> ptx =
-        compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries,
-                     /*optimise=*/3, options.chooseGroupTable);
+    auto ptx = compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries,
+                            /*optimise=*/3, options.chooseGroupTable);
     if (failed(ptx))
       return failure();
     if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())
@@ -967,16 +956,14 @@ FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
 
   for (PlanOp planOp : module.getOps<PlanOp>()) {
     for (RootOp rootOp : planOp.getBody().getOps<RootOp>()) {
-      SmallVector<NamedTableOp> scans = scansOf(rootOp);
+      auto scans = scansOf(rootOp);
       if (scans.empty())
         return rootOp.emitError() << "the root does not read a table";
 
       RootInput root;
       for (NamedTableOp scanOp : scans) {
-        SmallVector<StringRef> columns =
-            llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
-        arrow::Result<std::shared_ptr<arrow::Schema>> schema =
-            toArrowSchema(scanOp.getResult().getType(), columns);
+        auto columns = llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
+        auto schema = toArrowSchema(scanOp.getResult().getType(), columns);
         if (!schema.ok())
           return scanOp.emitError()
                  << "the table has no Arrow schema: " << schema.status().message();
@@ -1008,7 +995,7 @@ FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &in
       // makes it nullable for the reading, whatever the other promised.
       // Each scan's own promise is tested when it reads.
       arrow::FieldVector fields = tableInputs[found->second].schema->fields();
-      for (const std::shared_ptr<arrow::Field> &wanted : scan.schema->fields()) {
+      for (const auto &wanted : scan.schema->fields()) {
         auto same = llvm::find_if(fields, [&](const std::shared_ptr<arrow::Field> &field) {
           return field->name() == wanted->name();
         });

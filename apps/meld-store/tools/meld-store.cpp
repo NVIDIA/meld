@@ -100,14 +100,14 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  arrow::Result<FixtureStore> store = FixtureStore::open();
+  auto store = FixtureStore::open();
   if (!store.ok()) {
     llvm::errs() << "meld-store: could not open the storage: " << store.status().message() << "\n";
     return 1;
   }
 
   if (list) {
-    for (const std::shared_ptr<FixtureDictionary> &dictionary : store->dictionaries())
+    for (const auto &dictionary : store->dictionaries())
       llvm::outs() << dictionary->domain() << ": " << dictionary->size() << " strings\n";
     return 0;
   }

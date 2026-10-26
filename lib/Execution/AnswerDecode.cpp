@@ -29,7 +29,7 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> decodeColumn(const arrow::Ch
   std::vector<std::shared_ptr<arrow::Array>> chunks;
   chunks.reserve(codes.num_chunks());
 
-  for (const std::shared_ptr<arrow::Array> &chunk : codes.chunks()) {
+  for (const auto &chunk : codes.chunks()) {
     const auto &values = static_cast<const arrow::Int32Array &>(*chunk);
     ARROW_RETURN_NOT_OK(builder.Resize(values.length()));
 
@@ -70,7 +70,7 @@ SmallVector<DecodedColumn> mlir::meld::decodedColumnsOf(RelationType answerType,
 
 arrow::Result<std::shared_ptr<arrow::Table>>
 mlir::meld::decodeAnswer(const arrow::Table &table, ArrayRef<DecodedColumn> columns) {
-  std::shared_ptr<arrow::Schema> schema = table.schema();
+  auto schema = table.schema();
   arrow::ChunkedArrayVector decoded = table.columns();
 
   for (const DecodedColumn &codes : columns) {

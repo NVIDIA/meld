@@ -206,7 +206,7 @@ Expected<SmallVector<std::string>> readStrings(const json::Object &object, Strin
   if (!array)
     return strings;
   for (const json::Value &entry : *array) {
-    std::optional<StringRef> text = entry.getAsString();
+    auto text = entry.getAsString();
     if (!text)
       return meldsql::fail(what + ": '" + key + "' holds something that is not a string");
     strings.push_back(text->str());
@@ -236,7 +236,7 @@ Expected<SortDirection> readSortDirection(StringRef direction) {
 /// cannot be run without guessing, and SQL's own answer is that it
 /// raises.
 CastFailureBehavior readCastFailure(const json::Object &cast) {
-  std::optional<StringRef> behavior = cast.getString("failureBehavior");
+  auto behavior = cast.getString("failureBehavior");
   if (behavior && *behavior == "FAILURE_BEHAVIOR_RETURN_NULL")
     return CastFailureBehavior::ReturnNull;
   return CastFailureBehavior::Error;
@@ -246,7 +246,7 @@ CastFailureBehavior readCastFailure(const json::Object &cast) {
 /// and older Substrait as a bare number.
 Expected<int64_t> readRowCount(const json::Object &rel, StringRef field, int64_t absent) {
   if (const json::Value *bare = rel.get(field)) {
-    std::optional<int64_t> count = meldsql::readInteger(*bare);
+    auto count = meldsql::readInteger(*bare);
     if (!count)
       return meldsql::fail("'" + field + "' is not a number of rows");
     return *count;
@@ -259,7 +259,7 @@ Expected<int64_t> readRowCount(const json::Object &rel, StringRef field, int64_t
   if (!literal)
     return meldsql::fail("a fetch whose '" + field + "' is worked out rather than written");
   const json::Value *value = literal->get("i64");
-  std::optional<int64_t> count = value ? meldsql::readInteger(*value) : std::nullopt;
+  auto count = value ? meldsql::readInteger(*value) : std::nullopt;
   if (!count)
     return meldsql::fail("a fetch whose '" + field + "' is not a 64-bit integer");
   return *count;
@@ -304,7 +304,7 @@ Error Importer::declareExtensions(const json::Object &plan) {
       const json::Object *declaration = entry.getAsObject();
       if (!declaration)
         return meldsql::fail("an extension declaration that is not an object");
-      std::optional<StringRef> urn = declaration->getString(urnKey);
+      auto urn = declaration->getString(urnKey);
       if (!urn)
         return meldsql::fail("an extension declaration with no " + urnKey);
 
@@ -331,7 +331,7 @@ Error Importer::declareExtensions(const json::Object &plan) {
     if (!function)
       continue;
 
-    std::optional<StringRef> name = function->getString("name");
+    auto name = function->getString("name");
     if (!name)
       return meldsql::fail("a function declaration with no name");
 
@@ -377,7 +377,7 @@ Expected<Value> Importer::importSelection(const json::Object &selection, const S
   if (structField->get("child"))
     return meldsql::fail("a reference into a nested value, which Meld has no type for");
 
-  std::optional<unsigned> field = meldsql::readFieldIndex(*structField);
+  auto field = meldsql::readFieldIndex(*structField);
   if (!field)
     return meldsql::fail("a field reference that is not a field number");
   if (*field >= scope.size())
@@ -392,18 +392,18 @@ Expected<Value> Importer::importLiteralExpression(const json::Object &literal) {
     if (!type || type->empty())
       return meldsql::fail("a NULL literal the plan states no type for, and that nothing "
                            "around casts to one");
-    Expected<Type> nullType = meldsql::importType(*type, builder_);
+    auto nullType = meldsql::importType(*type, builder_);
     if (!nullType)
       return nullType.takeError();
     // NULL inhabits the nullable types and no others, whatever the plan
     // says the literal's own nullability is.
-    Expected<Type> nullable = meldsql::nullTypeOf(*nullType);
+    auto nullable = meldsql::nullTypeOf(*nullType);
     if (!nullable)
       return nullable.takeError();
     return builder_.create<NullOp>(loc_, *nullable).getResult();
   }
 
-  Expected<TypedAttr> value = meldsql::importLiteral(literal, builder_);
+  auto value = meldsql::importLiteral(literal, builder_);
   if (!value)
     return value.takeError();
   return builder_.create<LiteralOp>(loc_, *value).getResult();
@@ -423,7 +423,7 @@ Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call,
       if (!value)
         return meldsql::fail("a function argument that is a type or an enumeration rather "
                              "than a value");
-      Expected<Value> imported = importExpression(*value, scope, /*stringAllowed=*/true);
+      auto imported = importExpression(*value, scope, /*stringAllowed=*/true);
       if (!imported)
         return imported.takeError();
       values.push_back(*imported);
@@ -439,7 +439,7 @@ Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call,
     const json::Object *value = entry.getAsObject();
     if (!value)
       return meldsql::fail("a function argument that is not an object");
-    Expected<Value> imported = importExpression(*value, scope, /*stringAllowed=*/true);
+    auto imported = importExpression(*value, scope, /*stringAllowed=*/true);
     if (!imported)
       return imported.takeError();
     values.push_back(*imported);
@@ -457,11 +457,10 @@ Expected<DictionaryAttr> Importer::importOptions(const json::Object &call) {
     const json::Object *option = entry.getAsObject();
     if (!option)
       return meldsql::fail("a function option that is not an object");
-    std::optional<StringRef> name = option->getString("name");
+    auto name = option->getString("name");
     if (!name)
       return meldsql::fail("a function option with no name");
-    Expected<SmallVector<std::string>> preferences =
-        readStrings(*option, "preference", "a function option");
+    auto preferences = readStrings(*option, "preference", "a function option");
     if (!preferences)
       return preferences.takeError();
     entries.emplace_back(builder_.getStringAttr(*name),
@@ -481,15 +480,15 @@ Expected<Value> Importer::importScalarFunction(const json::Object &call, const S
   const json::Object *outputType = call.getObject("outputType");
   if (!outputType)
     return meldsql::fail("a call of '" + callee.getValue() + "' with no result type");
-  Expected<Type> resultType = meldsql::importType(*outputType, builder_);
+  auto resultType = meldsql::importType(*outputType, builder_);
   if (!resultType)
     return resultType.takeError();
 
-  Expected<SmallVector<Value>> arguments = importArguments(call, scope);
+  auto arguments = importArguments(call, scope);
   if (!arguments)
     return arguments.takeError();
 
-  Expected<DictionaryAttr> options = importOptions(call);
+  auto options = importOptions(call);
   if (!options)
     return options.takeError();
 
@@ -500,7 +499,7 @@ Expected<Value> Importer::importCast(const json::Object &cast, const Scope &scop
   const json::Object *typeObject = cast.getObject("type");
   if (!typeObject)
     return meldsql::fail("a cast with no type to cast to");
-  Expected<Type> target = meldsql::importType(*typeObject, builder_);
+  auto target = meldsql::importType(*typeObject, builder_);
   if (!target)
     return target.takeError();
 
@@ -514,7 +513,7 @@ Expected<Value> Importer::importCast(const json::Object &cast, const Scope &scop
   // the column it is compared against holds.
   if (const json::Object *literal = input->getObject("literal");
       literal && !meldsql::isNullLiteral(*literal)) {
-    Expected<TypedAttr> folded = meldsql::importLiteralAs(*literal, *target, builder_);
+    auto folded = meldsql::importLiteralAs(*literal, *target, builder_);
     if (!folded)
       return folded.takeError();
     if (*folded)
@@ -529,13 +528,13 @@ Expected<Value> Importer::importCast(const json::Object &cast, const Scope &scop
   if (const json::Object *literal = input->getObject("literal");
       literal && meldsql::isNullLiteral(*literal))
     if (const json::Object *untyped = literal->getObject("null"); untyped && untyped->empty()) {
-      Expected<Type> nullable = meldsql::nullTypeOf(*target);
+      auto nullable = meldsql::nullTypeOf(*target);
       if (!nullable)
         return nullable.takeError();
       return builder_.create<NullOp>(loc_, *nullable).getResult();
     }
 
-  Expected<Value> value = importExpression(*input, scope);
+  auto value = importExpression(*input, scope);
   if (!value)
     return value.takeError();
 
@@ -573,7 +572,7 @@ Expected<Value> Importer::importIfThen(const json::Object &ifThen, const Scope &
     // The arms take no arguments: a field reference in one is a use of
     // the enclosing region's argument, which is in scope here.
     builder_.createBlock(&region);
-    Expected<Value> value = importExpression(expression, scope);
+    auto value = importExpression(expression, scope);
     if (!value)
       return value.takeError();
     builder_.create<YieldOp>(loc_, *value);
@@ -590,7 +589,7 @@ Expected<Value> Importer::importIfThen(const json::Object &ifThen, const Scope &
 
     if (Expected<Value> built = buildArm(ifThenOp.getCondition(index), *condition); !built)
       return built.takeError();
-    Expected<Value> built = buildArm(ifThenOp.getValue(index), *value);
+    auto built = buildArm(ifThenOp.getValue(index), *value);
     if (!built)
       return built.takeError();
     values.push_back(*built);
@@ -601,7 +600,7 @@ Expected<Value> Importer::importIfThen(const json::Object &ifThen, const Scope &
   // reader need not know the rule to know what the operation produces.
   Type resultType;
   if (otherwise) {
-    Expected<Value> built = buildArm(ifThenOp.getOtherwise(), *otherwise);
+    auto built = buildArm(ifThenOp.getOtherwise(), *otherwise);
     if (!built)
       return built.takeError();
     resultType = built->getType();
@@ -635,7 +634,7 @@ Expected<Value> Importer::importIfThen(const json::Object &ifThen, const Scope &
 
 Expected<Value> Importer::importExpression(const json::Object &expression, const Scope &scope,
                                            bool stringAllowed) {
-  Expected<Value> value = [&]() -> Expected<Value> {
+  auto value = [&]() -> Expected<Value> {
     if (const json::Object *selection = expression.getObject("selection"))
       return importSelection(*selection, scope);
     if (const json::Object *literal = expression.getObject("literal"))
@@ -667,7 +666,7 @@ Expected<Value> Importer::importExpression(const json::Object &expression, const
 //===----------------------------------------------------------------------===//
 
 Scope Importer::openRegion(Region &region, const Relation &input) {
-  ArrayRef<Type> types = input.physicalTypes();
+  auto types = input.physicalTypes();
   SmallVector<Location> locations(types.size(), loc_);
   Block *block = builder_.createBlock(&region, region.end(), types, locations);
   return Scope{block, input.emit};
@@ -683,7 +682,7 @@ Expected<Relation> Importer::applyEmit(Relation relation, const json::Object &re
   SmallVector<unsigned> chosen;
   if (mapping) {
     for (const json::Value &entry : *mapping) {
-      std::optional<int64_t> field = meldsql::readInteger(entry);
+      auto field = meldsql::readInteger(entry);
       if (!field || *field < 0 || static_cast<size_t>(*field) >= relation.size())
         return meldsql::fail("an emit mapping naming a field the relation does not have");
       chosen.push_back(relation.emit[*field]);
@@ -709,13 +708,13 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
   if (!namedTable)
     return meldsql::fail("a scan of something other than a named table");
 
-  Expected<SmallVector<std::string>> names = readStrings(*namedTable, "names", "a named table");
+  auto names = readStrings(*namedTable, "names", "a named table");
   if (!names)
     return names.takeError();
   if (names->empty())
     return meldsql::fail("a named table with no name");
 
-  Expected<const meldsql::Table &> table = catalog_.resolve(*names);
+  auto table = catalog_.resolve(*names);
   if (!table)
     return table.takeError();
 
@@ -723,8 +722,7 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
   if (!baseSchema)
     return meldsql::fail("a scan of '" + table->name() + "' that does not say what it reads");
 
-  Expected<SmallVector<std::string>> columnNames =
-      readStrings(*baseSchema, "names", "the schema of '" + table->name() + "'");
+  auto columnNames = readStrings(*baseSchema, "names", "the schema of '" + table->name() + "'");
   if (!columnNames)
     return columnNames.takeError();
 
@@ -740,7 +738,7 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
     const json::Object *object = type.getAsObject();
     if (!object)
       return meldsql::fail("the column '" + name + "' of '" + table->name() + "' has no type");
-    Expected<Type> imported = meldsql::importType(*object, builder_, table->domainOf(name));
+    auto imported = meldsql::importType(*object, builder_, table->domainOf(name));
     if (!imported)
       return joinErrors(meldsql::fail("the column '" + name + "' of '" + table->name() + "': "),
                         imported.takeError());
@@ -769,7 +767,7 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
     if (items) {
       for (const json::Value &entry : *items) {
         const json::Object *item = entry.getAsObject();
-        std::optional<unsigned> field = item ? meldsql::readFieldIndex(*item) : std::nullopt;
+        auto field = item ? meldsql::readFieldIndex(*item) : std::nullopt;
         if (!field || *field >= columnTypes.size())
           return meldsql::fail("a scan of '" + table->name() +
                                "' reading a column it did not declare");
@@ -790,10 +788,9 @@ Expected<Relation> Importer::importRead(const json::Object &read) {
   // The dialect's table name is the one the binding used, and not the one
   // the plan kept: a producer is free to drop the qualification it
   // resolved the name with, and Meld binds a table by the whole name.
-  SmallVector<Attribute> tableName =
-      map_to_vector(table->nameParts, [&](const std::string &part) -> Attribute {
-        return builder_.getStringAttr(part);
-      });
+  auto tableName = map_to_vector(table->nameParts, [&](const std::string &part) -> Attribute {
+    return builder_.getStringAttr(part);
+  });
 
   auto scanOp = builder_.create<NamedTableOp>(
       loc_, RelationType::get(builder_.getContext(), readTypes), builder_.getArrayAttr(tableName),
@@ -806,7 +803,7 @@ Expected<Relation> Importer::importFilter(const json::Object &filter) {
   if (!condition)
     return meldsql::fail("a filter with no condition");
 
-  Expected<Relation> input = importInput(filter, "filter");
+  auto input = importInput(filter, "filter");
   if (!input)
     return input.takeError();
 
@@ -815,7 +812,7 @@ Expected<Relation> Importer::importFilter(const json::Object &filter) {
   {
     OpBuilder::InsertionGuard guard(builder_);
     Scope scope = openRegion(filterOp.getCondition(), *input);
-    Expected<Value> kept = importExpression(*condition, scope);
+    auto kept = importExpression(*condition, scope);
     if (!kept)
       return kept.takeError();
     builder_.create<YieldOp>(loc_, *kept);
@@ -824,7 +821,7 @@ Expected<Relation> Importer::importFilter(const json::Object &filter) {
 }
 
 Expected<Relation> Importer::importProject(const json::Object &project) {
-  Expected<Relation> input = importInput(project, "project");
+  auto input = importInput(project, "project");
   if (!input)
     return input.takeError();
 
@@ -842,7 +839,7 @@ Expected<Relation> Importer::importProject(const json::Object &project) {
     const json::Array *mapping = emit->getArray("outputMapping");
     if (mapping) {
       for (const json::Value &entry : *mapping) {
-        std::optional<int64_t> field = meldsql::readInteger(entry);
+        auto field = meldsql::readInteger(entry);
         if (!field || *field < 0 || static_cast<size_t>(*field) >= input->size() + computed)
           return meldsql::fail("an emit mapping naming a field the project does not produce");
         chosen.push_back(*field);
@@ -888,14 +885,14 @@ Expected<Relation> Importer::importProject(const json::Object &project) {
         const json::Object *expression = entry.getAsObject();
         if (!expression)
           return meldsql::fail("a projected expression that is not an object");
-        Expected<Value> value = importExpression(*expression, scope);
+        auto value = importExpression(*expression, scope);
         if (!value)
           return value.takeError();
         produced.push_back(*value);
       }
     }
 
-    SmallVector<Value> row = map_to_vector(chosen, [&](unsigned field) { return produced[field]; });
+    auto row = map_to_vector(chosen, [&](unsigned field) { return produced[field]; });
     resultTypes = map_to_vector(row, [](Value value) { return value.getType(); });
     builder_.create<YieldOp>(loc_, row);
   }
@@ -905,7 +902,7 @@ Expected<Relation> Importer::importProject(const json::Object &project) {
 }
 
 Expected<Relation> Importer::importAggregate(const json::Object &aggregate) {
-  Expected<Relation> input = importInput(aggregate, "aggregate");
+  auto input = importInput(aggregate, "aggregate");
   if (!input)
     return input.takeError();
 
@@ -926,7 +923,7 @@ Expected<Relation> Importer::importAggregate(const json::Object &aggregate) {
 
     if (const json::Array *references = set->getArray("expressionReferences")) {
       for (const json::Value &entry : *references) {
-        std::optional<int64_t> reference = meldsql::readInteger(entry);
+        auto reference = meldsql::readInteger(entry);
         if (!reference || !groupingExpressions || *reference < 0 ||
             static_cast<size_t>(*reference) >= groupingExpressions->size())
           return meldsql::fail("a grouping set naming an expression the plan does not hold");
@@ -955,7 +952,7 @@ Expected<Relation> Importer::importAggregate(const json::Object &aggregate) {
     Scope scope = openRegion(aggregateOp.getKeys(), *input);
     SmallVector<Value> values;
     for (const json::Object *key : keys) {
-      Expected<Value> value = importExpression(*key, scope);
+      auto value = importExpression(*key, scope);
       if (!value)
         return value.takeError();
       values.push_back(*value);
@@ -986,21 +983,21 @@ Expected<Relation> Importer::importAggregate(const json::Object &aggregate) {
         const json::Object *outputType = measure->getObject("outputType");
         if (!outputType)
           return meldsql::fail("a measure of '" + callee.getValue() + "' with no result type");
-        Expected<Type> resultType = meldsql::importType(*outputType, builder_);
+        auto resultType = meldsql::importType(*outputType, builder_);
         if (!resultType)
           return resultType.takeError();
 
-        Expected<SmallVector<Value>> arguments = importArguments(*measure, scope);
+        auto arguments = importArguments(*measure, scope);
         if (!arguments)
           return arguments.takeError();
-        Expected<DictionaryAttr> options = importOptions(*measure);
+        auto options = importOptions(*measure);
         if (!options)
           return options.takeError();
 
         // Substrait's default invocation is ALL, and the dialect writes
         // which one it is because whether duplicates are counted changes
         // the answer.
-        std::optional<StringRef> invocation = measure->getString("invocation");
+        auto invocation = measure->getString("invocation");
         AggregateInvocation counts = invocation && *invocation == "AGGREGATION_INVOCATION_DISTINCT"
                                          ? AggregateInvocation::Distinct
                                          : AggregateInvocation::All;
@@ -1027,7 +1024,7 @@ Expected<Relation> Importer::importAggregate(const json::Object &aggregate) {
 }
 
 Expected<Relation> Importer::importSort(const json::Object &sort) {
-  Expected<Relation> input = importInput(sort, "sort");
+  auto input = importInput(sort, "sort");
   if (!input)
     return input.takeError();
 
@@ -1045,10 +1042,10 @@ Expected<Relation> Importer::importSort(const json::Object &sort) {
     if (!expression)
       return meldsql::fail("a sort key with nothing to order by");
 
-    std::optional<StringRef> direction = field->getString("direction");
+    auto direction = field->getString("direction");
     if (!direction)
       return meldsql::fail("a sort key that does not say which order it wants");
-    Expected<SortDirection> ordering = readSortDirection(*direction);
+    auto ordering = readSortDirection(*direction);
     if (!ordering)
       return ordering.takeError();
 
@@ -1065,7 +1062,7 @@ Expected<Relation> Importer::importSort(const json::Object &sort) {
     Scope scope = openRegion(sortOp.getKeys(), *input);
     SmallVector<Value> values;
     for (const json::Object *key : keys) {
-      Expected<Value> value = importExpression(*key, scope);
+      auto value = importExpression(*key, scope);
       if (!value)
         return value.takeError();
       values.push_back(*value);
@@ -1076,14 +1073,14 @@ Expected<Relation> Importer::importSort(const json::Object &sort) {
 }
 
 Expected<Relation> Importer::importFetch(const json::Object &fetch) {
-  Expected<Relation> input = importInput(fetch, "fetch");
+  auto input = importInput(fetch, "fetch");
   if (!input)
     return input.takeError();
 
-  Expected<int64_t> offset = readRowCount(fetch, "offset", 0);
+  auto offset = readRowCount(fetch, "offset", 0);
   if (!offset)
     return offset.takeError();
-  Expected<int64_t> count = readRowCount(fetch, "count", FetchOp::allRows);
+  auto count = readRowCount(fetch, "count", FetchOp::allRows);
   if (!count)
     return count.takeError();
   if (*offset < 0)
@@ -1103,10 +1100,10 @@ Expected<Relation> Importer::importPairing(const json::Object &rel, StringRef wh
   if (!left || !right)
     return meldsql::fail("a " + what + " of fewer than two relations");
 
-  Expected<Relation> leftInput = importRel(*left);
+  auto leftInput = importRel(*left);
   if (!leftInput)
     return leftInput.takeError();
-  Expected<Relation> rightInput = importRel(*right);
+  auto rightInput = importRel(*right);
   if (!rightInput)
     return rightInput.takeError();
 
@@ -1115,7 +1112,7 @@ Expected<Relation> Importer::importPairing(const json::Object &rel, StringRef wh
   // So the two emits laid end to end are the pairing's, the right's
   // shifted past however many fields the left's value really has —
   // which is not how many the plan counts, an emit being free to drop.
-  SmallVector<unsigned> emit = leftInput->emit;
+  auto emit = leftInput->emit;
   unsigned leftWidth = leftInput->physicalTypes().size();
   for (unsigned field : rightInput->emit)
     emit.push_back(leftWidth + field);
@@ -1125,7 +1122,7 @@ Expected<Relation> Importer::importPairing(const json::Object &rel, StringRef wh
 }
 
 Expected<Relation> Importer::importCross(const json::Object &cross) {
-  Expected<Relation> paired = importPairing(cross, "cross join");
+  auto paired = importPairing(cross, "cross join");
   if (!paired)
     return paired.takeError();
   return applyEmit(std::move(*paired), cross);
@@ -1135,7 +1132,7 @@ Expected<Relation> Importer::importJoin(const json::Object &join) {
   // An inner join is a pairing with a condition, and that is the only
   // join Meld has: an outer one answers with rows no pairing holds, so
   // it needs a relation of its own rather than a filter over this one.
-  std::optional<StringRef> type = join.getString("type");
+  auto type = join.getString("type");
   if (type != "JOIN_TYPE_INNER")
     return meldsql::fail("a join of type '" + Twine(type.value_or("none given")) +
                          "', and Meld has only the inner join");
@@ -1147,7 +1144,7 @@ Expected<Relation> Importer::importJoin(const json::Object &join) {
   if (!condition)
     return meldsql::fail("an inner join with no condition");
 
-  Expected<Relation> paired = importPairing(join, "join");
+  auto paired = importPairing(join, "join");
   if (!paired)
     return paired.takeError();
 
@@ -1160,7 +1157,7 @@ Expected<Relation> Importer::importJoin(const json::Object &join) {
   {
     OpBuilder::InsertionGuard guard(builder_);
     Scope scope = openRegion(filterOp.getCondition(), *paired);
-    Expected<Value> kept = importExpression(*condition, scope);
+    auto kept = importExpression(*condition, scope);
     if (!kept)
       return kept.takeError();
     builder_.create<YieldOp>(loc_, *kept);
@@ -1170,7 +1167,7 @@ Expected<Relation> Importer::importJoin(const json::Object &join) {
 
 Expected<Relation> Importer::importRel(const json::Object &rel) {
   if (const json::Object *read = rel.getObject("read")) {
-    Expected<Relation> scan = importRead(*read);
+    auto scan = importRead(*read);
     if (!scan)
       return scan.takeError();
     return applyEmit(std::move(*scan), *read);
@@ -1223,7 +1220,7 @@ Expected<Relation> Importer::realize(Relation relation) {
 //===----------------------------------------------------------------------===//
 
 Error Importer::importRoot(const json::Object &root) {
-  Expected<SmallVector<std::string>> names = readStrings(root, "names", "a root");
+  auto names = readStrings(root, "names", "a root");
   if (!names)
     return names.takeError();
 
@@ -1238,11 +1235,11 @@ Error Importer::importRoot(const json::Object &root) {
   OpBuilder::InsertionGuard guard(builder_);
   builder_.createBlock(&rootOp.getBody());
 
-  Expected<Relation> relation = importRel(*input);
+  auto relation = importRel(*input);
   if (!relation)
     return relation.takeError();
 
-  Expected<Relation> realized = realize(*relation);
+  auto realized = realize(*relation);
   if (!realized)
     return realized.takeError();
 
@@ -1301,7 +1298,7 @@ Expected<OwningOpRef<ModuleOp>> Importer::import(const json::Object &plan) {
 
 Expected<OwningOpRef<ModuleOp>>
 meldsql::importSubstrait(StringRef json, const meldsql::Catalog &catalog, MLIRContext &context) {
-  Expected<llvm::json::Value> parsed = llvm::json::parse(json);
+  auto parsed = llvm::json::parse(json);
   if (!parsed)
     return joinErrors(fail("the planner's answer is not JSON: "), parsed.takeError());
 

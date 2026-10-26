@@ -127,7 +127,7 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
   // fell into it: a count of no rows is zero and a total of none is NULL,
   // which is still an answer and still a row.
   if (keyColumns == 0) {
-    for (const std::shared_ptr<arrow::RecordBatch> &partial : partials)
+    for (const auto &partial : partials)
       groups.partialGroupRows.emplace_back(partial->num_rows(), 0);
     return groups;
   }
@@ -135,7 +135,7 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
   SmallVector<KeyCodec> codecs;
   for (unsigned column = 0; column < keyColumns; ++column) {
     const arrow::Field &field = *schema.field(column);
-    std::optional<KeyCodec> codec = keyCodecOf(*field.type());
+    auto codec = keyCodecOf(*field.type());
     if (!codec)
       return arrow::Status::NotImplemented("no combining for a group key of type ",
                                            field.type()->ToString());
@@ -152,7 +152,7 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
   //               the group buffers, it's too slow for high-cardinality.
   unsigned maskWords = (keyColumns + 63) / 64;
   std::map<GroupKey, int64_t> byKey;
-  for (const std::shared_ptr<arrow::RecordBatch> &partial : partials) {
+  for (const auto &partial : partials) {
     std::vector<int64_t> rows(partial->num_rows());
     for (int64_t row = 0; row < partial->num_rows(); ++row) {
       GroupKey key(keyColumns + maskWords);
@@ -180,7 +180,7 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
     answerOf[met] = next;
     groups.keys[next++] = key;
   }
-  for (std::vector<int64_t> &rows : groups.partialGroupRows)
+  for (auto &rows : groups.partialGroupRows)
     for (int64_t &group : rows)
       group = answerOf[group];
 

@@ -27,7 +27,7 @@ namespace {
 /// plan should not be using, and which is read as the stricter of the two
 /// so that a plan saying nothing does not quietly gain a NULL.
 bool isNullable(const json::Object &parameters) {
-  std::optional<StringRef> nullability = parameters.getString("nullability");
+  auto nullability = parameters.getString("nullability");
   return nullability && *nullability == "NULLABILITY_NULLABLE";
 }
 
@@ -80,11 +80,11 @@ Expected<APInt> decodeDecimal(StringRef encoded) {
 /// writes a decimal literal only where it is about to be cast to one the
 /// dialect does have.
 Expected<double> decimalValue(const json::Object &decimal) {
-  std::optional<StringRef> encoded = decimal.getString("value");
+  auto encoded = decimal.getString("value");
   if (!encoded)
     return meldsql::fail("a decimal literal has no value");
 
-  Expected<APInt> unscaled = decodeDecimal(*encoded);
+  auto unscaled = decodeDecimal(*encoded);
   if (!unscaled)
     return unscaled.takeError();
 
@@ -98,7 +98,7 @@ Expected<double> decimalValue(const json::Object &decimal) {
 /// Substrait's `date` literal, which is the count of days from 1970-01-01
 /// that the dialect's attribute holds too.
 Expected<TypedAttr> dateOfDays(const json::Value &value, Builder &builder) {
-  std::optional<int64_t> days = meldsql::readInteger(value);
+  auto days = meldsql::readInteger(value);
   if (!days)
     return meldsql::fail("a date literal is not a count of days");
   if (*days < std::numeric_limits<int32_t>::min() || *days > std::numeric_limits<int32_t>::max())
@@ -110,10 +110,10 @@ Expected<TypedAttr> dateOfDays(const json::Value &value, Builder &builder) {
 /// A date a planner wrote as text and cast into place, which is how
 /// `DATE '1994-01-01'` reaches a plan.
 Expected<TypedAttr> dateOfText(const json::Value &value, Builder &builder) {
-  std::optional<StringRef> text = value.getAsString();
+  auto text = value.getAsString();
   if (!text)
     return meldsql::fail("a string literal is not a string");
-  std::optional<int32_t> days = meld::daysFromIsoDate(*text);
+  auto days = meld::daysFromIsoDate(*text);
   if (!days)
     return meldsql::fail("'" + *text +
                          "' is cast to a date, and is not a date of the form YYYY-MM-DD");
@@ -124,7 +124,7 @@ Expected<TypedAttr> dateOfText(const json::Value &value, Builder &builder) {
 /// strings it is one of is settled by what it is compared against, and
 /// that is not here.
 Expected<TypedAttr> stringConstant(const json::Value &value, Builder &builder) {
-  std::optional<StringRef> text = value.getAsString();
+  auto text = value.getAsString();
   if (!text)
     return meldsql::fail("a string literal is not a string");
   return cast<TypedAttr>(meld::StringConstantAttr::get(builder.getContext(), *text));
@@ -169,7 +169,7 @@ std::optional<unsigned> meldsql::readFieldIndex(const json::Object &structField)
   const json::Value *field = structField.get("field");
   if (!field)
     return 0;
-  std::optional<int64_t> index = readInteger(*field);
+  auto index = readInteger(*field);
   if (!index || *index < 0)
     return std::nullopt;
   return static_cast<unsigned>(*index);
@@ -181,7 +181,7 @@ std::optional<unsigned> meldsql::readFieldIndex(const json::Object &structField)
 
 Expected<Type> meldsql::importType(const json::Object &type, Builder &builder,
                                    StringRef codeDomain) {
-  Expected<StringRef> kind = soleKey(type, "a type");
+  auto kind = soleKey(type, "a type");
   if (!kind)
     return kind.takeError();
 
@@ -212,7 +212,7 @@ Expected<Type> meldsql::importType(const json::Object &type, Builder &builder,
     valueType = meld::TimestampType::get(builder.getContext(), meld::TimeUnit::Microsecond);
   else if (*kind == "precisionTimestamp") {
     int64_t precision = parameters->getInteger("precision").value_or(0);
-    std::optional<meld::TimeUnit> unit = timeUnitOf(precision);
+    auto unit = timeUnitOf(precision);
     if (!unit)
       return fail("a timestamp of " + Twine(precision) +
                   " fractional digits is not one of the resolutions Meld has");
@@ -283,20 +283,20 @@ Expected<std::pair<StringRef, const json::Value *>> literalArm(const json::Objec
 } // namespace
 
 Expected<TypedAttr> meldsql::importLiteral(const json::Object &literal, Builder &builder) {
-  Expected<std::pair<StringRef, const json::Value *>> arm = literalArm(literal);
+  auto arm = literalArm(literal);
   if (!arm)
     return arm.takeError();
   auto [kind, value] = *arm;
 
   auto integerOf = [&](unsigned width) -> Expected<TypedAttr> {
-    std::optional<int64_t> number = readInteger(*value);
+    auto number = readInteger(*value);
     if (!number)
       return fail("the literal '" + kind + "' is not an integer");
     return cast<TypedAttr>(builder.getIntegerAttr(builder.getIntegerType(width), *number));
   };
 
   if (kind == "boolean") {
-    std::optional<bool> boolean = value->getAsBoolean();
+    auto boolean = value->getAsBoolean();
     if (!boolean)
       return fail("a boolean literal is not a boolean");
     return cast<TypedAttr>(builder.getBoolAttr(*boolean));
@@ -310,7 +310,7 @@ Expected<TypedAttr> meldsql::importLiteral(const json::Object &literal, Builder 
   if (kind == "i64")
     return integerOf(64);
   if (kind == "fp32" || kind == "fp64") {
-    Expected<double> number = floatValue(*value, "the literal '" + kind + "'");
+    auto number = floatValue(*value, "the literal '" + kind + "'");
     if (!number)
       return number.takeError();
     if (kind == "fp32")
@@ -332,7 +332,7 @@ Expected<TypedAttr> meldsql::importLiteral(const json::Object &literal, Builder 
 
 Expected<TypedAttr> meldsql::importLiteralAs(const json::Object &literal, Type target,
                                              Builder &builder) {
-  Expected<std::pair<StringRef, const json::Value *>> arm = literalArm(literal);
+  auto arm = literalArm(literal);
   if (!arm)
     return arm.takeError();
   auto [kind, value] = *arm;
@@ -342,7 +342,7 @@ Expected<TypedAttr> meldsql::importLiteralAs(const json::Object &literal, Type t
   if (auto floatType = dyn_cast<FloatType>(valueType)) {
     double number = 0.0;
     if (kind == "fp32" || kind == "fp64") {
-      Expected<double> read = floatValue(*value, "the literal '" + kind + "'");
+      auto read = floatValue(*value, "the literal '" + kind + "'");
       if (!read)
         return read.takeError();
       number = *read;
@@ -350,12 +350,12 @@ Expected<TypedAttr> meldsql::importLiteralAs(const json::Object &literal, Type t
       const json::Object *decimal = value->getAsObject();
       if (!decimal)
         return fail("a decimal literal is not an object");
-      Expected<double> read = decimalValue(*decimal);
+      auto read = decimalValue(*decimal);
       if (!read)
         return read.takeError();
       number = *read;
     } else if (kind.starts_with("i") && kind != "intervalYear" && kind != "intervalDay") {
-      std::optional<int64_t> integer = readInteger(*value);
+      auto integer = readInteger(*value);
       if (!integer)
         return TypedAttr();
       number = static_cast<double>(*integer);
@@ -372,14 +372,14 @@ Expected<TypedAttr> meldsql::importLiteralAs(const json::Object &literal, Type t
     if (kind == "boolean") {
       if (integerType.getWidth() != 1)
         return TypedAttr();
-      std::optional<bool> boolean = value->getAsBoolean();
+      auto boolean = value->getAsBoolean();
       if (!boolean)
         return fail("a boolean literal is not a boolean");
       return cast<TypedAttr>(builder.getBoolAttr(*boolean));
     }
     if (kind != "i8" && kind != "i16" && kind != "i32" && kind != "i64")
       return TypedAttr();
-    std::optional<int64_t> integer = readInteger(*value);
+    auto integer = readInteger(*value);
     if (!integer)
       return TypedAttr();
     // A conversion that does not fit is a narrowing cast, whose failure

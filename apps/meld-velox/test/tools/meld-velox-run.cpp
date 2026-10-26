@@ -138,7 +138,7 @@ std::vector<std::string> headerOf(const std::string &path) {
 /// does; otherwise they are the plan's by place, as a host's are.
 arrow::Result<std::shared_ptr<arrow::Table>> readCsv(const std::string &path,
                                                      const std::shared_ptr<arrow::Schema> &schema) {
-  std::vector<std::string> header = headerOf(path);
+  auto header = headerOf(path);
   bool byName =
       std::all_of(schema->fields().begin(), schema->fields().end(),
                   [&](const std::shared_ptr<arrow::Field> &field) {
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
     return library.failWith(error);
   if (arguments.repeat > 1)
     std::cerr << "check: " << millisecondsSince(started) << " ms\n";
-  arrow::Result<std::shared_ptr<arrow::Schema>> answers = arrow::ImportSchema(&checkedSchema);
+  auto answers = arrow::ImportSchema(&checkedSchema);
   if (!answers.ok())
     return failWith("cannot read what the plan answers: " + answers.status().ToString());
   if (arguments.checkOnly) {
@@ -220,15 +220,15 @@ int main(int argc, char **argv) {
   ArrowSchema planSchema;
   if (library.inputSchema(plan.data(), plan.size(), &planSchema, &error))
     return library.failWith(error);
-  arrow::Result<std::shared_ptr<arrow::Schema>> reads = arrow::ImportSchema(&planSchema);
+  auto reads = arrow::ImportSchema(&planSchema);
   if (!reads.ok())
     return failWith("cannot read what the plan reads: " + reads.status().ToString());
 
-  arrow::Result<std::shared_ptr<arrow::Table>> table = readCsv(arguments.table, *reads);
+  auto table = readCsv(arguments.table, *reads);
   if (!table.ok())
     return failWith("cannot read " + arguments.table + ": " + table.status().ToString());
 
-  std::shared_ptr<arrow::Schema> sentSchema = (*table)->schema();
+  auto sentSchema = (*table)->schema();
   if (arguments.renameColumns) {
     std::vector<std::string> names;
     for (int field = 0; field < sentSchema->num_fields(); ++field)
@@ -265,8 +265,7 @@ int main(int argc, char **argv) {
     if (arguments.repeat > 1)
       std::cerr << "run " << call << ": " << millisecondsSince(started) << " ms\n";
 
-    arrow::Result<std::shared_ptr<arrow::RecordBatch>> imported =
-        arrow::ImportRecordBatch(&answer, &answerSchema);
+    auto imported = arrow::ImportRecordBatch(&answer, &answerSchema);
     if (!imported.ok())
       return failWith("cannot read the answer: " + imported.status().ToString());
     answered = *imported;

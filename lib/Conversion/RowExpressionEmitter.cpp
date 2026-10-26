@@ -186,7 +186,7 @@ FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
 /// A string constant is a code of the domain it is compared against, so it
 /// counts as one of that domain's own.
 static LogicalResult checkDictStringCall(CallOp callOp, StringRef name) {
-  SmallVector<Type> argumentTypes = llvm::map_to_vector(
+  auto argumentTypes = llvm::map_to_vector(
       callOp.getArguments(), [](Value argument) { return valueTypeOf(argument.getType()); });
   Type resultType = valueTypeOf(callOp.getResult().getType());
 
@@ -216,9 +216,9 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
   // against. The name says what to compute; the operand types already say
   // what to compute it on, so the signature is not read back.
   StringRef key = functionOp.getName();
-  SmallVector<FieldValue> arguments = llvm::map_to_vector(
-      callOp.getArguments(), [&](Value operand) { return bindings_.lookup(operand); });
-  SmallVector<Value> operands =
+  auto arguments = llvm::map_to_vector(callOp.getArguments(),
+                                       [&](Value operand) { return bindings_.lookup(operand); });
+  auto operands =
       llvm::map_to_vector(arguments, [](const FieldValue &value) { return value.payload; });
   Call call{callOp,
             key.take_front(key.find(':')),
@@ -296,13 +296,13 @@ SmallVector<Value> RowExpressionEmitter::packIfThenResult(IfThenOp ifThenOp, Fie
 
 FailureOr<SmallVector<Value>> RowExpressionEmitter::emitClause(IfThenOp ifThenOp, unsigned clause) {
   if (clause == ifThenOp.getNumClauses()) {
-    FailureOr<FieldValue> otherwise = emitScalarRegion(ifThenOp.getOtherwise(), {});
+    auto otherwise = emitScalarRegion(ifThenOp.getOtherwise(), {});
     if (failed(otherwise))
       return failure();
     return packIfThenResult(ifThenOp, *otherwise);
   }
 
-  FailureOr<FieldValue> condition = emitScalarRegion(ifThenOp.getCondition(clause), {});
+  auto condition = emitScalarRegion(ifThenOp.getCondition(clause), {});
   if (failed(condition))
     return failure();
 
@@ -314,13 +314,13 @@ FailureOr<SmallVector<Value>> RowExpressionEmitter::emitClause(IfThenOp ifThenOp
     OpBuilder::InsertionGuard guard(builder_);
 
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    FailureOr<FieldValue> taken = emitScalarRegion(ifThenOp.getValue(clause), {});
+    auto taken = emitScalarRegion(ifThenOp.getValue(clause), {});
     if (failed(taken))
       return failure();
     builder_.create<scf::YieldOp>(loc_, packIfThenResult(ifThenOp, *taken));
 
     builder_.setInsertionPointToStart(ifOp.elseBlock());
-    FailureOr<SmallVector<Value>> rest = emitClause(ifThenOp, clause + 1);
+    auto rest = emitClause(ifThenOp, clause + 1);
     if (failed(rest))
       return failure();
     builder_.create<scf::YieldOp>(loc_, *rest);
@@ -331,7 +331,7 @@ FailureOr<SmallVector<Value>> RowExpressionEmitter::emitClause(IfThenOp ifThenOp
 // The arms are regions so that only the ones reached are evaluated, which is
 // what nesting them in `scf.if` keeps.
 FailureOr<FieldValue> RowExpressionEmitter::emitIfThen(IfThenOp ifThenOp) {
-  FailureOr<SmallVector<Value>> packed = emitClause(ifThenOp, 0);
+  auto packed = emitClause(ifThenOp, 0);
   if (failed(packed))
     return failure();
   bool resultNullable = isa<NullableType>(ifThenOp.getResult().getType());
@@ -394,7 +394,7 @@ FailureOr<SmallVector<FieldValue>> RowExpressionEmitter::emitRegion(Region &regi
       return llvm::map_to_vector(yieldOp.getValues(),
                                  [&](Value yielded) { return lookup(yielded); });
 
-    FailureOr<FieldValue> value = emitOp(&op);
+    auto value = emitOp(&op);
     if (failed(value))
       return failure();
     bind(op.getResult(0), *value);
@@ -404,7 +404,7 @@ FailureOr<SmallVector<FieldValue>> RowExpressionEmitter::emitRegion(Region &regi
 
 FailureOr<FieldValue> RowExpressionEmitter::emitScalarRegion(Region &region,
                                                              ArrayRef<FieldValue> inputs) {
-  FailureOr<SmallVector<FieldValue>> values = emitRegion(region, inputs);
+  auto values = emitRegion(region, inputs);
   if (failed(values))
     return failure();
   // Checked in release too: the verifier settles this, so a violation is a
