@@ -41,6 +41,7 @@ SmallVector<StringRef> resultNames(Operation *codec) {
   return TypeSwitch<Operation *, SmallVector<StringRef>>(codec)
       .Case([](BitpackOp) { return SmallVector<StringRef>{"chunk_min", "chunk_bits", "packed"}; })
       .Case([](ForOp) { return SmallVector<StringRef>{"references", "deltas"}; })
+      .Case([](ZigzagOp) { return SmallVector<StringRef>{"zigzag"}; })
       .Case([](RawOp) { return SmallVector<StringRef>{"data"}; })
       .Default([](Operation *) { return SmallVector<StringRef>{}; });
 }
@@ -132,7 +133,7 @@ private:
 
 LogicalResult DecoderBuilder::checkDecodable() {
   for (Operation &op : scheme.getBody().front().without_terminator()) {
-    if (!isa<BitpackOp, ForOp, RawOp>(op))
+    if (!isa<BitpackOp, ForOp, ZigzagOp, RawOp>(op))
       return op.emitOpError("has no decoder yet");
     codecs.push_back(&op);
   }
@@ -237,6 +238,15 @@ Value DecoderBuilder::decode(Value input, Value position) {
         Value delta = decode(forOp.getDeltas(), position);
         return builder.create<arith::AddIOp>(loc, delta,
                                              channels[forOp.getReferences()].chunkValue);
+      })
+      .Case([&](ZigzagOp zigzag) {
+        // (z >>u 1) ^ -(z & 1)
+        Value code = decode(zigzag.getZigzag(), position);
+        Value one = constant(element, 1);
+        Value half = builder.create<arith::ShRUIOp>(loc, code, one);
+        Value sign = builder.create<arith::SubIOp>(loc, constant(element, 0),
+                                                   builder.create<arith::AndIOp>(loc, code, one));
+        return builder.create<arith::XOrIOp>(loc, half, sign);
       })
       .Case([&](RawOp raw) { return load(element, channels[raw.getData()].chunkValue, position); });
 }

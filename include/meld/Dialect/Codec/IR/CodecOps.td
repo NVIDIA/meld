@@ -99,6 +99,16 @@ def Codec_ForOp : Codec_CodecOp<"for"> {
   let results = (outs Codec_PerChunkType:$references, Codec_StridedType:$deltas);
 }
 
+def Codec_ZigzagOp : Codec_CodecOp<"zigzag"> {
+  let summary = "zigzag encoding of signed values";
+  let description = [{
+    Maps 0, -1, 1, -2, ... to 0, 1, 2, 3, ...; row `i` is the inverse of row
+    `i` of `zigzag`.
+  }];
+
+  let results = (outs Codec_StridedType:$zigzag);
+}
+
 def Codec_RawOp : Codec_CodecOp<"raw"> {
   let summary = "unencoded values";
   let description = [{

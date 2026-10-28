@@ -43,3 +43,12 @@ codec.scheme @deltas : i64 chunk 1024 {
   %references, %deltas = codec.for %column node 0 : !codec.strided<i64>
   codec.channels %references, %deltas : !codec.per_chunk<i64>, !codec.strided<i64>
 }
+
+// CHECK-LABEL: codec.scheme @codes : i64 chunk 1024 {
+// CHECK:         %[[CODES:.*]] = codec.zigzag %{{.*}} node 0 : !codec.strided<i64>
+// CHECK-NEXT:    codec.channels %[[CODES]] : !codec.strided<i64>
+codec.scheme @codes : i64 chunk 1024 {
+^bb0(%column: !codec.strided<i64>):
+  %codes = codec.zigzag %column node 0 : !codec.strided<i64>
+  codec.channels %codes : !codec.strided<i64>
+}

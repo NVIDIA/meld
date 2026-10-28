@@ -82,3 +82,32 @@ codec.scheme @deltas : i64 chunk 1024 {
   %references, %deltas = codec.for %column node 0 : !codec.strided<i64>
   codec.channels %references, %deltas : !codec.per_chunk<i64>, !codec.strided<i64>
 }
+
+// Unzigzagged between the bit-packing and the reference.
+// CHECK-LABEL: func.func @meld_decode_quantity(
+// CHECK:         scf.for
+// CHECK:           llvm.intr.fshr
+// CHECK:           arith.andi
+// CHECK:           arith.addi
+// CHECK:           arith.shrui
+// CHECK:           arith.xori
+// CHECK:           arith.addi
+// CHECK:           llvm.store
+codec.scheme @quantity : i32 chunk 1024 {
+^bb0(%column: !codec.strided<i32>):
+  %references, %deltas = codec.for %column node 0 : !codec.strided<i32>
+  %zigzag = codec.zigzag %deltas node 1 : !codec.strided<i32>
+  %min, %bits, %packed = codec.bitpack %zigzag node 2 : !codec.strided<i32>
+  codec.channels %references, %min, %bits, %packed
+      : !codec.per_chunk<i32>, !codec.per_chunk<i32>, !codec.per_chunk<i8>, !codec.words
+}
+
+// CHECK-LABEL: func.func @meld_decode_codes(
+// CHECK-SAME:    %[[CODES:[a-z0-9]+]]: !llvm.ptr {codec.field = "zigzag", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
+// CHECK:         %[[START:.*]] = arith.muli
+// CHECK:         llvm.getelementptr inbounds %[[CODES]][%[[START]]]
+codec.scheme @codes : i64 chunk 1024 {
+^bb0(%column: !codec.strided<i64>):
+  %codes = codec.zigzag %column node 0 : !codec.strided<i64>
+  codec.channels %codes : !codec.strided<i64>
+}

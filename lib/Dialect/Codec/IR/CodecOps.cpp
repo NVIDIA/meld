@@ -65,6 +65,15 @@ LogicalResult ForOp::inferReturnTypes(MLIRContext *context, std::optional<Locati
   return success();
 }
 
+LogicalResult ZigzagOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
+                                         Adaptor adaptor, SmallVectorImpl<Type> &results) {
+  Type element = streamElementType(adaptor.getInput(), location);
+  if (!element)
+    return failure();
+  results.push_back(StridedType::get(context, element));
+  return success();
+}
+
 LogicalResult RawOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
                                       Adaptor adaptor, SmallVectorImpl<Type> &results) {
   Type element = streamElementType(adaptor.getInput(), location);

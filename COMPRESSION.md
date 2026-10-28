@@ -23,7 +23,9 @@ calls, with everything else in Sirius unchanged, so the two can be compared on t
 Where this document has a choice to make, it makes the one that keeps that comparison direct. What
 follows from the comparison is left to its results.
 
-**Status.** Nothing here is built yet. The syntax below is illustrative, not a specification.
+**Status.** Step 1 of Phase 1 (§10.1) is built: the `codec` dialect for bitpack, FOR, zigzag and
+raw, `MeldDecoderCompiler`, and Simpatico's backend switch. The rest is not, and its syntax is
+illustrative, not a specification; §3.2 shows what is built beside it.
 
 ---
 
@@ -123,13 +125,31 @@ codec.scheme @orderkey : i64 chunk 1024 {
 }
 ```
 
-- `!codec.strided<T>` is a value per row, at a fixed stride; `!codec.per_chunk<T>` a value per chunk;
-  `!codec.words` packed 32-bit words with an offset per chunk.
+- `!codec.strided<T>` is a value per row, at a fixed stride; `!codec.per_chunk<T>` a value per
+  chunk; `!codec.words` packed 32-bit words with an offset per chunk.
 - Each codec op's results are its outputs. A result that is not consumed by another codec is a
   channel, and `codec.channels` names it.
 - The chunk size is part of the scheme, so it is a compile-time constant of every unit that reads
   the column.
 - RLE has two per-row results, `values` and `runs`, each of which may be compressed further.
+
+As built, for the closed forms, a codec op carries its node number, which is Simpatico's, and its
+result types follow from its input's; a channel's name is its codec's name for that result, so
+`codec.channels` lists values only:
+
+```mlir
+codec.scheme @quantity : i32 chunk 1024 {
+^bb0(%column: !codec.strided<i32>):
+  %references, %deltas = codec.for %column node 0 : !codec.strided<i32>
+  %zigzag = codec.zigzag %deltas node 1 : !codec.strided<i32>
+  %min, %bits, %packed = codec.bitpack %zigzag node 2 : !codec.strided<i32>
+  codec.channels %references, %min, %bits, %packed
+      : !codec.per_chunk<i32>, !codec.per_chunk<i32>, !codec.per_chunk<i8>, !codec.words
+}
+```
+
+`codec.raw` has one result, `!codec.compact<T>`: values read at an offset per chunk, which is a
+parameter of its own, as the words' offsets are.
 
 ### 3.3 Decoding inside a unit
 
@@ -305,14 +325,16 @@ any difference between the two backends down to the kernels themselves.
 
 ### 9.2 What Meld provides
 
-A library, `MeldDecoderCompiler`, that depends on MLIR and LLVM and on nothing else of Meld: not Arrow, not the
-execution runtime. This interface is a first draft, and refining it against what Sirius actually
-needs is part of the point. In outline:
+A library, `MeldDecoderCompiler`, that depends on MLIR and LLVM and on nothing else of Meld: not
+Arrow, not the execution runtime. Configuring Meld with `MELD_CODEC_ONLY` builds that library
+alone, which is how Simpatico builds it, from Meld's sources, as part of its own build. This
+interface is a first draft, and refining it against what Sirius actually needs is part of the
+point. As built (`include/meld/Codec/DecoderCompiler.h`):
 
 ```cpp
 namespace meld::codec {
 struct KernelImage {
-  std::string ptx;                    // loaded by the driver, as Simpatico's cubins are
+  std::string ptx;                    // linked by the driver into a cubin
   std::string entry;
   std::vector<KernelParameter> params; // in launch order: channels by (node, field), output,
                                        // row count, then the shape's trailing parameters
@@ -320,10 +342,22 @@ struct KernelImage {
   int sharedBytes;
   int chunksPerBlock;
 };
-KernelImage compileDecoder(std::string_view scheme, ElementType, DecodeShape, int smArch);
-KernelImage compileEncoder(std::string_view scheme, ElementType, int smArch);
+std::optional<KernelImage> compileDecoder(std::string_view scheme, DecodeShape, int smArch,
+                                          std::string *diagnostics = nullptr);
+std::optional<KernelImage> describeDecoder(std::string_view scheme, DecodeShape,
+                                           std::string *diagnostics = nullptr);
+std::string_view compilerIdentity();
 }
 ```
+
+- The element type is the scheme's, so it is not a parameter of its own. A scheme Meld cannot
+  decode, or that does not parse, gives nothing, and says why in `diagnostics`.
+- `describeDecoder` is everything but the PTX, without compiling: what an engine that keeps
+  kernels of its own needs to launch one it already has.
+- `compilerIdentity` names what Meld's code depends on: its version, a SHA-256 of the sources that
+  generate decoders, and its LLVM.
+- `DecodeShape` is a struct of the two choices below, of which only the plain one, every row
+  stored, is compiled so far. `compileEncoder` is not built yet.
 
 - `scheme` is the text of a `codec.scheme`. A small adapter on Simpatico's side builds it from a
   `FusedTree`, keeping the reference's node numbering so channel names line up.
@@ -344,9 +378,11 @@ KernelImage compileEncoder(std::string_view scheme, ElementType, int smArch);
 - **No Arrow boundary.** Simpatico allocates every buffer, through RMM; a Meld kernel only reads
   and writes device pointers it is handed.
 - **Targets.** GPU only. The CPU versions of §4 wait for decoding inside units.
-- **Caching.** Meld's output is cached in Simpatico's caches, under an identity of its own (the
-  scheme's text, element type, shape, target architecture and Meld's version), so Sirius's cache
-  directory and its pruning go on working.
+- **Caching.** Meld's output is cached in Simpatico's caches, under an identity of its own, so
+  Sirius's cache directory and its pruning go on working: the request is the scheme's text (which
+  holds the element type), the entry (which follows from the shape) and the target architecture;
+  the environment is `compilerIdentity()` and the driver's version, since the driver's linker makes
+  the cubin. A kernel found on disk is launched without compiling, from `describeDecoder`.
 
 ### 9.4 Selecting a backend, and measuring
 
@@ -374,6 +410,12 @@ The comparison records:
    - **Do:** `MeldDecoderCompiler`, the `codec` dialect, full decoding of bitpack, FOR, zigzag and
      raw; the adapter and the backend switch in Simpatico.
    - **Exit:** columns of those schemes decode bit-identically under `shadow`.
+   - **Done.** Simpatico's suite passes under `meld` and under `shadow` (but for two tests that do
+     not depend on the backend: one fails the same way under `nvrtc`, the other forbids the
+     synchronization `shadow` needs).
+     `test_meld_decode` decodes every closed-form tree of up to two transforms, in all five
+     widths, over full-range and extreme values as well as small ones, with both compilers, bit
+     for bit. A Meld compile takes about 10 ms and the driver's link of its PTX under 2 ms.
 2. **Scan and expand.**
    - **Do:** the GPU tile primitives (§4), delta, RLE and materialization (§3.4).
    - **Exit:** every scheme in `plans/tpch_sf1000/` decodes bit-identically, including RLE whose
