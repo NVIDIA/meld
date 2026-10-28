@@ -6,6 +6,9 @@ represents them in an MLIR dialect, and runs them on NVIDIA GPUs and on x86-64 /
 [CUDF-JIT-DISAGGREGATION.md](./CUDF-JIT-DISAGGREGATION.md) defines the `meld` dialect and how its
 plans run on cuDF; [CUDF-DIALECT-PLAN.md](./CUDF-DIALECT-PLAN.md) tracks the order of that work.
 
+[COMPRESSION.md](./COMPRESSION.md) plans decoding compressed columns inside Meld's units, and
+compiling their encoders.
+
 [DESIGN.md](./DESIGN.md) is more of a broad vision document than a concrete plan, at least for now.
 Could use some editing / trimming.
 
