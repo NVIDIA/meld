@@ -49,3 +49,36 @@ codec.scheme @decimal : i128 chunk 1024 {
   %min, %bits, %packed = codec.bitpack %column node 0 : !codec.strided<i128>
   codec.channels %min, %bits, %packed : !codec.per_chunk<i128>, !codec.per_chunk<i8>, !codec.words
 }
+
+// Per-chunk values are loaded once, before the loop.
+// CHECK-LABEL: func.func @meld_decode_offset(
+// CHECK-SAME:    %[[REFS:[a-z0-9]+]]: !llvm.ptr {codec.field = "references", codec.node = 0 : i32, llvm.noalias, llvm.readonly},
+// CHECK-SAME:    %[[MIN:[a-z0-9]+]]: !llvm.ptr {codec.field = "chunk_min", codec.node = 1 : i32, llvm.noalias, llvm.readonly},
+// CHECK:         %[[CHUNK:.*]] = nvvm.read.ptx.sreg.ctaid.x : i32
+// CHECK:         scf.if
+// CHECK:           llvm.getelementptr inbounds %[[REFS]][%[[CHUNK]]]
+// CHECK:           llvm.getelementptr inbounds %[[MIN]][%[[CHUNK]]]
+// CHECK:           scf.for
+// CHECK:             llvm.intr.fshr
+// CHECK:             arith.addi
+// CHECK:             arith.addi
+// CHECK:             llvm.store
+codec.scheme @offset : i64 chunk 1024 {
+^bb0(%column: !codec.strided<i64>):
+  %references, %deltas = codec.for %column node 0 : !codec.strided<i64>
+  %min, %bits, %packed = codec.bitpack %deltas node 1 : !codec.strided<i64>
+  codec.channels %references, %min, %bits, %packed
+      : !codec.per_chunk<i64>, !codec.per_chunk<i64>, !codec.per_chunk<i8>, !codec.words
+}
+
+// A strided channel is read at the row.
+// CHECK-LABEL: func.func @meld_decode_deltas(
+// CHECK-SAME:    %{{[a-z0-9]+}}: !llvm.ptr {codec.field = "references", codec.node = 0 : i32, llvm.noalias, llvm.readonly},
+// CHECK-SAME:    %[[DELTAS:[a-z0-9]+]]: !llvm.ptr {codec.field = "deltas", codec.node = 0 : i32, llvm.noalias, llvm.readonly},
+// CHECK:         %[[START:.*]] = arith.muli
+// CHECK:         llvm.getelementptr inbounds %[[DELTAS]][%[[START]]]
+codec.scheme @deltas : i64 chunk 1024 {
+^bb0(%column: !codec.strided<i64>):
+  %references, %deltas = codec.for %column node 0 : !codec.strided<i64>
+  codec.channels %references, %deltas : !codec.per_chunk<i64>, !codec.strided<i64>
+}

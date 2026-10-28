@@ -90,6 +90,15 @@ def Codec_BitpackOp : Codec_CodecOp<"bitpack"> {
     Codec_WordsType:$packed);
 }
 
+def Codec_ForOp : Codec_CodecOp<"for"> {
+  let summary = "frame of reference";
+  let description = [{
+    Row `i` of chunk `c` is `references[c]` plus row `i` of `deltas`.
+  }];
+
+  let results = (outs Codec_PerChunkType:$references, Codec_StridedType:$deltas);
+}
+
 def Codec_RawOp : Codec_CodecOp<"raw"> {
   let summary = "unencoded values";
   let description = [{

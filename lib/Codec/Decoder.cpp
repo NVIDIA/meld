@@ -40,6 +40,7 @@ namespace {
 SmallVector<StringRef> resultNames(Operation *codec) {
   return TypeSwitch<Operation *, SmallVector<StringRef>>(codec)
       .Case([](BitpackOp) { return SmallVector<StringRef>{"chunk_min", "chunk_bits", "packed"}; })
+      .Case([](ForOp) { return SmallVector<StringRef>{"references", "deltas"}; })
       .Case([](RawOp) { return SmallVector<StringRef>{"data"}; })
       .Default([](Operation *) { return SmallVector<StringRef>{}; });
 }
@@ -131,7 +132,7 @@ private:
 
 LogicalResult DecoderBuilder::checkDecodable() {
   for (Operation &op : scheme.getBody().front().without_terminator()) {
-    if (!isa<BitpackOp, RawOp>(op))
+    if (!isa<BitpackOp, ForOp, RawOp>(op))
       return op.emitOpError("has no decoder yet");
     codecs.push_back(&op);
   }
@@ -193,6 +194,8 @@ void DecoderBuilder::loadChunk() {
     Type type = value.getType();
     if (auto perChunk = dyn_cast<PerChunkType>(type)) {
       bound.chunkValue = load(perChunk.getElementType(), bound.pointer, chunk);
+    } else if (isa<StridedType>(type)) {
+      bound.chunkValue = address(element, bound.pointer, chunkStart);
     } else {
       bound.offsets = decoder.getArgument(parameters.second);
       Value offset = load(i32Type, bound.offsets, chunk);
@@ -225,8 +228,16 @@ void DecoderBuilder::loadChunk() {
 /// The value of `input` at `position` in the chunk.
 Value DecoderBuilder::decode(Value input, Value position) {
   Operation *user = *input.getUsers().begin();
+  if (isa<ChannelsOp>(user))
+    return load(element, channels[input].chunkValue, position);
+
   return TypeSwitch<Operation *, Value>(user)
       .Case([&](BitpackOp bitpack) { return readBitpack(bitpack, position); })
+      .Case([&](ForOp forOp) {
+        Value delta = decode(forOp.getDeltas(), position);
+        return builder.create<arith::AddIOp>(loc, delta,
+                                             channels[forOp.getReferences()].chunkValue);
+      })
       .Case([&](RawOp raw) { return load(element, channels[raw.getData()].chunkValue, position); });
 }
 

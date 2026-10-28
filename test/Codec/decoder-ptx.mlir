@@ -3,6 +3,7 @@
 // RUN: meld-codec %t/raw.mlir | FileCheck %s --check-prefix=RAW
 // RUN: meld-codec %t/narrow.mlir | FileCheck %s --check-prefix=NARROW
 // RUN: meld-codec --sm 90 %t/decimal.mlir | FileCheck %s --check-prefix=DECIMAL
+// RUN: meld-codec %t/wide.mlir | FileCheck %s --check-prefix=WIDE
 
 // The entry, launch shape and parameters, then PTX loading through the
 // read-only cache.
@@ -55,4 +56,18 @@ codec.scheme @decimal : i128 chunk 1024 {
   %min, %bits, %packed = codec.bitpack %column node 0 : !codec.strided<i128>
   codec.channels %min, %bits, %packed
       : !codec.per_chunk<i128>, !codec.per_chunk<i8>, !codec.words
+}
+
+//--- wide.mlir
+// Up to 64 bits: two funnel shifts over three words.
+// WIDE:        // entry: meld_decode_wide
+// WIDE:        shf.r.wrap.b32
+// WIDE:        shf.r.wrap.b32
+// WIDE:        st.global.b64
+codec.scheme @wide : i64 chunk 1024 {
+^bb0(%column: !codec.strided<i64>):
+  %references, %deltas = codec.for %column node 0 : !codec.strided<i64>
+  %min, %bits, %packed = codec.bitpack %deltas node 1 : !codec.strided<i64>
+  codec.channels %references, %min, %bits, %packed
+      : !codec.per_chunk<i64>, !codec.per_chunk<i64>, !codec.per_chunk<i8>, !codec.words
 }
