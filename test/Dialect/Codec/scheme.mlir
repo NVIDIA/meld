@@ -12,3 +12,12 @@ codec.scheme @raw : i16 chunk 1024 {
   %data = codec.raw %column node 0 : !codec.strided<i16>
   codec.channels %data : !codec.compact<i16>
 }
+
+// CHECK-LABEL: codec.scheme @packed : i32 chunk 1024 {
+// CHECK:         %[[MIN:.*]], %[[BITS:.*]], %[[PACKED:.*]] = codec.bitpack %{{.*}} node 0 : !codec.strided<i32>
+// CHECK-NEXT:    codec.channels %[[MIN]], %[[BITS]], %[[PACKED]] : !codec.per_chunk<i32>, !codec.per_chunk<i8>, !codec.words
+codec.scheme @packed : i32 chunk 1024 {
+^bb0(%column: !codec.strided<i32>):
+  %min, %bits, %packed = codec.bitpack %column node 0 : !codec.strided<i32>
+  codec.channels %min, %bits, %packed : !codec.per_chunk<i32>, !codec.per_chunk<i8>, !codec.words
+}

@@ -76,6 +76,20 @@ class Codec_CodecOp<string mnemonic, list<Trait> traits = []>
   let assemblyFormat = "$input `node` $node attr-dict `:` qualified(type($input))";
 }
 
+def Codec_BitpackOp : Codec_CodecOp<"bitpack"> {
+  let summary = "bit-packing of each chunk's offsets from its minimum";
+  let description = [{
+    Row `i` of chunk `c` is `chunk_min[c]` plus the `chunk_bits[c]` bits at
+    bit `i * chunk_bits[c]` of the chunk's words. Zero bits means every row
+    is the minimum.
+  }];
+
+  let results = (outs
+    Codec_PerChunkType:$chunk_min,
+    Codec_PerChunkType:$chunk_bits,
+    Codec_WordsType:$packed);
+}
+
 def Codec_RawOp : Codec_CodecOp<"raw"> {
   let summary = "unencoded values";
   let description = [{

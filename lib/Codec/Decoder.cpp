@@ -39,12 +39,15 @@ namespace {
 /// Channel names of a codec's results, as Simpatico stores them.
 SmallVector<StringRef> resultNames(Operation *codec) {
   return TypeSwitch<Operation *, SmallVector<StringRef>>(codec)
+      .Case([](BitpackOp) { return SmallVector<StringRef>{"chunk_min", "chunk_bits", "packed"}; })
       .Case([](RawOp) { return SmallVector<StringRef>{"data"}; })
       .Default([](Operation *) { return SmallVector<StringRef>{}; });
 }
 
 /// The name of the per-chunk offsets a channel of `type` comes with, if any.
 StringRef offsetsName(Type type) {
+  if (isa<WordsType>(type))
+    return "bp_offsets";
   if (isa<CompactType>(type))
     return "offsets";
   return {};
@@ -60,9 +63,9 @@ bool isChannel(Value value) { return isa<ChannelsOp>(*value.getUsers().begin());
 /// A channel within the current chunk.
 struct BoundChannel {
   Value pointer;
-  /// For arrays.
+  /// For words and compact values.
   Value offsets;
-  /// The chunk's start.
+  /// The chunk's value of a per-chunk channel, else the chunk's start.
   Value chunkValue;
 };
 
@@ -79,6 +82,7 @@ private:
   void declareParameters();
   void loadChunk();
   Value decode(Value input, Value position);
+  Value readBitpack(BitpackOp bitpack, Value position);
 
   /// `value`, sign-extended to `type`.
   Value constant(Type type, int64_t value) {
@@ -121,11 +125,13 @@ private:
   Value chunk;
   Value chunkStart;
   llvm::DenseMap<Value, BoundChannel> channels;
+  /// Per bit-packing, the chunk's field mask.
+  llvm::DenseMap<Operation *, Value> fieldMasks;
 };
 
 LogicalResult DecoderBuilder::checkDecodable() {
   for (Operation &op : scheme.getBody().front().without_terminator()) {
-    if (!isa<RawOp>(op))
+    if (!isa<BitpackOp, RawOp>(op))
       return op.emitOpError("has no decoder yet");
     codecs.push_back(&op);
   }
@@ -179,22 +185,106 @@ void DecoderBuilder::declareParameters() {
 
 void DecoderBuilder::loadChunk() {
   Type i32Type = builder.getI32Type();
+  Type fieldType = builder.getIntegerType(std::max(width, 32u));
 
   for (auto &[value, parameters] : stored) {
     BoundChannel bound;
     bound.pointer = decoder.getArgument(parameters.first);
-    bound.offsets = decoder.getArgument(parameters.second);
-    Value offset = load(i32Type, bound.offsets, chunk);
-    bound.chunkValue = address(element, bound.pointer, offset);
+    Type type = value.getType();
+    if (auto perChunk = dyn_cast<PerChunkType>(type)) {
+      bound.chunkValue = load(perChunk.getElementType(), bound.pointer, chunk);
+    } else {
+      bound.offsets = decoder.getArgument(parameters.second);
+      Value offset = load(i32Type, bound.offsets, chunk);
+      Type unit = isa<WordsType>(type) ? i32Type : element;
+      bound.chunkValue = address(unit, bound.pointer, offset);
+    }
     channels[value] = bound;
+  }
+
+  // The low `bits` bits, or none for zero bits. The shift stays below the
+  // type's width.
+  for (Operation *codec : codecs) {
+    auto bitpack = dyn_cast<BitpackOp>(codec);
+    if (!bitpack)
+      continue;
+    Value bits =
+        builder.create<arith::ExtUIOp>(loc, fieldType, channels[bitpack.getChunkBits()].chunkValue);
+    unsigned fieldWidth = fieldType.getIntOrFloatBitWidth();
+    Value shift = builder.create<arith::AndIOp>(
+        loc, builder.create<arith::SubIOp>(loc, constant(fieldType, fieldWidth), bits),
+        constant(fieldType, fieldWidth - 1));
+    Value ones = constant(fieldType, -1);
+    Value mask = builder.create<arith::ShRUIOp>(loc, ones, shift);
+    Value none =
+        builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, bits, constant(fieldType, 0));
+    fieldMasks[bitpack] = builder.create<arith::SelectOp>(loc, none, constant(fieldType, 0), mask);
   }
 }
 
 /// The value of `input` at `position` in the chunk.
 Value DecoderBuilder::decode(Value input, Value position) {
   Operation *user = *input.getUsers().begin();
-  return TypeSwitch<Operation *, Value>(user).Case(
-      [&](RawOp raw) { return load(element, channels[raw.getData()].chunkValue, position); });
+  return TypeSwitch<Operation *, Value>(user)
+      .Case([&](BitpackOp bitpack) { return readBitpack(bitpack, position); })
+      .Case([&](RawOp raw) { return load(element, channels[raw.getData()].chunkValue, position); });
+}
+
+/// The chunk's minimum plus the field at `position`. A field of the element's
+/// width spans up to 2, 3 or 5 words, all loaded unconditionally: the encoder
+/// writes guard words after the last chunk.
+Value DecoderBuilder::readBitpack(BitpackOp bitpack, Value position) {
+  Type i32Type = builder.getI32Type();
+  Value words = channels[bitpack.getPacked()].chunkValue;
+  Value bits =
+      builder.create<arith::ExtUIOp>(loc, i32Type, channels[bitpack.getChunkBits()].chunkValue);
+
+  Value bit = builder.create<arith::MulIOp>(loc, position, bits);
+  Value word = builder.create<arith::ShRUIOp>(loc, bit, i32(5));
+  Value shift = builder.create<arith::AndIOp>(loc, bit, i32(31));
+  auto wordAt = [&](int64_t offset) {
+    Value index = offset == 0 ? word : builder.create<arith::AddIOp>(loc, word, i32(offset));
+    return load(i32Type, words, index);
+  };
+
+  Value field;
+  if (width <= 32) {
+    field = builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(0), wordAt(1), shift);
+  } else if (width == 64) {
+    Type i64Type = builder.getI64Type();
+    Value w0 = wordAt(0), w1 = wordAt(1), w2 = wordAt(2);
+    Value low = builder.create<arith::ExtUIOp>(
+        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, w0, w1, shift));
+    Value high = builder.create<arith::ExtUIOp>(
+        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, w1, w2, shift));
+    field =
+        builder.create<arith::OrIOp>(loc, low, builder.create<arith::ShLIOp>(loc, high, i64(32)));
+  } else {
+    Type i128 = builder.getIntegerType(128);
+    Value gathered = constant(i128, 0);
+    for (int64_t index = 0; index < 4; ++index) {
+      Value part = builder.create<arith::ExtUIOp>(loc, i128, wordAt(index));
+      if (index != 0)
+        part = builder.create<arith::ShLIOp>(loc, part, constant(i128, 32 * index));
+      gathered = builder.create<arith::OrIOp>(loc, gathered, part);
+    }
+    Value wideShift = builder.create<arith::ExtUIOp>(loc, i128, shift);
+    gathered = builder.create<arith::ShRUIOp>(loc, gathered, wideShift);
+    // The fifth word contributes only to an unaligned field.
+    Value topShift = builder.create<arith::AndIOp>(
+        loc, builder.create<arith::SubIOp>(loc, constant(i128, 128), wideShift),
+        constant(i128, 127));
+    Value top = builder.create<arith::ShLIOp>(
+        loc, builder.create<arith::ExtUIOp>(loc, i128, wordAt(4)), topShift);
+    Value aligned = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shift, i32(0));
+    top = builder.create<arith::SelectOp>(loc, aligned, constant(i128, 0), top);
+    field = builder.create<arith::OrIOp>(loc, gathered, top);
+  }
+
+  field = builder.create<arith::AndIOp>(loc, field, fieldMasks[bitpack]);
+  if (field.getType() != element)
+    field = builder.create<arith::TruncIOp>(loc, element, field);
+  return builder.create<arith::AddIOp>(loc, channels[bitpack.getChunkMin()].chunkValue, field);
 }
 
 FailureOr<func::FuncOp> DecoderBuilder::build() {

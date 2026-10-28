@@ -22,3 +22,30 @@ codec.scheme @raw : i16 chunk 1024 {
   %data = codec.raw %column node 0 : !codec.strided<i16>
   codec.channels %data : !codec.compact<i16>
 }
+
+// A field is two words funnel-shifted, masked and added to the minimum.
+// CHECK-LABEL: func.func @meld_decode_packed(
+// CHECK-SAME:    {codec.field = "chunk_min", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
+// CHECK-SAME:    {codec.field = "chunk_bits", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
+// CHECK-SAME:    {codec.field = "packed", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
+// CHECK-SAME:    {codec.field = "bp_offsets", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
+// CHECK:         scf.for
+// CHECK:           llvm.intr.fshr
+// CHECK:           arith.andi
+// CHECK:           arith.addi
+// CHECK:           llvm.store
+codec.scheme @packed : i32 chunk 1024 {
+^bb0(%column: !codec.strided<i32>):
+  %min, %bits, %packed = codec.bitpack %column node 0 : !codec.strided<i32>
+  codec.channels %min, %bits, %packed : !codec.per_chunk<i32>, !codec.per_chunk<i8>, !codec.words
+}
+
+// A 128-bit mask starts from all 128 bits set.
+// CHECK-LABEL: func.func @meld_decode_decimal(
+// CHECK:         %[[ONES:.*]] = arith.constant -1 : i128
+// CHECK:         arith.shrui %[[ONES]], %{{.*}} : i128
+codec.scheme @decimal : i128 chunk 1024 {
+^bb0(%column: !codec.strided<i128>):
+  %min, %bits, %packed = codec.bitpack %column node 0 : !codec.strided<i128>
+  codec.channels %min, %bits, %packed : !codec.per_chunk<i128>, !codec.per_chunk<i8>, !codec.words
+}

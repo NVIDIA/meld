@@ -44,6 +44,17 @@ Type streamElementType(Value input, std::optional<Location> location) {
 
 } // namespace
 
+LogicalResult BitpackOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
+                                          Adaptor adaptor, SmallVectorImpl<Type> &results) {
+  Type element = streamElementType(adaptor.getInput(), location);
+  if (!element)
+    return failure();
+  results.push_back(PerChunkType::get(context, element));
+  results.push_back(PerChunkType::get(context, IntegerType::get(context, 8)));
+  results.push_back(WordsType::get(context));
+  return success();
+}
+
 LogicalResult RawOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
                                       Adaptor adaptor, SmallVectorImpl<Type> &results) {
   Type element = streamElementType(adaptor.getInput(), location);
