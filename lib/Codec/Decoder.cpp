@@ -252,11 +252,10 @@ Value DecoderBuilder::readBitpack(BitpackOp bitpack, Value position) {
     field = builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(0), wordAt(1), shift);
   } else if (width == 64) {
     Type i64Type = builder.getI64Type();
-    Value w0 = wordAt(0), w1 = wordAt(1), w2 = wordAt(2);
     Value low = builder.create<arith::ExtUIOp>(
-        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, w0, w1, shift));
+        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(0), wordAt(1), shift));
     Value high = builder.create<arith::ExtUIOp>(
-        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, w1, w2, shift));
+        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(1), wordAt(2), shift));
     field =
         builder.create<arith::OrIOp>(loc, low, builder.create<arith::ShLIOp>(loc, high, i64(32)));
   } else {
