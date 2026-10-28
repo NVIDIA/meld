@@ -60,7 +60,7 @@ column's rows: a bit-packing under a run-length encoding packs, per chunk, the r
 chunk's rows.
 
 A compressed column is a **scheme** — the tree of codecs — and its **channels**: the buffers the
-encoder wrote, each either one value per chunk (a chunk's minimum, its bit width) or a stream
+encoder wrote, each either one value per chunk (a chunk's minimum, its bit width) or values per row
 (packed words, differences, run lengths).
 
 ### 2.2 Codecs
@@ -114,22 +114,22 @@ are both lowered from that one description, so the two cannot disagree about a l
 ```mlir
 // l_orderkey: delta, then bit-packing of the differences.
 codec.scheme @orderkey : i64 chunk 1024 {
-^bb0(%input: !codec.stream<i64>):
+^bb0(%input: !codec.strided<i64>):
   %first, %diffs = codec.delta %input
-      : !codec.stream<i64> -> (!codec.per_chunk<i64>, !codec.stream<i64>)
+      : !codec.strided<i64> -> (!codec.per_chunk<i64>, !codec.strided<i64>)
   %min, %bits, %packed = codec.bitpack %diffs
-      : !codec.stream<i64> -> (!codec.per_chunk<i64>, !codec.per_chunk<i8>, !codec.words)
+      : !codec.strided<i64> -> (!codec.per_chunk<i64>, !codec.per_chunk<i8>, !codec.words)
   codec.channels "first" %first, "min" %min, "bits" %bits, "packed" %packed
 }
 ```
 
-- `!codec.stream<T>` is a value per row; `!codec.per_chunk<T>` a value per chunk;
+- `!codec.strided<T>` is a value per row, at a fixed stride; `!codec.per_chunk<T>` a value per chunk;
   `!codec.words` packed 32-bit words with an offset per chunk.
 - Each codec op's results are its outputs. A result that is not consumed by another codec is a
   channel, and `codec.channels` names it.
 - The chunk size is part of the scheme, so it is a compile-time constant of every unit that reads
   the column.
-- RLE has two stream results, `values` and `runs`, each of which may be compressed further.
+- RLE has two per-row results, `values` and `runs`, each of which may be compressed further.
 
 ### 3.3 Decoding inside a unit
 
@@ -146,7 +146,7 @@ on the kind of the tree (§2.3):
 
 ### 3.4 Where to materialize
 
-A pass over the decoder decides which intermediate streams go to tile-local scratch (shared memory
+A pass over the decoder decides which intermediate results go to tile-local scratch (shared memory
 on a GPU, a stack array on a CPU) and which stay inline:
 
 - the children of an expand are always materialized, since the expansion reads them at positions
@@ -305,7 +305,7 @@ any difference between the two backends down to the kernels themselves.
 
 ### 9.2 What Meld provides
 
-A library, `MeldCodec`, that depends on MLIR and LLVM and on nothing else of Meld: not Arrow, not the
+A library, `MeldDecoderCompiler`, that depends on MLIR and LLVM and on nothing else of Meld: not Arrow, not the
 execution runtime. This interface is a first draft, and refining it against what Sirius actually
 needs is part of the point. In outline:
 
@@ -371,8 +371,8 @@ The comparison records:
 ### 10.1 Phase 1: alongside Simpatico
 
 1. **Closed-form decoding.**
-   - **Do:** `MeldCodec`, the `codec` dialect, full decoding of bitpack, FOR, zigzag and raw; the
-     adapter and the backend switch in Simpatico.
+   - **Do:** `MeldDecoderCompiler`, the `codec` dialect, full decoding of bitpack, FOR, zigzag and
+     raw; the adapter and the backend switch in Simpatico.
    - **Exit:** columns of those schemes decode bit-identically under `shadow`.
 2. **Scan and expand.**
    - **Do:** the GPU tile primitives (§4), delta, RLE and materialization (§3.4).

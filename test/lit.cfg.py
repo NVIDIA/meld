@@ -24,6 +24,8 @@ config.excludes = ["CMakeLists.txt", "lit.cfg.py", "lit.site.cfg.py", "Inputs"]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 llvm_config.add_tool_substitutions(["meld-opt", "meld-run"],
                                    [config.meld_tools_dir])
+if config.meld_enable_nvptx:
+    llvm_config.add_tool_substitutions(["meld-codec"], [config.meld_tools_dir])
 
 # A test that needs a backend this build does not have asks for it with
 # REQUIRES, and is reported unsupported rather than failing.

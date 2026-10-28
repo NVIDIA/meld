@@ -19,4 +19,8 @@ target_link_libraries(meld-opt
   MeldBuiltinLowering
   )
 
+if(MELD_ENABLE_NVPTX)
+  target_link_libraries(meld-opt PRIVATE MeldDecoderCompiler)
+endif()
+
 mlir_check_all_link_libraries(meld-opt)

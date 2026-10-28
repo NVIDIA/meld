@@ -14,8 +14,14 @@
 
 #include "meld-builtin/Builtin.h"
 
+#include "meld/Config.h"
 #include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
+
+#if MELD_ENABLE_NVPTX
+#include "meld/Codec/Decoder.h"
+#include "meld/Dialect/Codec/IR/CodecDialect.h"
+#endif
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -35,6 +41,11 @@ int main(int argc, char **argv) {
 
   mlir::DialectRegistry registry;
   registry.insert<mlir::meld::MeldDialect>();
+#if MELD_ENABLE_NVPTX
+  // Schemes, and the dialects their decoders are built in.
+  mlir::meld::codec::registerDecoderDialects(registry);
+  mlir::registerPass([] { return mlir::meld::codec::createCodecToDecoderPass(); });
+#endif
 
   // The dialects Meld lowers into. They are registered so that the result of
   // a lowering can be printed and parsed back, not because a hand-written

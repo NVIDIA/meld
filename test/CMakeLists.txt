@@ -37,8 +37,13 @@ configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.cfg.py
   )
 
+set(MELD_TEST_DEPENDS meld-opt meld-run)
+if(MELD_ENABLE_NVPTX)
+  list(APPEND MELD_TEST_DEPENDS meld-codec)
+endif()
+
 add_lit_testsuite(check-meld "Running the Meld regression tests"
   ${CMAKE_CURRENT_BINARY_DIR}
-  DEPENDS meld-opt meld-run
+  DEPENDS ${MELD_TEST_DEPENDS}
   )
 set_target_properties(check-meld PROPERTIES FOLDER "Tests")

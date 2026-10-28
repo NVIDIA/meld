@@ -14,6 +14,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
+# Only MeldDecoderCompiler, for an engine to build into itself; needs no Arrow.
+option(MELD_CODEC_ONLY "Build only MeldDecoderCompiler" OFF)
+
+if(NOT MELD_CODEC_ONLY)
 # Arrow is the format Meld reads and writes: the runtime hands the compiled
 # code Arrow buffers, and hands back buffers that are valid Arrow again.
 #
@@ -55,6 +59,7 @@ else()
   set(MELD_ARROW_COMPUTE ArrowCompute::arrow_compute_shared)
 endif()
 message(STATUS "Linking Arrow's archives: ${MELD_ARROW_STATIC}")
+endif()
 
 find_package(MLIR REQUIRED CONFIG)
 message(STATUS "Using MLIRConfig.cmake in ${MLIR_DIR}")
@@ -113,6 +118,17 @@ endif()
 
 option(MELD_ENABLE_NVPTX "Compile plans to PTX for NVIDIA GPUs"
   ${MELD_NVPTX_FOUND})
+
+if(MELD_CODEC_ONLY)
+  if(NOT MELD_ENABLE_NVPTX)
+    message(FATAL_ERROR "MeldDecoderCompiler needs LLVM's NVPTX target")
+  endif()
+  add_subdirectory(include/meld/Dialect/Codec)
+  add_subdirectory(lib/Dialect/Codec)
+  add_subdirectory(lib/Target)
+  add_subdirectory(lib/Codec)
+  return()
+endif()
 
 # The driver API, and not the CUDA runtime: Meld loads PTX and launches it
 # itself, so libcuda is the whole dependency and nvcc is not needed to build

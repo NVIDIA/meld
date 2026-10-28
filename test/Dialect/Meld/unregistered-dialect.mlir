@@ -5,5 +5,5 @@
 // RUN: not meld-opt %s 2>&1 | FileCheck %s
 
 // CHECK: error: Dialect `tensor' not found for custom op 'tensor.empty'
-// CHECK: note: Registered dialects: arith, builtin, func, llvm, meld, scf
+// CHECK: note: Registered dialects: arith, builtin, {{(cf, codec, )?}}func, llvm, meld, {{(nvvm, )?}}scf
 %t = tensor.empty() : tensor<4xf32>
