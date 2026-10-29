@@ -6,12 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Layouts and arithmetic match Simpatico bit for bit: additions wrap.
+// The kernel around a scheme's `ChunkReader`: a block per chunk, whose lanes
+// stride through its rows and store each one.
 //
 //===----------------------------------------------------------------------===//
 
 #include "meld/Codec/Decoder.h"
 
+#include "meld/Codec/Reader.h"
 #include "meld/Dialect/Codec/IR/CodecDialect.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -27,49 +29,12 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/Transforms/Passes.h"
 
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/TypeSwitch.h"
 
 using namespace mlir;
 using namespace mlir::meld::codec;
 
 namespace {
-
-/// Channel names of a codec's results, as Simpatico stores them.
-SmallVector<StringRef> resultNames(Operation *codec) {
-  return TypeSwitch<Operation *, SmallVector<StringRef>>(codec)
-      .Case([](BitpackOp) { return SmallVector<StringRef>{"chunk_min", "chunk_bits", "packed"}; })
-      .Case([](ForOp) { return SmallVector<StringRef>{"references", "deltas"}; })
-      .Case([](ZigzagOp) { return SmallVector<StringRef>{"zigzag"}; })
-      .Case([](RawOp) { return SmallVector<StringRef>{"data"}; })
-      .Default([](Operation *) { return SmallVector<StringRef>{}; });
-}
-
-/// The name of the per-chunk offsets a channel of `type` comes with, if any.
-StringRef offsetsName(Type type) {
-  if (isa<WordsType>(type))
-    return "bp_offsets";
-  if (isa<CompactType>(type))
-    return "offsets";
-  return {};
-}
-
-int32_t nodeOf(Operation *codec) {
-  return static_cast<int32_t>(codec->getAttrOfType<IntegerAttr>("node").getInt());
-}
-
-/// Whether `value` is stored rather than encoded further.
-bool isChannel(Value value) { return isa<ChannelsOp>(*value.getUsers().begin()); }
-
-/// A channel within the current chunk.
-struct BoundChannel {
-  Value pointer;
-  /// For words and compact values.
-  Value offsets;
-  /// The chunk's value of a per-chunk channel, else the chunk's start.
-  Value chunkValue;
-};
 
 class DecoderBuilder {
 public:
@@ -80,11 +45,7 @@ public:
   FailureOr<func::FuncOp> build();
 
 private:
-  LogicalResult checkDecodable();
   void declareParameters();
-  void loadChunk();
-  Value decode(Value input, Value position);
-  Value readBitpack(BitpackOp bitpack, Value position);
 
   /// `value`, sign-extended to `type`.
   Value constant(Type type, int64_t value) {
@@ -94,19 +55,6 @@ private:
   Value i32(int64_t value) { return constant(builder.getI32Type(), value); }
   Value i64(int64_t value) { return constant(builder.getI64Type(), value); }
 
-  Value address(Type type, Value base, Value index) {
-    return builder.create<LLVM::GEPOp>(loc, pointerType, type, base, ValueRange{index},
-                                       LLVM::GEPNoWrapFlags::inbounds);
-  }
-
-  /// An invariant load, which may use the read-only cache.
-  Value load(Type type, Value base, Value index) {
-    unsigned bytes = type.getIntOrFloatBitWidth() / 8;
-    return builder.create<LLVM::LoadOp>(loc, type, address(type, base, index), bytes,
-                                        /*isVolatile=*/false, /*isNonTemporal=*/false,
-                                        /*isInvariant=*/true);
-  }
-
   SchemeOp scheme;
   OpBuilder builder;
   Location loc;
@@ -115,31 +63,10 @@ private:
   int64_t chunkSize;
   Type pointerType = LLVM::LLVMPointerType::get(scheme.getContext());
 
-  /// Codecs by node, the order of their channels' parameters.
-  SmallVector<Operation *> codecs;
-  SmallVector<Type> parameterTypes;
-  SmallVector<DictionaryAttr> parameterAttrs;
-  /// Stored values in parameter order, with their buffer and offsets
-  /// parameters.
-  SmallVector<std::pair<Value, std::pair<unsigned, unsigned>>> stored;
-
+  /// The leading parameters, which are the channels' buffers.
+  unsigned channelBuffers = 0;
   func::FuncOp decoder;
-  Value chunk;
-  Value chunkStart;
-  llvm::DenseMap<Value, BoundChannel> channels;
-  /// Per bit-packing, the chunk's field mask.
-  llvm::DenseMap<Operation *, Value> fieldMasks;
 };
-
-LogicalResult DecoderBuilder::checkDecodable() {
-  for (Operation &op : scheme.getBody().front().without_terminator()) {
-    if (!isa<BitpackOp, ForOp, ZigzagOp, RawOp>(op))
-      return op.emitOpError("has no decoder yet");
-    codecs.push_back(&op);
-  }
-  llvm::stable_sort(codecs, [](Operation *a, Operation *b) { return nodeOf(a) < nodeOf(b); });
-  return success();
-}
 
 void DecoderBuilder::declareParameters() {
   MLIRContext *context = scheme.getContext();
@@ -152,23 +79,13 @@ void DecoderBuilder::declareParameters() {
     });
   };
 
-  for (Operation *codec : codecs) {
-    int32_t node = nodeOf(codec);
-    for (auto [result, name] : llvm::zip_equal(codec->getResults(), resultNames(codec))) {
-      if (!isChannel(result))
-        continue;
-      unsigned pointer = parameterTypes.size();
-      parameterTypes.push_back(pointerType);
-      parameterAttrs.push_back(readOnly(node, name));
-      unsigned offsets = pointer;
-      if (StringRef offsetsField = offsetsName(result.getType()); !offsetsField.empty()) {
-        offsets = parameterTypes.size();
-        parameterTypes.push_back(pointerType);
-        parameterAttrs.push_back(readOnly(node, offsetsField));
-      }
-      stored.push_back({result, {pointer, offsets}});
-    }
+  SmallVector<Type> parameterTypes;
+  SmallVector<DictionaryAttr> parameterAttrs;
+  for (const ChannelBuffer &buffer : channelBuffersOf(scheme)) {
+    parameterTypes.push_back(pointerType);
+    parameterAttrs.push_back(readOnly(buffer.node, buffer.field));
   }
+  channelBuffers = parameterTypes.size();
 
   parameterTypes.push_back(pointerType);
   parameterAttrs.push_back(builder.getDictionaryAttr({
@@ -185,130 +102,8 @@ void DecoderBuilder::declareParameters() {
   decoder.setAllArgAttrs(parameterAttrs);
 }
 
-void DecoderBuilder::loadChunk() {
-  Type i32Type = builder.getI32Type();
-  Type fieldType = builder.getIntegerType(std::max(width, 32u));
-
-  for (auto &[value, parameters] : stored) {
-    BoundChannel bound;
-    bound.pointer = decoder.getArgument(parameters.first);
-    Type type = value.getType();
-    if (auto perChunk = dyn_cast<PerChunkType>(type)) {
-      bound.chunkValue = load(perChunk.getElementType(), bound.pointer, chunk);
-    } else if (isa<StridedType>(type)) {
-      bound.chunkValue = address(element, bound.pointer, chunkStart);
-    } else {
-      bound.offsets = decoder.getArgument(parameters.second);
-      Value offset = load(i32Type, bound.offsets, chunk);
-      Type unit = isa<WordsType>(type) ? i32Type : element;
-      bound.chunkValue = address(unit, bound.pointer, offset);
-    }
-    channels[value] = bound;
-  }
-
-  // The low `bits` bits, or none for zero bits. The shift stays below the
-  // type's width.
-  for (Operation *codec : codecs) {
-    auto bitpack = dyn_cast<BitpackOp>(codec);
-    if (!bitpack)
-      continue;
-    Value bits =
-        builder.create<arith::ExtUIOp>(loc, fieldType, channels[bitpack.getChunkBits()].chunkValue);
-    unsigned fieldWidth = fieldType.getIntOrFloatBitWidth();
-    Value shift = builder.create<arith::AndIOp>(
-        loc, builder.create<arith::SubIOp>(loc, constant(fieldType, fieldWidth), bits),
-        constant(fieldType, fieldWidth - 1));
-    Value ones = constant(fieldType, -1);
-    Value mask = builder.create<arith::ShRUIOp>(loc, ones, shift);
-    Value none =
-        builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, bits, constant(fieldType, 0));
-    fieldMasks[bitpack] = builder.create<arith::SelectOp>(loc, none, constant(fieldType, 0), mask);
-  }
-}
-
-/// The value of `input` at `position` in the chunk.
-Value DecoderBuilder::decode(Value input, Value position) {
-  Operation *user = *input.getUsers().begin();
-  if (isa<ChannelsOp>(user))
-    return load(element, channels[input].chunkValue, position);
-
-  return TypeSwitch<Operation *, Value>(user)
-      .Case([&](BitpackOp bitpack) { return readBitpack(bitpack, position); })
-      .Case([&](ForOp forOp) {
-        Value delta = decode(forOp.getDeltas(), position);
-        return builder.create<arith::AddIOp>(loc, delta,
-                                             channels[forOp.getReferences()].chunkValue);
-      })
-      .Case([&](ZigzagOp zigzag) {
-        // (z >>u 1) ^ -(z & 1)
-        Value code = decode(zigzag.getZigzag(), position);
-        Value one = constant(element, 1);
-        Value half = builder.create<arith::ShRUIOp>(loc, code, one);
-        Value sign = builder.create<arith::SubIOp>(loc, constant(element, 0),
-                                                   builder.create<arith::AndIOp>(loc, code, one));
-        return builder.create<arith::XOrIOp>(loc, half, sign);
-      })
-      .Case([&](RawOp raw) { return load(element, channels[raw.getData()].chunkValue, position); });
-}
-
-/// The chunk's minimum plus the field at `position`. A field of the element's
-/// width spans up to 2, 3 or 5 words, all loaded unconditionally: the encoder
-/// writes guard words after the last chunk.
-Value DecoderBuilder::readBitpack(BitpackOp bitpack, Value position) {
-  Type i32Type = builder.getI32Type();
-  Value words = channels[bitpack.getPacked()].chunkValue;
-  Value bits =
-      builder.create<arith::ExtUIOp>(loc, i32Type, channels[bitpack.getChunkBits()].chunkValue);
-
-  Value bit = builder.create<arith::MulIOp>(loc, position, bits);
-  Value word = builder.create<arith::ShRUIOp>(loc, bit, i32(5));
-  Value shift = builder.create<arith::AndIOp>(loc, bit, i32(31));
-  auto wordAt = [&](int64_t offset) {
-    Value index = offset == 0 ? word : builder.create<arith::AddIOp>(loc, word, i32(offset));
-    return load(i32Type, words, index);
-  };
-
-  Value field;
-  if (width <= 32) {
-    field = builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(1), wordAt(0), shift);
-  } else if (width == 64) {
-    Type i64Type = builder.getI64Type();
-    Value low = builder.create<arith::ExtUIOp>(
-        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(1), wordAt(0), shift));
-    Value high = builder.create<arith::ExtUIOp>(
-        loc, i64Type, builder.create<LLVM::FshrOp>(loc, i32Type, wordAt(2), wordAt(1), shift));
-    field =
-        builder.create<arith::OrIOp>(loc, low, builder.create<arith::ShLIOp>(loc, high, i64(32)));
-  } else {
-    Type i128 = builder.getIntegerType(128);
-    Value gathered = constant(i128, 0);
-    for (int64_t index = 0; index < 4; ++index) {
-      Value part = builder.create<arith::ExtUIOp>(loc, i128, wordAt(index));
-      if (index != 0)
-        part = builder.create<arith::ShLIOp>(loc, part, constant(i128, 32 * index));
-      gathered = builder.create<arith::OrIOp>(loc, gathered, part);
-    }
-    Value wideShift = builder.create<arith::ExtUIOp>(loc, i128, shift);
-    gathered = builder.create<arith::ShRUIOp>(loc, gathered, wideShift);
-    // The fifth word contributes only to an unaligned field.
-    Value topShift = builder.create<arith::AndIOp>(
-        loc, builder.create<arith::SubIOp>(loc, constant(i128, 128), wideShift),
-        constant(i128, 127));
-    Value top = builder.create<arith::ShLIOp>(
-        loc, builder.create<arith::ExtUIOp>(loc, i128, wordAt(4)), topShift);
-    Value aligned = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, shift, i32(0));
-    top = builder.create<arith::SelectOp>(loc, aligned, constant(i128, 0), top);
-    field = builder.create<arith::OrIOp>(loc, gathered, top);
-  }
-
-  field = builder.create<arith::AndIOp>(loc, field, fieldMasks[bitpack]);
-  if (field.getType() != element)
-    field = builder.create<arith::TruncIOp>(loc, element, field);
-  return builder.create<arith::AddIOp>(loc, channels[bitpack.getChunkMin()].chunkValue, field);
-}
-
 FailureOr<func::FuncOp> DecoderBuilder::build() {
-  if (failed(checkDecodable()))
+  if (failed(checkReadable(scheme)))
     return failure();
   declareParameters();
 
@@ -318,9 +113,9 @@ FailureOr<func::FuncOp> DecoderBuilder::build() {
   Type i64Type = builder.getI64Type();
 
   // A block per chunk; lanes stride through its rows.
-  chunk = builder.create<NVVM::BlockIdXOp>(loc, i32Type);
+  Value chunk = builder.create<NVVM::BlockIdXOp>(loc, i32Type);
   Value lane = builder.create<NVVM::ThreadIdXOp>(loc, i32Type);
-  chunkStart = builder.create<arith::MulIOp>(
+  Value chunkStart = builder.create<arith::MulIOp>(
       loc, builder.create<arith::ExtUIOp>(loc, i64Type, chunk), i64(chunkSize));
   Value rows = decoder.getArguments().back();
   Value output = decoder.getArgument(decoder.getNumArguments() - 2);
@@ -330,16 +125,19 @@ FailureOr<func::FuncOp> DecoderBuilder::build() {
 
   auto inChunk = builder.create<scf::IfOp>(loc, any, /*withElseRegion=*/false);
   builder.setInsertionPoint(inChunk.thenBlock()->getTerminator());
-  loadChunk();
+  ChunkReader reader(scheme, builder, loc);
+  reader.loadChunk(decoder.getArguments().take_front(channelBuffers), chunk, chunkStart);
 
   Value end = builder.create<arith::TruncIOp>(loc, i32Type, length);
   auto rowsOfLane = builder.create<scf::ForOp>(loc, lane, end, i32(decoderBlockThreads));
   builder.setInsertionPoint(rowsOfLane.getBody()->getTerminator());
   Value position = rowsOfLane.getInductionVar();
-  Value value = decode(scheme.getColumn(), position);
+  Value value = reader.read(position);
   Value row = builder.create<arith::AddIOp>(loc, chunkStart,
                                             builder.create<arith::ExtUIOp>(loc, i64Type, position));
-  builder.create<LLVM::StoreOp>(loc, value, address(element, output, row), width / 8);
+  Value at = builder.create<LLVM::GEPOp>(loc, pointerType, element, output, ValueRange{row},
+                                         LLVM::GEPNoWrapFlags::inbounds);
+  builder.create<LLVM::StoreOp>(loc, value, at, width / 8);
 
   builder.setInsertionPointToEnd(entry);
   builder.create<func::ReturnOp>(loc);

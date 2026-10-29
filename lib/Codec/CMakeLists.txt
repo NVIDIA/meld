@@ -1,9 +1,16 @@
+add_subdirectory(Reader)
+
+if(NOT MELD_ENABLE_NVPTX)
+  return()
+endif()
+
 # The sources a compiled kernel depends on, hashed into compilerIdentity().
 file(GLOB MELD_CODEC_IDENTITY_INPUTS CONFIGURE_DEPENDS
   ${MELD_SOURCE_DIR}/include/meld/Codec/*.h
   ${MELD_SOURCE_DIR}/include/meld/Dialect/Codec/IR/*.td
   ${MELD_SOURCE_DIR}/include/meld/Target/*.h
   ${MELD_SOURCE_DIR}/lib/Codec/*.cpp
+  ${MELD_SOURCE_DIR}/lib/Codec/Reader/*.cpp
   ${MELD_SOURCE_DIR}/lib/Dialect/Codec/IR/*.cpp
   ${MELD_SOURCE_DIR}/lib/Target/*.cpp)
 list(SORT MELD_CODEC_IDENTITY_INPUTS)
@@ -34,6 +41,7 @@ add_mlir_library(MeldDecoderCompiler
   MLIRFuncDialect
   MLIRFuncToLLVM
   MLIRLLVMDialect
+  MLIRMeldCodecReader
   MLIRMeldNvptx
   MLIRNVVMDialect
   MLIRParser
