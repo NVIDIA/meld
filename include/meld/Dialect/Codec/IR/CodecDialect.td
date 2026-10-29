@@ -24,10 +24,14 @@ def Codec_Dialect : Dialect {
   }];
 
   let useDefaultTypePrinterParser = 1;
+  let hasOperationAttrVerify = 1;
 
   let extraClassDeclaration = [{
     void registerOps();
     void registerTypes();
+
+    /// `{column = @scheme}` for each encoded column an operation reads.
+    static constexpr ::llvm::StringLiteral getSchemesAttrName() { return "codec.schemes"; }
   }];
 }
 

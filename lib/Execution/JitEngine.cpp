@@ -8,6 +8,7 @@
 
 #include "meld/Execution/JitEngine.h"
 
+#include "meld/Dialect/Codec/IR/CodecDialect.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 #include "meld/Execution/CompilationPipeline.h"
 #include "meld/Runtime/RuntimeSymbols.h"
@@ -49,8 +50,8 @@ llvm::ManagedStatic<NativeCodeCache> nativeCode;
 } // namespace
 
 void mlir::meld::registerJitDialects(DialectRegistry &registry) {
-  registry.insert<MeldDialect, arith::ArithDialect, cf::ControlFlowDialect, func::FuncDialect,
-                  scf::SCFDialect, LLVM::LLVMDialect>();
+  registry.insert<MeldDialect, codec::CodecDialect, arith::ArithDialect, cf::ControlFlowDialect,
+                  func::FuncDialect, scf::SCFDialect, LLVM::LLVMDialect>();
 
   // Allow the inliner to see a call and the body behind it. A dialect is
   // asked whether its operations may be inlined, and func and LLVM answer

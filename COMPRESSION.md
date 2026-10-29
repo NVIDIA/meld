@@ -24,8 +24,9 @@ Where this document has a choice to make, it makes the one that keeps that compa
 follows from the comparison is left to its results.
 
 **Status.** Step 1 of Phase 1 (§10.1) is built: the `codec` dialect for bitpack, FOR, zigzag and
-raw, `MeldDecoderCompiler`, and Simpatico's backend switch. The rest is not, and its syntax is
-illustrative, not a specification; §3.2 shows what is built beside it.
+raw, `MeldDecoderCompiler`, and Simpatico's backend switch, and so is the lowering of step 6
+(§10.2). The rest is not, and its syntax is illustrative, not a specification; §3.2 shows what is
+built beside it.
 
 ---
 
@@ -108,6 +109,15 @@ scheme of every compressed input column becomes part of what the unit is compile
 generated code differs per scheme, the unit's text differs, and Meld's compiled-code cache, keyed
 on that text, keeps the variants apart with no further work.
 
+As built, the schemes sit beside the plan, and a scan names each encoded column's scheme in a
+`codec.schemes` attribute:
+
+```mlir
+%lineitem = meld.named_table ["tpch", "lineitem"] columns ["l_quantity", "l_extendedprice"]
+    {codec.schemes = {l_quantity = @quantity}}
+    : !meld.relation<i32, f64>
+```
+
 ### 3.2 The `codec` dialect
 
 A scheme is written once, in the direction data flows when encoding. Its decoder and its encoder
@@ -153,7 +163,7 @@ parameter of its own, as the words' offsets are.
 
 ### 3.3 Decoding inside a unit
 
-Today a unit reads row *i* of a column through `ColumnAccess::loadField`, which assumes Arrow's
+A unit reads row *i* of a plain column through `ColumnAccess::loadField`, which assumes Arrow's
 values buffer. A compressed column is read through its scheme instead, and what that emits depends
 on the kind of the tree (§2.3):
 
@@ -163,6 +173,8 @@ on the kind of the tree (§2.3):
 - **A tree containing a scan or an expand** needs the `tiled` schedule (`DESIGN.md` §6.3), with tiles
   aligned to chunks. The tile decodes its chunk cooperatively into tile-local scratch, and the fused
   body of the unit then runs over the tile's rows, reading decoded values from there.
+
+The first is built, on `codec::ChunkReader`, which the decoders of §9 use too.
 
 ### 3.4 Where to materialize
 
@@ -245,9 +257,9 @@ query one (§7).
 ## 6. Buffers and the ABI
 
 A column in `ExecutionUnitABI.h` contributes two pointers: values and validity. A compressed column
-contributes its channels in the scheme's order, then its validity bitmap, uncompressed and Arrow's,
-or null when the column admits no NULL. The number of pointers per column becomes a function of the
-column's scheme, which the lowering and the runtime both know.
+keeps that pair, with an unused values pointer and Arrow's validity bitmap. Its channels follow the
+last column's pair, in column order, each in the scheme's order (`codec::channelBuffersOf`), so no
+column's pair moves. A fragment of a compressed column starts at a chunk boundary.
 
 Some metadata is derived when a column is loaded rather than stored. The reference stores each
 chunk's count of packed words and computes word offsets from them with a prefix sum on the device.
@@ -434,6 +446,7 @@ The comparison records:
 6. **Closed-form decoding in units.**
    - **Do:** compressed columns in the unit ABI (§6), read inline under the `linear` schedule.
    - **Exit:** TPC-H Q6 over a bit-packed `lineitem` agrees with the uncompressed run on CPU and GPU.
+   - **Lowering done**, on both targets. The runtime is left, pending the Arrow boundary (§11).
 7. **The tiled schedule on both targets**, with delta and RLE inside units.
    - **Exit:** delta-then-bitpack columns such as `l_orderkey` decode inside a fused unit, on both.
 8. **Skipping and selection** (§3.5).

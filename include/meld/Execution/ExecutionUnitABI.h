@@ -58,6 +58,11 @@ namespace mlir::meld {
 ///   - `[2 * i + 1]` is the column's validity bitmap, or null when the
 ///     column's type admits no NULL.
 ///
+/// An encoded column (COMPRESSION.md §6) keeps its pair, with an unused
+/// values pointer. Its channels' buffers follow the last pair, in column
+/// order, each in `codec::channelBuffersOf` order. Its fragments start at a
+/// chunk boundary.
+///
 /// `inputRows` has one row count per fragment, in the same order, because
 /// nothing about a fragment's buffers says how far they run.
 ///

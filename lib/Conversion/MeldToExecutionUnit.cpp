@@ -65,6 +65,9 @@
 // all: a unit is handed a buffer of its literals and loads each of them
 // above the fragments. See `Execution/LiteralBuffer.h`.
 //
+// A scan's `codec.schemes` attribute names the `codec.scheme` of each
+// encoded column; a row of one is decoded where it is read.
+//
 // A sort at the top of a root is not lowered here either, and for the
 // reason a unit exists at all: it streams one row at a time and holds
 // only the one, where putting rows in order is a question about all of
@@ -93,6 +96,8 @@
 #include "RowExpressionEmitter.h"
 #include "RowKeys.h"
 
+#include "meld/Codec/Reader.h"
+#include "meld/Dialect/Codec/IR/CodecDialect.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/LiteralBuffer.h"
@@ -108,6 +113,7 @@
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
@@ -225,6 +231,17 @@ private:
   /// and answers with the state the loops it wrote carry out.
   FailureOr<SmallVector<Value>> emitRelation(Value relation, ValueRange carried, RowSink sink);
 
+  /// An encoded column's scheme and first channel buffer; no scheme for a
+  /// plain column.
+  struct ColumnReading {
+    codec::SchemeOp scheme;
+    int64_t firstBuffer = 0;
+  };
+  FailureOr<SmallVector<ColumnReading>> readingOf(NamedTableOp scanOp);
+
+  /// Row `row` of every column of `scanOp`, from a fragment's `table`.
+  SmallVector<FieldValue> loadScanned(NamedTableOp scanOp, Value table, Value row);
+
   FailureOr<SmallVector<Value>> emitScan(NamedTableOp scanOp, ValueRange carried, RowSink sink);
   FailureOr<SmallVector<Value>> emitCrossJoin(CrossJoinOp joinOp, ValueRange carried, RowSink sink);
 
@@ -291,6 +308,7 @@ private:
   Value inputs_;
   Value inputRows_;
   DenseMap<Operation *, unsigned> scanInputs_;
+  DenseMap<Operation *, SmallVector<ColumnReading>> scanReadings_;
 
   /// The joins the unit pairs by key, found by the filter each one's
   /// condition lives in.
@@ -544,6 +562,63 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitFiltered(FilterOp filterOp, Array
   return SmallVector<Value>(ifOp.getResults());
 }
 
+FailureOr<SmallVector<UnitEmitter::ColumnReading>> UnitEmitter::readingOf(NamedTableOp scanOp) {
+  auto fieldTypes = scanOp.getResult().getType().getFieldTypes();
+  SmallVector<ColumnReading> readings(fieldTypes.size());
+  auto schemes = scanOp->getAttrOfType<DictionaryAttr>(codec::CodecDialect::getSchemesAttrName());
+  if (!schemes)
+    return readings;
+
+  auto names = llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
+  for (NamedAttribute named : schemes) {
+    StringRef name = named.getName().getValue();
+    const auto *found = llvm::find(names, name);
+    if (found == names.end())
+      return scanOp.emitError() << "names a scheme for column '" << name
+                                << "', which the scan does not read";
+    unsigned column = found - names.begin();
+
+    auto symbol = cast<FlatSymbolRefAttr>(named.getValue());
+    auto scheme = dyn_cast_or_null<codec::SchemeOp>(
+        SymbolTable::lookupSymbolIn(context_.module(), symbol.getAttr()));
+    if (!scheme)
+      return scanOp.emitError() << "reads column '" << name << "' through " << symbol
+                                << ", which is not a codec.scheme of the module";
+    if (failed(codec::checkReadable(scheme)))
+      return failure();
+
+    // A scheme decodes to what Arrow stores: a date reads through an i32.
+    Type payload = context_.payloadType(fieldTypes[column]);
+    if (payload != scheme.getElementType())
+      return scanOp.emitError() << "reads column '" << name << "' as " << fieldTypes[column]
+                                << ", which " << symbol << " of " << scheme.getElementType()
+                                << " does not decode to";
+    readings[column].scheme = scheme;
+  }
+
+  // After every column's pair.
+  int64_t next = fieldTypes.size() * ExecutionUnitABI::pointersPerColumn;
+  for (ColumnReading &reading : readings) {
+    if (!reading.scheme)
+      continue;
+    reading.firstBuffer = next;
+    next += codec::channelBuffersOf(reading.scheme).size();
+  }
+  return readings;
+}
+
+SmallVector<FieldValue> UnitEmitter::loadScanned(NamedTableOp scanOp, Value table, Value row) {
+  ArrayRef<ColumnReading> readings = scanReadings_.at(scanOp);
+  SmallVector<FieldValue> scanned;
+  for (auto [column, fieldType] : llvm::enumerate(scanOp.getResult().getType().getFieldTypes())) {
+    const ColumnReading &reading = readings[column];
+    scanned.push_back(reading.scheme ? columns_.loadEncodedField(table, column, reading.firstBuffer,
+                                                                 reading.scheme, fieldType, row)
+                                     : columns_.loadField(table, column, fieldType, row));
+  }
+  return scanned;
+}
+
 FailureOr<SmallVector<Value>> UnitEmitter::emitScan(NamedTableOp scanOp, ValueRange carried,
                                                     RowSink sink) {
   Type index = builder_.getIndexType();
@@ -576,10 +651,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitScan(NamedTableOp scanOp, ValueRa
       OpBuilder::InsertionGuard rowGuard(builder_);
       builder_.setInsertionPointToStart(rowLoop.getBody());
 
-      SmallVector<FieldValue> scanned;
-      for (auto [column, fieldType] : llvm::enumerate(scanOp.getResult().getType().getFieldTypes()))
-        scanned.push_back(columns_.loadField(table, column, fieldType, rowLoop.getInductionVar()));
-
+      auto scanned = loadScanned(scanOp, table, rowLoop.getInductionVar());
       auto advanced = sink(scanned, rowLoop.getRegionIterArgs());
       if (failed(advanced))
         return failure();
@@ -670,10 +742,7 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
   auto [fragment, row] = bucketRow(rowIds, loop.getInductionVar(), probe.firstFragment);
 
   Value table = columns_.loadBufferPointer(inputs_, fragment);
-  NamedTableOp buildScan = join.buildScan;
-  SmallVector<FieldValue> built;
-  for (auto [column, fieldType] : llvm::enumerate(buildScan.getResult().getType().getFieldTypes()))
-    built.push_back(columns_.loadField(table, column, fieldType, row));
+  auto built = loadScanned(join.buildScan, table, row);
 
   auto advanced = sink(built, loop.getRegionIterArgs());
   if (failed(advanced))
@@ -811,8 +880,13 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   auto scans = scansOf(rootOp);
   if (scans.empty())
     return rootOp.emitError() << "the root does not read a table";
-  for (auto [input, scanOp] : llvm::enumerate(scans))
+  for (auto [input, scanOp] : llvm::enumerate(scans)) {
     scanInputs_[scanOp] = input;
+    auto reading = readingOf(scanOp);
+    if (failed(reading))
+      return failure();
+    scanReadings_[scanOp] = std::move(*reading);
+  }
 
   equiJoins_ = equiJoinsOf(rootOp);
 
@@ -989,6 +1063,15 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
   GroupTableChooser choose = chooseGroupTable ? chooseGroupTable : alwaysGroupTable(groupTable);
 
+  // The schemes go with the plans.
+  llvm::SetVector<StringAttr> schemesRead;
+  module.walk([&](NamedTableOp scanOp) {
+    if (auto schemes =
+            scanOp->getAttrOfType<DictionaryAttr>(codec::CodecDialect::getSchemesAttrName()))
+      for (NamedAttribute named : schemes)
+        schemesRead.insert(cast<FlatSymbolRefAttr>(named.getValue()).getAttr());
+  });
+
   unsigned unitIndex = 0;
   for (PlanOp planOp : llvm::to_vector(module.getOps<PlanOp>())) {
     SymbolTable planSymbols(planOp);
@@ -1012,6 +1095,10 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
     planOp.erase();
   }
+
+  for (StringAttr name : schemesRead)
+    if (auto scheme = module.lookupSymbol<codec::SchemeOp>(name))
+      scheme.erase();
 
   // A plan with no values written into it says nothing, so a module
   // carrying the attribute is one where some unit reads a literal.

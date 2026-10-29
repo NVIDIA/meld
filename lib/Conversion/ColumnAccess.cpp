@@ -8,6 +8,7 @@
 
 #include "ColumnAccess.h"
 
+#include "meld/Codec/Reader.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 
@@ -26,6 +27,7 @@ constexpr StringLiteral loadBitName = "meld_load_bit";
 constexpr StringLiteral storeBitName = "meld_store_bit";
 constexpr StringLiteral loadPayloadPrefix = "meld_load_payload_";
 constexpr StringLiteral loadFieldPrefix = "meld_load_field_";
+constexpr StringLiteral loadEncodedPrefix = "meld_load_encoded_";
 constexpr StringLiteral storeFieldPrefix = "meld_store_field_";
 
 } // namespace
@@ -221,25 +223,107 @@ func::FuncOp ColumnAccess::loadFieldFunc(Type fieldType) {
         Value column = entry->getArgument(1);
         Value row = entry->getArgument(2);
         Value loaded = loadPayload(table, column, payload, row);
+        builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, isNullAt(table, column, row)});
+      });
+}
 
-        // Arrow leaves out a validity bitmap whose every bit is set, and the
-        // runtime passes a null pointer in its place. Nothing is NULL then.
-        Value validity = validityPointer(table, column);
-        Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
-                                                     builder_.create<LLVM::ZeroOp>(loc_, pointer));
+Value ColumnAccess::isNullAt(Value table, Value column, Value row) {
+  // Arrow leaves out a validity bitmap whose every bit is set, and the
+  // runtime passes a null pointer in its place. Nothing is NULL then.
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value validity = validityPointer(table, column);
+  Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
+                                               builder_.create<LLVM::ZeroOp>(loc_, pointer));
 
-        auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, absent,
-                                               /*withElseRegion=*/true);
-        {
-          OpBuilder::InsertionGuard guard(builder_);
-          builder_.setInsertionPointToStart(ifOp.thenBlock());
-          builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
+  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{builder_.getI1Type()}, absent,
+                                         /*withElseRegion=*/true);
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(ifOp.thenBlock());
+  builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
 
-          builder_.setInsertionPointToStart(ifOp.elseBlock());
-          builder_.create<scf::YieldOp>(loc_, ValueRange{context_.negate(loadBit(validity, row))});
+  builder_.setInsertionPointToStart(ifOp.elseBlock());
+  builder_.create<scf::YieldOp>(loc_, ValueRange{context_.negate(loadBit(validity, row))});
+  return ifOp.getResult(0);
+}
+
+//===----------------------------------------------------------------------===//
+// Encoded fields
+//===----------------------------------------------------------------------===//
+
+FieldValue ColumnAccess::loadEncodedField(Value table, int64_t column, int64_t firstBuffer,
+                                          codec::SchemeOp scheme, Type fieldType, Value row) {
+  if (!isa<NullableType>(fieldType)) {
+    auto callOp = builder_.create<func::CallOp>(
+        loc_, loadEncodedFunc(scheme), ValueRange{table, context_.constantIndex(firstBuffer), row});
+    return FieldValue{callOp.getResult(0), Value()};
+  }
+  auto callOp = builder_.create<func::CallOp>(
+      loc_, loadEncodedNullableFunc(scheme, fieldType),
+      ValueRange{table, context_.constantIndex(column), context_.constantIndex(firstBuffer), row});
+  return FieldValue{callOp.getResult(0), callOp.getResult(1)};
+}
+
+// Resulting function signature, for a scheme @quantity of i32:
+//   @meld_load_encoded_quantity(%arg0: !llvm.ptr, %arg1: index, %arg2: index) -> i32
+func::FuncOp ColumnAccess::loadEncodedFunc(codec::SchemeOp scheme) {
+  std::string name = (loadEncodedPrefix + scheme.getSymName()).str();
+
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return context_.emitOrLookupFunc(
+      name, builder_.getFunctionType({pointer, indexType, indexType}, {scheme.getElementType()}),
+      [&](Block *entry) {
+        Value table = entry->getArgument(0);
+        Value firstBuffer = entry->getArgument(1);
+        Value row = entry->getArgument(2);
+
+        Value chunkSize = context_.constantIndex(scheme.getChunkSize());
+        Value chunk = builder_.create<arith::DivUIOp>(loc_, row, chunkSize);
+        Value position = builder_.create<arith::RemUIOp>(loc_, row, chunkSize);
+        Value chunkStart =
+            context_.asOffset(builder_.create<arith::MulIOp>(loc_, chunk, chunkSize));
+
+        SmallVector<Value> buffers;
+        for (size_t buffer = 0, count = codec::channelBuffersOf(scheme).size(); buffer < count;
+             ++buffer) {
+          Value which = buffer == 0 ? firstBuffer
+                                    : builder_.create<arith::AddIOp>(
+                                          loc_, firstBuffer, context_.constantIndex(buffer));
+          buffers.push_back(loadBufferPointer(table, which));
         }
 
-        builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, ifOp.getResult(0)});
+        Type i32 = builder_.getI32Type();
+        codec::ChunkReader reader(scheme, builder_, loc_);
+        reader.loadChunk(buffers, builder_.create<arith::IndexCastOp>(loc_, i32, chunk),
+                         chunkStart);
+        Value value = reader.read(builder_.create<arith::IndexCastOp>(loc_, i32, position));
+        builder_.create<func::ReturnOp>(loc_, value);
+      });
+}
+
+// Resulting function signature, for a scheme @quantity of i32:
+//   @meld_load_encoded_nullable_quantity(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
+//                                        %arg3: index) -> (i32, i1)
+func::FuncOp ColumnAccess::loadEncodedNullableFunc(codec::SchemeOp scheme, Type fieldType) {
+  std::string name = (loadEncodedPrefix + "nullable_" + scheme.getSymName()).str();
+
+  Type i1 = builder_.getI1Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return context_.emitOrLookupFunc(
+      name,
+      builder_.getFunctionType({pointer, indexType, indexType, indexType},
+                               {context_.payloadType(fieldType), i1}),
+      [&](Block *entry) {
+        Value table = entry->getArgument(0);
+        Value column = entry->getArgument(1);
+        Value firstBuffer = entry->getArgument(2);
+        Value row = entry->getArgument(3);
+        Value loaded = builder_
+                           .create<func::CallOp>(loc_, loadEncodedFunc(scheme),
+                                                 ValueRange{table, firstBuffer, row})
+                           .getResult(0);
+        builder_.create<func::ReturnOp>(loc_, ValueRange{loaded, isNullAt(table, column, row)});
       });
 }
 

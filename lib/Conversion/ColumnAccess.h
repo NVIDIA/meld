@@ -10,7 +10,7 @@
 // arithmetic on the buffer pointers a unit is handed, and the validity bit
 // that says whether what was read means anything. One function serves every
 // column of a type, so what is generated follows the types a plan touches
-// rather than its columns.
+// rather than its columns. An encoded column is read through its scheme.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,6 +18,8 @@
 #define MELD_LIB_CONVERSION_COLUMNACCESS_H
 
 #include "EmitContext.h"
+
+#include "meld/Dialect/Codec/IR/CodecOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
@@ -55,6 +57,11 @@ public:
   /// being all there is to reading one.
   FieldValue loadField(Value table, int64_t column, Type fieldType, Value row);
 
+  /// Reads column `column`, encoded with `scheme`, whose channels' buffers
+  /// start at pointer `firstBuffer` of `table`.
+  FieldValue loadEncodedField(Value table, int64_t column, int64_t firstBuffer,
+                              codec::SchemeOp scheme, Type fieldType, Value row);
+
   /// Writes `value` into column `column` of `table` at `row`, named after the
   /// type the same way the loader is.
   void storeField(Value table, int64_t column, Type fieldType, Value row, FieldValue value);
@@ -72,8 +79,13 @@ private:
   /// Where column `column`'s `which` pointer sits in that array.
   Value bufferSlot(Value column, int64_t which);
 
+  /// Whether row `row` of a column is NULL.
+  Value isNullAt(Value table, Value column, Value row);
+
   func::FuncOp loadPayloadFunc(Type payload);
   func::FuncOp loadFieldFunc(Type fieldType);
+  func::FuncOp loadEncodedFunc(codec::SchemeOp scheme);
+  func::FuncOp loadEncodedNullableFunc(codec::SchemeOp scheme, Type fieldType);
   func::FuncOp storeFieldFunc(Type fieldType);
 
   EmitContext &context_;

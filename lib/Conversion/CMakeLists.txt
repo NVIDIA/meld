@@ -12,6 +12,8 @@ add_mlir_library(MLIRMeldConversion
 
   LINK_LIBS PUBLIC
   MLIRMeldDialect
+  MLIRCodecDialect
+  MLIRMeldCodecReader
   MLIRArithDialect
   MLIRFuncDialect
   MLIRIR

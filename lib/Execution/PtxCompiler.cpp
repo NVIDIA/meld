@@ -11,6 +11,7 @@
 #if MELD_ENABLE_NVPTX
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
+#include "meld/Dialect/Codec/IR/CodecDialect.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 #include "meld/Execution/CompilationPipeline.h"
 #include "meld/Execution/ExecutionUnitABI.h"
@@ -49,8 +50,8 @@ llvm::ManagedStatic<PtxCache> compiledPtx;
 } // namespace
 
 void mlir::meld::registerPtxDialects(DialectRegistry &registry) {
-  registry.insert<MeldDialect, arith::ArithDialect, cf::ControlFlowDialect, func::FuncDialect,
-                  scf::SCFDialect, LLVM::LLVMDialect, NVVM::NVVMDialect>();
+  registry.insert<MeldDialect, codec::CodecDialect, arith::ArithDialect, cf::ControlFlowDialect,
+                  func::FuncDialect, scf::SCFDialect, LLVM::LLVMDialect, NVVM::NVVMDialect>();
 
   // See the comments in the CPU version.
   func::registerInlinerExtension(registry);
