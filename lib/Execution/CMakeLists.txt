@@ -7,6 +7,7 @@ set(MELD_EXECUTION_SOURCES
   ChunkReduction.cpp
   CompilationPipeline.cpp
   CpuLaunchExecutor.cpp
+  EncodedColumn.cpp
   FragmentCache.cpp
   GroupTableStorage.cpp
   HashGroupTable.cpp
@@ -44,6 +45,8 @@ add_mlir_library(MLIRMeldExecution
   LINK_LIBS PUBLIC
   ${MELD_EXECUTION_LIBS}
   MeldRuntime
+  MLIRCodecDialect
+  MLIRMeldCodecReader
   MLIRMeldConversion
   MLIRMeldDialect
   MLIRArithToLLVM
@@ -56,6 +59,7 @@ add_mlir_library(MLIRMeldExecution
   MLIRIndexToLLVM
   MLIRLLVMIRTransforms
   MLIRLLVMToLLVMIRTranslation
+  MLIRParser
   MLIRPass
   MLIRReconcileUnrealizedCasts
   MLIRSCFToControlFlow
