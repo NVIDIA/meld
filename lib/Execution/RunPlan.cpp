@@ -10,6 +10,8 @@
 
 #include "meld/Config.h"
 #include "meld/Conversion/MeasureLayout.h"
+#include "meld/Dialect/Codec/IR/CodecDialect.h"
+#include "meld/Dialect/Codec/IR/CodecOps.h"
 #include "meld/Dialect/Meld/IR/MeldOps.h"
 #include "meld/Execution/AnswerDecode.h"
 #include "meld/Execution/AnswerOrdering.h"
@@ -19,6 +21,7 @@
 #include "meld/Execution/CpuLaunchExecutor.h"
 #include "meld/Execution/CudaDevice.h"
 #include "meld/Execution/CudfRunner.h"
+#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/GroupTable.h"
@@ -29,6 +32,8 @@
 #include "meld/Support/Fatal.h"
 
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Parser/Parser.h"
 
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
@@ -43,6 +48,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -755,6 +761,72 @@ FailureOr<std::vector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &
   return shapes;
 }
 
+/// `cap` rounded down to whole chunks of every encoded column of `table`,
+/// and to at least one of each, since a fragment of one starts at a chunk.
+int64_t alignedToChunks(const arrow::Table &table, int64_t cap) {
+  if (cap <= 0)
+    return cap;
+  int64_t chunkRows = 1;
+  for (const auto &field : table.schema()->fields())
+    if (const EncodedType *encoded = encodedTypeOf(*field->type()))
+      chunkRows = std::lcm(chunkRows, encoded->chunkRows());
+  return std::max(cap / chunkRows, int64_t{1}) * chunkRows;
+}
+
+/// Puts the scheme of every encoded column a scan reads beside the plan, and
+/// names it in the scan's `codec.schemes`. The bound tables decide which
+/// columns are encoded, so whatever the plan said before is replaced.
+LogicalResult bindSchemes(ModuleOp module,
+                          const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
+  MLIRContext *context = module.getContext();
+  StringRef attrName = codec::CodecDialect::getSchemesAttrName();
+  SmallVector<NamedTableOp> scans;
+  module.walk([&](NamedTableOp scanOp) { scans.push_back(scanOp); });
+
+  SymbolTable symbols(module);
+  llvm::StringMap<FlatSymbolRefAttr> byScheme;
+  for (NamedTableOp scanOp : scans) {
+    scanOp->removeAttr(attrName);
+    auto table = tables.find(tableName(scanOp));
+    if (table == tables.end())
+      continue;
+
+    SmallVector<NamedAttribute> schemes;
+    for (StringRef column : scanOp.getColumns().getAsValueRange<StringAttr>()) {
+      auto field = table->second->schema()->GetFieldByName(column.str());
+      const EncodedType *encoded = field ? encodedTypeOf(*field->type()) : nullptr;
+      if (!encoded)
+        continue;
+
+      FlatSymbolRefAttr &symbol = byScheme[encoded->scheme()];
+      if (!symbol) {
+        Block parsed;
+        if (failed(parseSourceString(encoded->scheme(), &parsed, ParserConfig(context))))
+          return failure();
+        auto schemeOp = dyn_cast<codec::SchemeOp>(parsed.front());
+        if (!schemeOp || parsed.getOperations().size() != 1)
+          return scanOp.emitError() << "column '" << column << "' is bound encoded by '"
+                                    << encoded->scheme() << "', which is not one codec.scheme";
+        schemeOp->remove();
+        symbol = FlatSymbolRefAttr::get(symbols.insert(schemeOp));
+      }
+      schemes.push_back(NamedAttribute(StringAttr::get(context, column), symbol));
+    }
+    if (!schemes.empty())
+      scanOp->setAttr(attrName, DictionaryAttr::get(context, schemes));
+  }
+  return success();
+}
+
+#if MELD_ENABLE_CUDF
+bool readsEncoded(const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
+  return llvm::any_of(tables, [](const auto &table) {
+    return llvm::any_of(table.second->schema()->fields(),
+                        [](const auto &field) { return encodedTypeOf(*field->type()); });
+  });
+}
+#endif
+
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &shapes,
                 ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
@@ -774,8 +846,11 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // whose table was bound without it.
     for (const KeyColumn &key : shape.keyColumns) {
       auto table = key.table.empty() ? tables.end() : tables.find(key.table);
-      unit->keyFields.push_back(
-          table == tables.end() ? nullptr : table->second->schema()->GetFieldByName(key.column));
+      auto field =
+          table == tables.end() ? nullptr : table->second->schema()->GetFieldByName(key.column);
+      if (field)
+        field = field->WithType(decodedTypeOf(field->type()));
+      unit->keyFields.push_back(std::move(field));
     }
 
     // One table is bound per name, and two scans may read different
@@ -797,7 +872,7 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       // dealt out between the calls, which is the first. The others are
       // read whole by every call however they arrive, so they are left
       // as they came.
-      int64_t cap = inputs.empty() ? options.chunkRows : 0;
+      int64_t cap = inputs.empty() ? alignedToChunks(*read, options.chunkRows) : 0;
       auto fragments = HostFragmentCache::fragmentsOf(*read, input.tableName, cap);
       if (!fragments.ok())
         return emitError(loc) << "could not read '" << input.tableName
@@ -1038,12 +1113,18 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   // run it, so it takes the plan as it stands and none of what follows
   // applies to it.
 #if MELD_ENABLE_CUDF
-  if (options.target == Target::Cudf)
+  if (options.target == Target::Cudf) {
+    if (readsEncoded(tables))
+      return emitError(module.getLoc()) << "cuDF reads no encoded column";
     return runPlanWithCudf(module, tables, dictionaries);
+  }
 #endif
 
   const auto shapes = rootShapes(module, inputs, dictionaries, options.chooseGroupTable);
   if (failed(shapes))
+    return failure();
+
+  if (failed(bindSchemes(module, tables)))
     return failure();
 
   const auto compiledPlan = compilePlan(module, dictionaries, options);
