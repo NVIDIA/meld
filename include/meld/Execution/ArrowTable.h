@@ -54,7 +54,8 @@ arrow::Result<std::shared_ptr<arrow::Schema>> toArrowSchema(RelationType relatio
 /// agree. Nullability is checked against the values rather than against
 /// the table's own schema, because a CSV reader marks every column
 /// nullable whatever the file holds: where the plan promises a column has
-/// no NULLs, the promise is what is tested.
+/// no NULLs, the promise is what is tested. An encoded column agrees by the
+/// type it decodes to, and is selected encoded.
 std::shared_ptr<arrow::Table> selectColumns(const arrow::Table &table,
                                             const std::shared_ptr<arrow::Schema> &schema,
                                             const Twine &source);

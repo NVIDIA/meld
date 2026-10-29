@@ -8,6 +8,7 @@
 
 #include "meld/Execution/ArrowTable.h"
 
+#include "meld/Execution/EncodedColumn.h"
 #include "meld/Support/Fatal.h"
 
 #include "mlir/IR/BuiltinTypes.h"
@@ -103,6 +104,7 @@ std::shared_ptr<arrow::Table>
 mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow::Schema> &schema,
                           const Twine &source) {
   arrow::ChunkedArrayVector selected;
+  arrow::FieldVector fields;
   selected.reserve(schema->num_fields());
   std::string reading = ("reading " + source + ": ").str();
 
@@ -112,10 +114,12 @@ mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow
       fatal(Twine(reading) + "the plan reads a column '" + expected->name() +
             "' the table does not have");
 
+    // An encoded column is read as the type it decodes to, and stays encoded.
     const auto &found = table.field(index);
-    if (!found->type()->Equals(*expected->type()))
+    if (!decodedTypeOf(found->type())->Equals(*expected->type()))
       fatal(Twine(reading) + "the plan reads '" + expected->name() + "' as " +
             expected->type()->ToString() + " and the table has it as " + found->type()->ToString());
+    fields.push_back(expected->WithType(found->type()));
 
     const auto &column = table.column(index);
     if (!expected->nullable() && column->null_count() != 0)
@@ -125,7 +129,8 @@ mlir::meld::selectColumns(const arrow::Table &table, const std::shared_ptr<arrow
     selected.push_back(column);
   }
 
-  return arrow::Table::Make(schema, std::move(selected), table.num_rows());
+  return arrow::Table::Make(arrow::schema(std::move(fields), schema->metadata()),
+                            std::move(selected), table.num_rows());
 }
 
 namespace {
