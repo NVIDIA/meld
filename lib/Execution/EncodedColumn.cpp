@@ -79,7 +79,7 @@ public:
         width(scheme.getElementType().getIntOrFloatBitWidth()), rows(rows),
         chunks((rows + chunkRows - 1) / chunkRows) {}
 
-  arrow::Result<std::vector<EncodedChannel>> encode(std::vector<uint64_t> column) {
+  arrow::Result<std::vector<std::shared_ptr<arrow::Buffer>>> encode(std::vector<uint64_t> column) {
     strided[scheme.getColumn()] = std::move(column);
     for (Operation &op : scheme.getBody().front().without_terminator()) {
       const std::vector<uint64_t> &input = strided[op.getOperand(0)];
@@ -99,9 +99,8 @@ public:
                 std::vector<uint64_t> offsets(chunks);
                 for (int64_t chunk = 0; chunk < chunks; ++chunk)
                   offsets[chunk] = static_cast<uint64_t>(chunk * chunkRows);
-                ARROW_RETURN_NOT_OK(
-                    store(node, "data", input, width / 8, /*bytesPerChunk=*/0, /*bytesPerRow=*/0));
-                return store(node, "offsets", offsets, 4, /*bytesPerChunk=*/4, 0);
+                ARROW_RETURN_NOT_OK(store(node, "data", input, width / 8));
+                return store(node, "offsets", offsets, 4);
               })
               .Default([](Operation *other) {
                 return arrow::Status::NotImplemented("no encoder for '",
@@ -110,10 +109,10 @@ public:
       ARROW_RETURN_NOT_OK(status);
     }
 
-    std::vector<EncodedChannel> channels;
+    std::vector<std::shared_ptr<arrow::Buffer>> buffers;
     for (const codec::ChannelBuffer &buffer : codec::channelBuffersOf(scheme))
-      channels.push_back(stored.lookup(keyOf(buffer.node, buffer.field)));
-    return channels;
+      buffers.push_back(stored.lookup(keyOf(buffer.node, buffer.field)));
+    return buffers;
   }
 
 private:
@@ -125,10 +124,8 @@ private:
     return (Twine(node) + "." + field).str();
   }
 
-  arrow::Status store(int32_t node, StringRef field, ArrayRef<uint64_t> values, unsigned bytes,
-                      int64_t bytesPerChunk, int64_t bytesPerRow) {
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> buffer, bufferOf(values, bytes));
-    stored[keyOf(node, field)] = EncodedChannel{std::move(buffer), bytesPerChunk, bytesPerRow};
+  arrow::Status store(int32_t node, StringRef field, ArrayRef<uint64_t> values, unsigned bytes) {
+    ARROW_ASSIGN_OR_RAISE(stored[keyOf(node, field)], bufferOf(values, bytes));
     return arrow::Status::OK();
   }
 
@@ -136,7 +133,7 @@ private:
   /// reading it otherwise.
   arrow::Status result(Value value, int32_t node, StringRef field, std::vector<uint64_t> values) {
     if (isChannel(value))
-      return store(node, field, values, width / 8, 0, width / 8);
+      return store(node, field, values, width / 8);
     strided[value] = std::move(values);
     return arrow::Status::OK();
   }
@@ -144,7 +141,7 @@ private:
   arrow::Status perChunk(Value value, int32_t node, StringRef field, ArrayRef<uint64_t> values) {
     unsigned bytes =
         cast<codec::PerChunkType>(value.getType()).getElementType().getIntOrFloatBitWidth() / 8;
-    return store(node, field, values, bytes, bytes, 0);
+    return store(node, field, values, bytes);
   }
 
   /// Each chunk's smallest value, as signed, is its reference.
@@ -197,8 +194,8 @@ private:
 
     ARROW_RETURN_NOT_OK(perChunk(bitpack.getChunkMin(), node, "chunk_min", minimums));
     ARROW_RETURN_NOT_OK(perChunk(bitpack.getChunkBits(), node, "chunk_bits", bits));
-    ARROW_RETURN_NOT_OK(store(node, "packed", words, 4, 0, 0));
-    return store(node, "bp_offsets", offsets, 4, 4, 0);
+    ARROW_RETURN_NOT_OK(store(node, "packed", words, 4));
+    return store(node, "bp_offsets", offsets, 4);
   }
 
   codec::SchemeOp scheme;
@@ -207,7 +204,7 @@ private:
   int64_t rows;
   int64_t chunks;
   DenseMap<Value, std::vector<uint64_t>> strided;
-  llvm::StringMap<EncodedChannel> stored;
+  llvm::StringMap<std::shared_ptr<arrow::Buffer>> stored;
 };
 
 bool encodesAsInteger(const arrow::DataType &type) {
@@ -239,15 +236,64 @@ std::string printed(codec::SchemeOp scheme) {
   return text;
 }
 
+arrow::Status checkEncodes(codec::SchemeOp scheme, const arrow::DataType &type) {
+  if (failed(codec::checkReadable(scheme)))
+    return arrow::Status::NotImplemented("scheme @", scheme.getSymName().str(),
+                                         " has a codec with no decoder yet");
+  unsigned width = scheme.getElementType().getIntOrFloatBitWidth();
+  if (!encodesAsInteger(type) || type.bit_width() != static_cast<int>(width))
+    return arrow::Status::TypeError("scheme @", scheme.getSymName().str(), " encodes i", width,
+                                    ", not ", type.ToString());
+  return arrow::Status::OK();
+}
+
+/// `makeEncodedArray` past `checkEncodes`, with the scheme already printed.
+arrow::Result<std::shared_ptr<arrow::Array>>
+makeArray(codec::SchemeOp scheme, const std::string &text,
+          std::shared_ptr<arrow::DataType> valueType, int64_t rows,
+          std::vector<std::shared_ptr<arrow::Buffer>> buffers,
+          std::shared_ptr<arrow::Buffer> validity, int64_t nullCount) {
+  if (rows < 0)
+    return arrow::Status::Invalid("an encoded array of ", rows, " rows");
+  SmallVector<codec::ChannelBuffer> layout = codec::channelBuffersOf(scheme);
+  if (buffers.size() != layout.size())
+    return arrow::Status::Invalid("scheme @", scheme.getSymName().str(), " stores ", layout.size(),
+                                  " buffers, not ", buffers.size());
+
+  int64_t chunkRows = scheme.getChunkSize();
+  int64_t chunks = (rows + chunkRows - 1) / chunkRows;
+  std::vector<EncodedChannel> channels;
+  for (auto [buffer, channel] : llvm::zip_equal(buffers, layout)) {
+    EncodedChannel bound{std::move(buffer)};
+    if (auto perChunk = dyn_cast<codec::PerChunkType>(channel.type))
+      bound.bytesPerChunk = perChunk.getElementType().getIntOrFloatBitWidth() / 8;
+    else if (auto strided = dyn_cast<codec::StridedType>(channel.type))
+      bound.bytesPerRow = strided.getElementType().getIntOrFloatBitWidth() / 8;
+
+    int64_t needed = chunks * bound.bytesPerChunk + rows * bound.bytesPerRow;
+    if (!bound.buffer || bound.buffer->size() < needed)
+      return arrow::Status::Invalid("'", channel.field.str(), "' of node ", channel.node,
+                                    " of scheme @", scheme.getSymName().str(), " holds ",
+                                    bound.buffer ? bound.buffer->size() : 0, " bytes, not the ",
+                                    needed, " its rows need");
+    channels.push_back(std::move(bound));
+  }
+
+  if (!validity)
+    nullCount = 0;
+  else if (validity->size() < arrow::bit_util::BytesForBits(rows))
+    return arrow::Status::Invalid("an encoded array's validity holds ", validity->size(),
+                                  " bytes, fewer than its ", rows, " rows need");
+
+  auto type =
+      std::make_shared<EncodedType>(std::move(valueType), text, chunkRows, std::move(channels));
+  return type->MakeArray(arrow::ArrayData::Make(type, rows, {std::move(validity)}, nullCount));
+}
+
 arrow::Result<std::shared_ptr<arrow::Array>>
 encodeArray(const arrow::Array &array, codec::SchemeOp scheme, const std::string &text) {
-  unsigned width = scheme.getElementType().getIntOrFloatBitWidth();
-  if (!encodesAsInteger(*array.type()) || array.type()->bit_width() != static_cast<int>(width))
-    return arrow::Status::TypeError("scheme @", scheme.getSymName().str(), " encodes i", width,
-                                    ", not ", array.type()->ToString());
-
   const arrow::ArrayData &data = *array.data();
-  unsigned bytes = width / 8;
+  unsigned bytes = scheme.getElementType().getIntOrFloatBitWidth() / 8;
   std::vector<uint64_t> values(data.length);
   if (data.length > 0) {
     const uint8_t *from = data.buffers[1]->data() + data.offset * bytes;
@@ -255,17 +301,14 @@ encodeArray(const arrow::Array &array, codec::SchemeOp scheme, const std::string
       std::memcpy(&value, from + index * bytes, bytes);
   }
 
-  ARROW_ASSIGN_OR_RAISE(std::vector<EncodedChannel> channels,
+  ARROW_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<arrow::Buffer>> buffers,
                         Encoder(scheme, data.length).encode(std::move(values)));
   std::shared_ptr<arrow::Buffer> validity;
   if (array.null_count() != 0) {
     ARROW_ASSIGN_OR_RAISE(validity, validityOf(data, data.offset, data.length));
   }
-
-  auto type =
-      std::make_shared<EncodedType>(array.type(), text, scheme.getChunkSize(), std::move(channels));
-  return type->MakeArray(
-      arrow::ArrayData::Make(type, data.length, {std::move(validity)}, array.null_count()));
+  return makeArray(scheme, text, array.type(), data.length, std::move(buffers), std::move(validity),
+                   array.null_count());
 }
 
 } // namespace
@@ -313,12 +356,18 @@ mlir::meld::decodedTypeOf(const std::shared_ptr<arrow::DataType> &type) {
   return encoded ? encoded->valueType() : type;
 }
 
+arrow::Result<std::shared_ptr<arrow::Array>>
+mlir::meld::makeEncodedArray(codec::SchemeOp scheme, std::shared_ptr<arrow::DataType> valueType,
+                             int64_t rows, std::vector<std::shared_ptr<arrow::Buffer>> channels,
+                             std::shared_ptr<arrow::Buffer> validity, int64_t nullCount) {
+  ARROW_RETURN_NOT_OK(checkEncodes(scheme, *valueType));
+  return makeArray(scheme, printed(scheme), std::move(valueType), rows, std::move(channels),
+                   std::move(validity), nullCount);
+}
+
 arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
 mlir::meld::encodeColumn(const arrow::ChunkedArray &column, codec::SchemeOp scheme) {
-  if (failed(codec::checkReadable(scheme)))
-    return arrow::Status::NotImplemented("scheme @", scheme.getSymName().str(),
-                                         " has a codec with no decoder yet");
-
+  ARROW_RETURN_NOT_OK(checkEncodes(scheme, *column.type()));
   std::string text = printed(scheme);
   arrow::ArrayVector chunks;
   for (const auto &chunk : column.chunks()) {

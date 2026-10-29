@@ -22,6 +22,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 
+#include <arrow/array/data.h>
 #include <arrow/extension_type.h>
 #include <arrow/result.h>
 #include <arrow/type_fwd.h>
@@ -89,6 +90,17 @@ const EncodedType *encodedTypeOf(const arrow::DataType &type);
 
 /// `type`, or the type it decodes to.
 std::shared_ptr<arrow::DataType> decodedTypeOf(const std::shared_ptr<arrow::DataType> &type);
+
+/// An array of `rows` rows of `valueType`, encoded elsewhere by `scheme`.
+/// `channels` are in `codec::channelBuffersOf` order, laid out as Meld's
+/// encoder lays them out, and each must hold what the rows need of it; words
+/// and compact data are read through their offsets, which are not checked.
+/// `validity` is null when no row is NULL.
+arrow::Result<std::shared_ptr<arrow::Array>>
+makeEncodedArray(codec::SchemeOp scheme, std::shared_ptr<arrow::DataType> valueType, int64_t rows,
+                 std::vector<std::shared_ptr<arrow::Buffer>> channels,
+                 std::shared_ptr<arrow::Buffer> validity,
+                 int64_t nullCount = arrow::kUnknownNullCount);
 
 /// `column` encoded by `scheme`, chunk by chunk of it. Each Arrow chunk
 /// starts a scheme chunk.

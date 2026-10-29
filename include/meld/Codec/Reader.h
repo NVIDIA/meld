@@ -33,6 +33,8 @@ namespace mlir::meld::codec {
 struct ChannelBuffer {
   int32_t node;
   StringRef field;
+  /// The result's type, or `!codec.per_chunk<i32>` for offsets.
+  Type type;
 };
 
 /// The buffers of `scheme`'s channels, in the order a reader is handed them:

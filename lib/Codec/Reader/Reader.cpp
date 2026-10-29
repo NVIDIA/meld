@@ -63,9 +63,11 @@ SmallVector<ChannelBuffer> mlir::meld::codec::channelBuffersOf(SchemeOp scheme) 
     for (auto [result, name] : llvm::zip_equal(codec->getResults(), resultNames(codec))) {
       if (!isChannel(result))
         continue;
-      buffers.push_back({node, name});
+      buffers.push_back({node, name, result.getType()});
       if (StringRef offsets = offsetsName(result.getType()); !offsets.empty())
-        buffers.push_back({node, offsets});
+        buffers.push_back(
+            {node, offsets,
+             PerChunkType::get(scheme.getContext(), IntegerType::get(scheme.getContext(), 32))});
     }
   }
   return buffers;
