@@ -23,14 +23,22 @@ codec.scheme @raw : i16 chunk 1024 {
   codec.channels %data : !codec.compact<i16>
 }
 
-// A field is two words funnel-shifted, masked and added to the minimum.
+// A field is two words funnel-shifted, the later one high, then masked and
+// added to the minimum.
 // CHECK-LABEL: func.func @meld_decode_packed(
 // CHECK-SAME:    {codec.field = "chunk_min", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
 // CHECK-SAME:    {codec.field = "chunk_bits", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
 // CHECK-SAME:    {codec.field = "packed", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
 // CHECK-SAME:    {codec.field = "bp_offsets", codec.node = 0 : i32, llvm.noalias, llvm.readonly}
 // CHECK:         scf.for
-// CHECK:           llvm.intr.fshr
+// CHECK:           %[[WORD:.*]] = arith.shrui
+// CHECK:           %[[SHIFT:.*]] = arith.andi
+// CHECK-DAG:       %[[LOW_AT:.*]] = llvm.getelementptr inbounds %{{.*}}[%[[WORD]]]
+// CHECK-DAG:       %[[LOW:.*]] = llvm.load %[[LOW_AT]]
+// CHECK-DAG:       %[[NEXT:.*]] = arith.addi %[[WORD]], %{{.*}} : i32
+// CHECK-DAG:       %[[HIGH_AT:.*]] = llvm.getelementptr inbounds %{{.*}}[%[[NEXT]]]
+// CHECK-DAG:       %[[HIGH:.*]] = llvm.load %[[HIGH_AT]]
+// CHECK:           llvm.intr.fshr(%[[HIGH]], %[[LOW]], %[[SHIFT]])
 // CHECK:           arith.andi
 // CHECK:           arith.addi
 // CHECK:           llvm.store
