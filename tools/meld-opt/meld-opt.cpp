@@ -16,11 +16,11 @@
 
 #include "meld/Config.h"
 #include "meld/Conversion/MeldToExecutionUnit.h"
+#include "meld/Dialect/Codec/IR/CodecDialect.h"
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 
 #if MELD_ENABLE_NVPTX
 #include "meld/Codec/Decoder.h"
-#include "meld/Dialect/Codec/IR/CodecDialect.h"
 #endif
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -40,7 +40,8 @@ int main(int argc, char **argv) {
   mlir::meld::registerBuiltinLowering();
 
   mlir::DialectRegistry registry;
-  registry.insert<mlir::meld::MeldDialect>();
+  // Schemes, which the columns a plan reads may be encoded with.
+  registry.insert<mlir::meld::MeldDialect, mlir::meld::codec::CodecDialect>();
 #if MELD_ENABLE_NVPTX
   // Schemes, and the dialects their decoders are built in.
   mlir::meld::codec::registerDecoderDialects(registry);

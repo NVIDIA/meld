@@ -1,4 +1,3 @@
-// REQUIRES: nvptx
 // RUN: meld-opt %s | meld-opt | FileCheck %s
 
 // Schemes round-trip, with the codecs' result types inferred.

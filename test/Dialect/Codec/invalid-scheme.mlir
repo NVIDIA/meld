@@ -1,4 +1,3 @@
-// REQUIRES: nvptx
 // RUN: meld-opt --split-input-file --verify-diagnostics %s
 
 // expected-error @+1 {{compresses integers of 8, 16, 32, 64 or 128 bits, not 'f32'}}

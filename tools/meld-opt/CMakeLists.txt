@@ -3,6 +3,7 @@ add_llvm_executable(meld-opt meld-opt.cpp)
 llvm_update_compile_flags(meld-opt)
 target_link_libraries(meld-opt
   PRIVATE
+  MLIRCodecDialect
   MLIRFuncInlinerExtension
   MLIRLLVMIRTransforms
   MLIRMeldConversion
