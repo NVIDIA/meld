@@ -140,6 +140,11 @@ A plan comparing a dictionary-encoded column against a string needs the dictiona
 the file holds codes rather than strings: `--dictionary <domain>=<path>` binds one from a file of
 its strings, one to a line.
 
+`--encode <table>.<column>=<scheme>` encodes a column, once it is read, by a `codec.scheme` from
+the file `--codec-schemes` names, and the plan then reads that column encoded
+(`COMPRESSION.md` §6). A fragment of an encoded column starts at a chunk, so `--chunk-rows` is
+rounded down to whole chunks.
+
 `--chunk-rows` splits the input into fragments, and `--jobs` says how many calls of a unit the CPU
 target runs a table in, each over a share of them; neither changes the answer. `meld-opt
 --meld-to-execution-unit` prints the code a plan compiles to, and

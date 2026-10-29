@@ -1,0 +1,31 @@
+// REQUIRES: cuda
+//
+// encoded-columns.mlir on the GPU.
+
+// RUN: meld-run %S/group-by-extremes.mlir --target gpu --chunk-rows 3 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-extremes.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_returnflag=flag \
+// RUN:   --encode tpch.lineitem.l_linestatus=flag \
+// RUN:   --encode tpch.lineitem.l_partkey=signed | FileCheck %S/group-by-extremes.mlir
+
+// RUN: meld-run %S/date-filter.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_shipdate=date | FileCheck %S/date-filter.mlir
+
+// Rows come back in no order, so this counts the pairs.
+// RUN: meld-run %S/hash-join.mlir --target gpu --chunk-rows 2 \
+// RUN:   --table tpch.orders=%S/Inputs/orders.csv \
+// RUN:   --table tpch.orderlines=%S/Inputs/orderlines.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.orders.o_orderkey=key \
+// RUN:   | grep -c '^      [0-9]' | FileCheck %S/hash-join.mlir --check-prefix=PAIRS
+
+// RUN: %python %S/Inputs/lineitem-integers.py 100 > %t.csv
+// RUN: meld-run %S/encoded-tpch-q6.mlir --table tpch.lineitem=%t.csv > %t.plain
+// RUN: meld-run %S/encoded-tpch-q6.mlir --target gpu --chunk-rows 2 \
+// RUN:   --table tpch.lineitem=%t.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_quantity=signed > %t.encoded
+// RUN: diff %t.plain %t.encoded

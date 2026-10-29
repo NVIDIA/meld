@@ -14,8 +14,10 @@
 #include "meld-builtin/Builtin.h"
 
 #include "meld/Config.h"
+#include "meld/Dialect/Codec/IR/CodecOps.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/Dictionary.h"
+#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/JitEngine.h"
 #include "meld/Execution/PtxCompiler.h"
@@ -26,6 +28,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/FileUtilities.h"
 
@@ -55,6 +58,16 @@ cl::list<std::string> tableBindings("table",
                                     cl::desc("Bind a table the plan reads to a file, "
                                              "as <name>=<path>"),
                                     cl::value_desc("name=path"));
+
+cl::opt<std::string> schemesFilename("codec-schemes",
+                                     cl::desc("Read the codec.scheme ops --encode names from "
+                                              "this file"),
+                                     cl::value_desc("path"));
+
+cl::list<std::string> encodings("encode",
+                                cl::desc("Encode a column of a table read, by a scheme of "
+                                         "--codec-schemes, as <table>.<column>=<scheme>"),
+                                cl::value_desc("table.column=scheme"));
 
 cl::list<std::string>
     dictionaryBindings("dictionary",
@@ -245,6 +258,35 @@ int main(int argc, char **argv) {
     pathsByTable[name] = std::string(path);
   }
 
+  OwningOpRef<ModuleOp> schemes;
+  if (!schemesFilename.empty()) {
+    schemes = parseSourceFile<ModuleOp>(schemesFilename, ParserConfig(&context));
+    if (!schemes)
+      return 1;
+  }
+
+  // Each table's columns to encode, and the scheme of each.
+  llvm::StringMap<SmallVector<std::pair<std::string, codec::SchemeOp>>> encodingsByTable;
+  for (StringRef encoding : encodings) {
+    auto [column, schemeName] = encoding.split('=');
+    auto [table, columnName] = column.rsplit('.');
+    if (schemeName.empty() || columnName.empty()) {
+      llvm::errs() << "meld-run: expected --encode <table>.<column>=<scheme>, got '" << encoding
+                   << "'\n";
+      return 1;
+    }
+    schemeName.consume_front("@");
+    auto schemeOp =
+        schemes
+            ? dyn_cast_or_null<codec::SchemeOp>(SymbolTable::lookupSymbolIn(*schemes, schemeName))
+            : codec::SchemeOp();
+    if (!schemeOp) {
+      llvm::errs() << "meld-run: no codec.scheme @" << schemeName << " in --codec-schemes\n";
+      return 1;
+    }
+    encodingsByTable[table].emplace_back(columnName.str(), schemeOp);
+  }
+
   // A plan states the type of every column it reads, so the files only have
   // to supply values.
   auto inputs = planInputs(*module);
@@ -274,10 +316,36 @@ int main(int argc, char **argv) {
       return 1;
     }
 
+    for (const auto &[columnName, schemeOp] : encodingsByTable.lookup(name)) {
+      int index = (*table)->schema()->GetFieldIndex(columnName);
+      if (index < 0) {
+        llvm::errs() << "meld-run: --encode names column '" << columnName << "' of table '" << name
+                     << "', which the plan does not read\n";
+        return 1;
+      }
+      auto encoded = encodeColumn(*(*table)->column(index), schemeOp);
+      if (encoded.ok())
+        table = (*table)->SetColumn(index, (*table)->field(index)->WithType((*encoded)->type()),
+                                    *encoded);
+      if (!encoded.ok() || !table.ok()) {
+        llvm::errs() << "meld-run: could not encode '" << columnName << "' of table '" << name
+                     << "': " << (encoded.ok() ? table.status() : encoded.status()).message()
+                     << "\n";
+        return 1;
+      }
+    }
+
     if (printInputs)
       llvm::outs() << name << " = " << (*table)->ToString() << "\n";
     tables[name] = *table;
   }
+
+  for (const auto &encoded : encodingsByTable)
+    if (!tables.count(encoded.getKey())) {
+      llvm::errs() << "meld-run: --encode names table '" << encoded.getKey()
+                   << "', which the plan does not read\n";
+      return 1;
+    }
 
   RunOptions options;
   options.target = target;

@@ -24,8 +24,8 @@ Where this document has a choice to make, it makes the one that keeps that compa
 follows from the comparison is left to its results.
 
 **Status.** Step 1 of Phase 1 (§10.1) is built: the `codec` dialect for bitpack, FOR, zigzag and
-raw, `MeldDecoderCompiler`, and Simpatico's backend switch, and so is the lowering of step 6
-(§10.2). The rest is not, and its syntax is illustrative, not a specification; §3.2 shows what is
+raw, `MeldDecoderCompiler`, and Simpatico's backend switch, and so is step 6 (§10.2), lowering
+and runtime. The rest is not, and its syntax is illustrative, not a specification; §3.2 shows what is
 built beside it.
 
 ---
@@ -261,6 +261,12 @@ keeps that pair, with an unused values pointer and Arrow's validity bitmap. Its 
 last column's pair, in column order, each in the scheme's order (`codec::channelBuffersOf`), so no
 column's pair moves. A fragment of a compressed column starts at a chunk boundary.
 
+The runtime binds a compressed column as an Arrow array of the `meld.encoded` extension type
+(`EncodedColumn.h`). Its storage is `struct<>`, which carries the rows and their validity, and the
+type holds the scheme and the channel buffers. These do not survive Arrow IPC. Before compiling,
+`runPlan` adds each bound scheme to the module and names it in the scan's `codec.schemes`. The host
+fragment cache rebases a fragment by slicing its channels at its first chunk.
+
 Some metadata is derived when a column is loaded rather than stored. The reference stores each
 chunk's count of packed words and computes word offsets from them with a prefix sum on the device.
 Meld's fragment cache is keyed on the buffers a fragment was read from, so a derived channel is
@@ -446,7 +452,8 @@ The comparison records:
 6. **Closed-form decoding in units.**
    - **Do:** compressed columns in the unit ABI (§6), read inline under the `linear` schedule.
    - **Exit:** TPC-H Q6 over a bit-packed `lineitem` agrees with the uncompressed run on CPU and GPU.
-   - **Lowering done**, on both targets. The runtime is left, pending the Arrow boundary (§11).
+   - **Done**, on both targets, with an integer Q6 (`test/Execution/encoded-tpch-q6.mlir`).
+     `meld-run --encode` encodes a column on the host. A join's build key cannot be encoded yet.
 7. **The tiled schedule on both targets**, with delta and RLE inside units.
    - **Exit:** delta-then-bitpack columns such as `l_orderkey` decode inside a fused unit, on both.
 8. **Skipping and selection** (§3.5).
@@ -456,8 +463,8 @@ The comparison records:
 
 ## 11. Open questions
 
-- **For phase 2**, how a compressed column crosses an Arrow boundary into a unit: an extension type
-  over a struct of channel arrays with the scheme in its metadata, or something Meld-specific.
+- How a compressed column is stored and read back. `meld.encoded` lives in one process (§6), and
+  no valid Arrow layout holds channels cheaply: a struct's children are as long as its rows.
 - Whether Meld's format stays bit-identical to the reference beyond the comparison, or may change,
   for example to record a chunk size per scheme. Simpatico's selection layouts and Sirius's late
   materialization would then have to take it as a parameter.

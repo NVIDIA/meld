@@ -3,6 +3,7 @@ add_llvm_executable(meld-run meld-run.cpp)
 llvm_update_compile_flags(meld-run)
 target_link_libraries(meld-run
   PRIVATE
+  MLIRCodecDialect
   MLIRMeldDialect
   MLIRMeldExecution
   MLIRIR
