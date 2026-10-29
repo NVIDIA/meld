@@ -13,6 +13,7 @@
 #include "HashGroupTable.h"
 
 #include "meld/Execution/DeviceMemory.h"
+#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Runtime/DeviceRuntime.h"
 #include "meld/Runtime/GroupTable.h"
@@ -297,10 +298,18 @@ struct DeviceTable {
   std::vector<DeviceColumn> columns;
   llvm::SmallVector<CUdeviceptr> pointers;
 
+  /// Encoded columns' channel buffers, which follow the last column's pair.
+  std::vector<std::shared_ptr<DeviceMemory>> channels;
+
   void add(DeviceColumn column) {
-    pointers.push_back(column.values->address());
+    pointers.push_back(column.values ? column.values->address() : 0);
     pointers.push_back(column.hasValidity ? column.validity->address() : 0);
     columns.push_back(std::move(column));
+  }
+
+  void addChannels() {
+    for (const auto &channel : channels)
+      pointers.push_back(channel->address());
   }
 
   int64_t pointerBytes() const {
@@ -362,13 +371,20 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
     // given have none, since the host cache lays out any that do; an
     // array from anywhere else is compacted here, as on the CPU.
     auto array = fragment.column(column);
+    bool encoded = encodedTypeOf(*array->type());
     if (array->offset() != 0) {
-      ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
+      ARROW_ASSIGN_OR_RAISE(array, encoded ? encodedAtRowZero(array) : arrow::Concatenate({array}));
     }
     const arrow::ArrayData &data = *array->data();
 
     DeviceColumn copied;
-    if (data.buffers.size() > 1 && data.buffers[1]) {
+    if (encoded) {
+      for (const EncodedChannel &channel : encodedTypeOf(*array->type())->channels()) {
+        ARROW_ASSIGN_OR_RAISE(std::shared_ptr<DeviceMemory> onCard,
+                              columnToDevice(card, channel.buffer));
+        inputs.channels.push_back(std::move(onCard));
+      }
+    } else if (data.buffers.size() > 1 && data.buffers[1]) {
       ARROW_ASSIGN_OR_RAISE(copied.values, columnToDevice(card, data.buffers[1]));
     } else {
       // Nothing to copy and no buffer to find a copy by, so this one is
@@ -385,6 +401,7 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
 
     inputs.add(std::move(copied));
   }
+  inputs.addChannels();
   return inputs;
 }
 

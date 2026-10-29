@@ -10,6 +10,7 @@
 
 #include "meld/Config.h"
 #include "meld/Execution/CudaDevice.h"
+#include "meld/Execution/EncodedColumn.h"
 
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallVector.h"
@@ -77,6 +78,9 @@ struct HashFragmentColumn {
 FragmentColumnKey keyOf(const arrow::ArrayData &data) {
   FragmentColumnKey key;
   key.buffers.assign(data.buffers.begin(), data.buffers.end());
+  if (const EncodedType *encoded = encodedTypeOf(*data.type))
+    for (const EncodedChannel &channel : encoded->channels())
+      key.buffers.push_back(channel.buffer);
   key.offset = data.offset;
   key.length = data.length;
   key.valueType = data.type->id();
@@ -106,6 +110,18 @@ arrow::Result<std::shared_ptr<arrow::Array>> atRowZero(const std::shared_ptr<arr
   const arrow::ArrayData &data = *array->data();
   if (data.offset == 0)
     return array;
+
+  // Only a validity bitmap off a byte boundary is copied; the rest are
+  // slices of what the array holds.
+  if (encodedTypeOf(*data.type))
+    return resident->columns.lookupOrMake(
+        keyOf(data), [&]() -> arrow::Result<CacheEntry<arrow::Array>> {
+          ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> rebased,
+                                makingRoom([&] { return encodedAtRowZero(array); }));
+          const auto &validity = rebased->data()->buffers[0];
+          int64_t copied = validity && !validity->parent() ? validity->size() : 0;
+          return CacheEntry<arrow::Array>{rebased, copied};
+        });
 
   return resident->columns.lookupOrMake(
       keyOf(data), [&]() -> arrow::Result<CacheEntry<arrow::Array>> {

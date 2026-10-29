@@ -9,6 +9,7 @@
 #include "meld/Execution/BuildSideTable.h"
 
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/EncodedColumn.h"
 
 #include "llvm/ADT/STLExtras.h"
 
@@ -24,6 +25,9 @@ namespace {
 /// One key column of one fragment, as the runtime reads it. An array that
 /// does not start at row zero is compacted, a unit reading from row zero.
 arrow::Result<MeldColumn> keyColumn(std::shared_ptr<arrow::Array> &array) {
+  if (encodedTypeOf(*array->type()))
+    return arrow::Status::NotImplemented("no pairing on an encoded column on the build side yet");
+
   if (array->offset() != 0) {
     ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
   }

@@ -11,6 +11,7 @@
 #include "HashGroupTable.h"
 
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/FragmentCache.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -34,15 +35,22 @@ struct ColumnBuffers {
 
 /// An input array's buffers. Arrow's own offset is not passed on, so an
 /// array that does not start at row zero is copied into one that does; that
-/// is rare, and the alternative is a shift in every generated load.
-arrow::Result<ColumnBuffers> inputBuffers(std::shared_ptr<arrow::Array> &array) {
+/// is rare, and the alternative is a shift in every generated load. An
+/// encoded array has no values pointer; its channels are added to `channels`.
+arrow::Result<ColumnBuffers> inputBuffers(std::shared_ptr<arrow::Array> &array,
+                                          SmallVectorImpl<void *> &channels) {
+  const EncodedType *encoded = encodedTypeOf(*array->type());
   if (array->offset() != 0) {
-    ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
+    ARROW_ASSIGN_OR_RAISE(array, encoded ? encodedAtRowZero(array) : arrow::Concatenate({array}));
+    encoded = encodedTypeOf(*array->type());
   }
 
   const arrow::ArrayData &data = *array->data();
   ColumnBuffers buffers;
-  if (data.buffers.size() > 1 && data.buffers[1])
+  if (encoded)
+    for (const EncodedChannel &channel : encoded->channels())
+      channels.push_back(const_cast<uint8_t *>(channel.buffer->data()));
+  else if (data.buffers.size() > 1 && data.buffers[1])
     buffers.values = const_cast<void *>(static_cast<const void *>(data.buffers[1]->data()));
   // Arrow leaves the validity bitmap out when nothing is NULL, and a unit
   // reads the absence as exactly that.
@@ -129,12 +137,15 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
   prepared->fragmentColumns.reserve(fragments.size());
   for (const auto &fragment : fragments) {
     SmallVector<ColumnBuffers> inputs;
+    SmallVector<void *> channels;
     for (int column = 0; column < fragment->num_columns(); ++column) {
       prepared->inputArrays.push_back(fragment->column(column));
-      ARROW_ASSIGN_OR_RAISE(ColumnBuffers buffers, inputBuffers(prepared->inputArrays.back()));
+      ARROW_ASSIGN_OR_RAISE(ColumnBuffers buffers,
+                            inputBuffers(prepared->inputArrays.back(), channels));
       inputs.push_back(buffers);
     }
     prepared->fragmentColumns.push_back(flatten(inputs));
+    llvm::append_range(prepared->fragmentColumns.back(), channels);
     prepared->inputRows.push_back(fragment->num_rows());
   }
   // Taken after the last fragment is in, because growing the vector of them
