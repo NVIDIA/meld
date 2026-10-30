@@ -71,7 +71,13 @@ add_mlir_library(MLIRMeldExecution
 
 if(MELD_ENABLE_NVPTX)
   llvm_update_compile_flags(MLIRMeldExecution)
-  target_link_libraries(MLIRMeldExecution PUBLIC ${MELD_NVPTX_LIBS})
+  # Respect the LLVM package's shared/static component selection. Mixing
+  # a shared LLVM with static copies of its backends duplicates registries.
+  if(LLVM_LINK_LLVM_DYLIB)
+    llvm_config(MLIRMeldExecution USE_SHARED NVPTX)
+  else()
+    llvm_config(MLIRMeldExecution NVPTX)
+  endif()
 endif()
 
 if(MELD_ENABLE_CUDA)
