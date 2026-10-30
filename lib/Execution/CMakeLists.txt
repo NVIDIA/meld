@@ -3,6 +3,7 @@ set(MELD_EXECUTION_SOURCES
   AnswerDecode.cpp
   AnswerOrdering.cpp
   ArrowTable.cpp
+  BoundTable.cpp
   BuildSideTable.cpp
   ChunkReduction.cpp
   CompilationPipeline.cpp
