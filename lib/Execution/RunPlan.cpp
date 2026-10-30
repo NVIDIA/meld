@@ -712,7 +712,8 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
                   std::move(keyColumns),
                   buildSidesOf(rootOp),
                   decodedColumnsOf(rootOp.getRelationType(), dictionaries),
-                  std::move(*ordering)};
+                  std::move(*ordering),
+                  ""};
   if (shape.aggregation.groups())
     shape.groupTable = chooseGroupTable(answer.aggregateOp).str();
 
