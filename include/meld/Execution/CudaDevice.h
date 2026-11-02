@@ -41,6 +41,8 @@
 
 namespace mlir::meld {
 
+struct Fragment;
+
 /// How a kernel is spread over the GPU. Zero for either is a request to
 /// choose one from the rows there are to get through.
 struct GpuLaunchShape {
@@ -89,7 +91,7 @@ public:
 /// on the card, room there for the rows a unit may write, and the group
 /// table over that room when the unit groups.
 ///
-/// The columns are the card's copies of Arrow's host buffers, taken from
+/// The columns are the card's copies of their host buffers, taken from
 /// `DeviceFragmentCache` and copied over only where it has not got them.
 /// Reading the answer back is a copy out every time, because the answer is
 /// new. Keeping a whole pipeline's columns on the card rather than its
@@ -157,11 +159,12 @@ public:
   /// What runs over the buffers is `CudaLaunchExecutor::run`. The two are
   /// separate because they are different work: this moves a launch's worth
   /// of memory, and that launches a kernel.
-  arrow::Result<CudaLaunchExecutor> prepareInputAndOutput(
-      ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
-      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-      GroupShape groups = {}, ArrayRef<std::shared_ptr<arrow::Field>> keyFields = {},
-      ArrayRef<const MeldJoinTable *> joins = {});
+  arrow::Result<CudaLaunchExecutor>
+  prepareInputAndOutput(ArrayRef<const Fragment *> fragments, ArrayRef<int64_t> fragmentCounts,
+                        const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
+                        GroupShape groups = {},
+                        ArrayRef<std::shared_ptr<arrow::Field>> keyFields = {},
+                        ArrayRef<const MeldJoinTable *> joins = {});
 
 private:
   friend class CudaLaunchExecutor;

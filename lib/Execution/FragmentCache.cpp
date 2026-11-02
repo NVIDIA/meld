@@ -10,7 +10,6 @@
 
 #include "meld/Config.h"
 #include "meld/Execution/CudaDevice.h"
-#include "meld/Execution/EncodedColumn.h"
 
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallVector.h"
@@ -18,6 +17,10 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <arrow/api.h>
+#include <arrow/util/bitmap_ops.h>
+
+#include <algorithm>
+#include <cstring>
 
 #include <unistd.h>
 
@@ -55,99 +58,153 @@ int64_t defaultBudget() {
 /// no cache. Holding them means a copy keeps its source alive, which
 /// costs nothing while a query is reading that source anyway.
 struct FragmentColumnKey {
-  llvm::SmallVector<std::shared_ptr<arrow::Buffer>, 2> buffers;
+  llvm::SmallVector<std::shared_ptr<const void>, 2> owners;
+  llvm::SmallVector<const void *, 2> buffers;
   int64_t offset = 0;
   int64_t length = 0;
   arrow::Type::type valueType = arrow::Type::NA;
 
   bool operator==(const FragmentColumnKey &other) const {
-    return buffers == other.buffers && offset == other.offset && length == other.length &&
-           valueType == other.valueType;
+    return buffers == other.buffers && owners == other.owners && offset == other.offset &&
+           length == other.length && valueType == other.valueType;
   }
 };
 
 struct HashFragmentColumn {
   size_t operator()(const FragmentColumnKey &key) const {
     llvm::hash_code hash = llvm::hash_combine(key.offset, key.length, key.valueType);
-    for (const auto &buffer : key.buffers)
-      hash = llvm::hash_combine(hash, buffer.get());
+    for (const void *buffer : key.buffers)
+      hash = llvm::hash_combine(hash, buffer);
     return static_cast<size_t>(hash);
   }
 };
 
-FragmentColumnKey keyOf(const arrow::ArrayData &data) {
+FragmentColumnKey keyOf(const ColumnChunk &chunk, arrow::Type::type type, int64_t offset,
+                        int64_t length) {
   FragmentColumnKey key;
-  key.buffers.assign(data.buffers.begin(), data.buffers.end());
-  if (const EncodedType *encoded = encodedTypeOf(*data.type))
-    for (const EncodedChannel &channel : encoded->channels())
-      key.buffers.push_back(channel.buffer);
-  key.offset = data.offset;
-  key.length = data.length;
-  key.valueType = data.type->id();
+  for (const DataBuffer *buffer : {&chunk.values, &chunk.validity}) {
+    key.owners.push_back(buffer->owner);
+    key.buffers.push_back(buffer->data);
+  }
+  key.offset = offset;
+  key.length = length;
+  key.valueType = type;
   return key;
 }
 
 /// What this machine's memory holds, for every query in the process.
 struct HostResidency {
-  LruCache<FragmentColumnKey, arrow::Array, HashFragmentColumn> columns;
+  LruCache<FragmentColumnKey, FragmentColumn, HashFragmentColumn> columns;
 
   HostResidency() : columns(defaultBudget()) {}
 };
 
 llvm::ManagedStatic<HostResidency> resident;
 
-int64_t bytesOf(const arrow::ArrayData &data) {
-  int64_t bytes = 0;
-  for (const auto &buffer : data.buffers)
-    if (buffer)
-      bytes += buffer->size();
-  return bytes;
+int64_t bytesOf(const FragmentColumn &column) {
+  return column.values.bytes + column.validity.bytes;
 }
 
-/// `array` laid out from row zero: itself when it already is, and the
-/// copy the cache holds of it when it is not.
-arrow::Result<std::shared_ptr<arrow::Array>> atRowZero(const std::shared_ptr<arrow::Array> &array) {
-  const arrow::ArrayData &data = *array->data();
-  if (data.offset == 0)
-    return array;
-
-  // Only a validity bitmap off a byte boundary is copied; the rest are
-  // slices of what the array holds.
-  if (encodedTypeOf(*data.type))
-    return resident->columns.lookupOrMake(
-        keyOf(data), [&]() -> arrow::Result<CacheEntry<arrow::Array>> {
-          ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> rebased,
-                                makingRoom([&] { return encodedAtRowZero(array); }));
-          const auto &validity = rebased->data()->buffers[0];
-          int64_t copied = validity && !validity->parent() ? validity->size() : 0;
-          return CacheEntry<arrow::Array>{rebased, copied};
-        });
-
-  return resident->columns.lookupOrMake(
-      keyOf(data), [&]() -> arrow::Result<CacheEntry<arrow::Array>> {
-        // Concatenating the one array is how Arrow is asked for a copy
-        // that owns its buffers and so begins at their front. Room for
-        // it comes out of the copies already held if it has to.
-        ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> copied,
-                              makingRoom([&] { return arrow::Concatenate({array}); }));
-        return CacheEntry<arrow::Array>{copied, bytesOf(*copied->data())};
-      });
+/// `column` with every buffer of it held by `entry`, so that the cache does
+/// not let go of the entry while a fragment is reading it.
+FragmentColumn heldBy(const std::shared_ptr<FragmentColumn> &entry) {
+  FragmentColumn held = *entry;
+  for (DataBuffer *buffer : {&held.values, &held.validity})
+    if (buffer->present())
+      buffer->owner = entry;
+  return held;
 }
 
-/// `rows` with every column of it laid out from row zero, which is the
-/// batch itself where nothing had to move.
-arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-atRowZero(const std::shared_ptr<arrow::RecordBatch> &rows) {
-  arrow::ArrayVector columns;
-  bool moved = false;
-  for (const auto &column : rows->columns()) {
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> read, atRowZero(column));
-    moved |= read != column;
-    columns.push_back(std::move(read));
+arrow::Result<DataBuffer> copyOfBits(const DataBuffer &bits, int64_t offset, int64_t rows) {
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> copied, makingRoom([&] {
+                          return arrow::internal::CopyBitmap(
+                              arrow::default_memory_pool(), static_cast<const uint8_t *>(bits.data),
+                              offset, rows);
+                        }));
+  return DataBuffer::host(std::move(copied));
+}
+
+/// `rows` bits of `bits` from bit `offset`, from a byte of their own: a
+/// window on them where `offset` starts a byte, and a copy where it does
+/// not.
+arrow::Result<DataBuffer> bitsFrom(const DataBuffer &bits, int64_t offset, int64_t rows) {
+  if (!bits.present() || offset % 8 == 0)
+    return bits.from(offset / 8);
+  return copyOfBits(bits, offset, rows);
+}
+
+/// The rows `rows` from `row` of `chunk`'s plain column, from row zero:
+/// the chunk's own buffers where they start there, and the copy the cache
+/// holds of them where they do not.
+arrow::Result<FragmentColumn> plainAt(const BoundColumn &column, const ColumnChunk &chunk,
+                                      int64_t row, int64_t rows) {
+  int64_t start = chunk.offset + row;
+  if (start == 0)
+    return FragmentColumn{chunk.values, chunk.validity, {}};
+
+  const arrow::DataType &type = *column.field->type();
+  int64_t bits = type.id() == arrow::Type::BOOL
+                     ? 1
+                     : static_cast<const arrow::FixedWidthType &>(type).bit_width();
+
+  ARROW_ASSIGN_OR_RAISE(
+      std::shared_ptr<FragmentColumn> entry,
+      resident->columns.lookupOrMake(
+          keyOf(chunk, type.id(), start, rows), [&]() -> arrow::Result<CacheEntry<FragmentColumn>> {
+            auto copied = std::make_shared<FragmentColumn>();
+            if (bits == 1) {
+              ARROW_ASSIGN_OR_RAISE(copied->values, copyOfBits(chunk.values, start, rows));
+            } else {
+              int64_t bytes = rows * bits / 8;
+              ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> values,
+                                    makingRoom([&] { return arrow::AllocateBuffer(bytes); }));
+              std::memcpy(values->mutable_data(),
+                          static_cast<const uint8_t *>(chunk.values.data) + start * bits / 8,
+                          bytes);
+              copied->values = DataBuffer::host(std::move(values));
+            }
+            if (chunk.validity.present()) {
+              ARROW_ASSIGN_OR_RAISE(copied->validity, copyOfBits(chunk.validity, start, rows));
+            }
+            return CacheEntry<FragmentColumn>{copied, bytesOf(*copied)};
+          }));
+  return heldBy(entry);
+}
+
+/// The rows `rows` from `row` of `chunk`'s encoded column, which start a
+/// chunk of its scheme: its channels from that chunk on, and its validity
+/// from that row, which is the cache's copy where it does not start a byte.
+arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnChunk &chunk,
+                                        int64_t row, int64_t rows) {
+  int64_t chunkRows = column.encoding->chunkRows;
+  if (row % chunkRows != 0)
+    return arrow::Status::Invalid("a fragment of an encoded column starts at row ", row,
+                                  ", which does not start a chunk of ", chunkRows, " rows");
+
+  FragmentColumn sliced;
+  for (const EncodedChannel &channel : chunk.channels) {
+    int64_t from = row / chunkRows * channel.bytesPerChunk + row * channel.bytesPerRow;
+    if (from > channel.buffer.bytes)
+      return arrow::Status::Invalid("an encoded column's channel ends before row ", row);
+    sliced.channels.push_back(channel.buffer.from(from));
   }
-  if (!moved)
-    return rows;
-  return arrow::RecordBatch::Make(rows->schema(), rows->num_rows(), std::move(columns));
+
+  if (row % 8 == 0 || !chunk.validity.present()) {
+    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, row, rows));
+    return sliced;
+  }
+
+  ARROW_ASSIGN_OR_RAISE(
+      std::shared_ptr<FragmentColumn> entry,
+      resident->columns.lookupOrMake(keyOf(chunk, arrow::Type::NA, row, rows),
+                                     [&]() -> arrow::Result<CacheEntry<FragmentColumn>> {
+                                       auto copied = std::make_shared<FragmentColumn>();
+                                       ARROW_ASSIGN_OR_RAISE(copied->validity,
+                                                             copyOfBits(chunk.validity, row, rows));
+                                       return CacheEntry<FragmentColumn>{copied, bytesOf(*copied)};
+                                     }));
+  sliced.validity = heldBy(entry).validity;
+  return sliced;
 }
 
 void reportLine(llvm::raw_ostream &stream, StringRef memory, const CacheStatistics &statistics) {
@@ -158,19 +215,46 @@ void reportLine(llvm::raw_ostream &stream, StringRef memory, const CacheStatisti
 
 } // namespace
 
-arrow::Result<std::vector<Fragment>> HostFragmentCache::fragmentsOf(const arrow::Table &table,
+arrow::Result<std::vector<Fragment>> HostFragmentCache::fragmentsOf(const BoundTable &table,
                                                                     StringRef origin, int64_t cap) {
+  // A fragment lies within one chunk of every column, so it ends wherever
+  // any column's chunk does, and after `cap` rows of one.
+  std::vector<int64_t> ends{table.rows};
+  for (const BoundColumn &column : table.columns) {
+    int64_t end = 0;
+    for (const ColumnChunk &chunk : column.chunks)
+      ends.push_back(end += chunk.rows);
+  }
+  llvm::sort(ends);
+  ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
+
+  // Where each column is: the chunk the next fragment starts in, and the
+  // row that chunk starts at.
+  std::vector<size_t> chunkOf(table.columns.size(), 0);
+  std::vector<int64_t> chunkStart(table.columns.size(), 0);
+
   std::vector<Fragment> fragments;
-  arrow::TableBatchReader reader(table);
-  if (cap > 0)
-    reader.set_chunksize(cap);
-  while (true) {
-    std::shared_ptr<arrow::RecordBatch> rows;
-    ARROW_RETURN_NOT_OK(reader.ReadNext(&rows));
-    if (!rows)
-      break;
-    ARROW_ASSIGN_OR_RAISE(rows, atRowZero(rows));
-    fragments.push_back(Fragment{std::move(rows), origin});
+  int64_t start = 0;
+  for (int64_t end : ends) {
+    for (; start < end; start = std::min(end, cap > 0 ? start + cap : end)) {
+      int64_t rows = std::min(end, cap > 0 ? start + cap : end) - start;
+      Fragment fragment;
+      fragment.rows = rows;
+      fragment.origin = origin;
+      for (auto [index, column] : llvm::enumerate(table.columns)) {
+        while (chunkStart[index] + column.chunks[chunkOf[index]].rows <= start) {
+          chunkStart[index] += column.chunks[chunkOf[index]].rows;
+          ++chunkOf[index];
+        }
+        const ColumnChunk &chunk = column.chunks[chunkOf[index]];
+        int64_t row = start - chunkStart[index];
+        ARROW_ASSIGN_OR_RAISE(FragmentColumn read, column.encoded()
+                                                       ? encodedAt(column, chunk, row, rows)
+                                                       : plainAt(column, chunk, row, rows));
+        fragment.columns.push_back(std::move(read));
+      }
+      fragments.push_back(std::move(fragment));
+    }
   }
   return fragments;
 }

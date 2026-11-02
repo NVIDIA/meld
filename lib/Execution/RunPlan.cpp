@@ -21,7 +21,6 @@
 #include "meld/Execution/CpuLaunchExecutor.h"
 #include "meld/Execution/CudaDevice.h"
 #include "meld/Execution/CudfRunner.h"
-#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/GroupTable.h"
@@ -81,12 +80,12 @@ struct KeyColumn {
 /// many of them each input was given. One launch on a GPU, one thread's
 /// work on the CPU.
 struct Launch {
-  SmallVector<std::shared_ptr<arrow::RecordBatch>> fragments;
+  SmallVector<const Fragment *> fragments;
   SmallVector<int64_t> fragmentCounts;
 
   /// Adds `input`'s fragments after the ones already here, which is what
   /// makes it the next input the unit reads.
-  void addInput(ArrayRef<std::shared_ptr<arrow::RecordBatch>> input) {
+  void addInput(ArrayRef<const Fragment *> input) {
     llvm::append_range(fragments, input);
     fragmentCounts.push_back(static_cast<int64_t>(input.size()));
   }
@@ -99,7 +98,7 @@ struct Launch {
 
     int64_t total = 0;
     for (const auto &fragment : ArrayRef(fragments).slice(first, fragmentCounts[input]))
-      total += fragment->num_rows();
+      total += fragment->rows;
     return total;
   }
 
@@ -144,12 +143,12 @@ struct Launch {
 /// contiguous shares and each thread reads its own. Fewer, larger calls
 /// than there are fragments, which is also fewer rows of running totals
 /// left for the folding.
-std::vector<SmallVector<std::shared_ptr<arrow::RecordBatch>>>
-sharesOf(ArrayRef<Fragment> fragments, Target target, unsigned devices, unsigned threads) {
+std::vector<SmallVector<const Fragment *>> sharesOf(ArrayRef<Fragment> fragments, Target target,
+                                                    unsigned devices, unsigned threads) {
   if (fragments.empty())
     return {};
 
-  std::vector<SmallVector<std::shared_ptr<arrow::RecordBatch>>> shares;
+  std::vector<SmallVector<const Fragment *>> shares;
   if (target != Target::Cpu) {
     // Hashing the origin rather than counting the fragments off is what
     // ties a file to a device: the same file is read by the same card
@@ -158,18 +157,17 @@ sharesOf(ArrayRef<Fragment> fragments, Target target, unsigned devices, unsigned
     unsigned deviceCount = std::max(1u, devices);
     shares.resize(deviceCount);
     for (const Fragment &fragment : fragments)
-      shares[llvm::hash_value(fragment.origin) % deviceCount].push_back(fragment.rows);
+      shares[llvm::hash_value(fragment.origin) % deviceCount].push_back(&fragment);
   } else {
     unsigned workers = std::max(1u, std::min<unsigned>(threads, fragments.size()));
     shares.resize(workers);
     for (auto [index, fragment] : llvm::enumerate(fragments)) {
       // Contiguous shares, the first few a fragment longer where the
       // fragments do not divide evenly among the threads.
-      shares[index * workers / fragments.size()].push_back(fragment.rows);
+      shares[index * workers / fragments.size()].push_back(&fragment);
     }
   }
-  llvm::erase_if(shares,
-                 [](ArrayRef<std::shared_ptr<arrow::RecordBatch>> share) { return share.empty(); });
+  llvm::erase_if(shares, [](ArrayRef<const Fragment *> share) { return share.empty(); });
   return shares;
 }
 
@@ -194,7 +192,7 @@ std::vector<Launch> launchesOf(ArrayRef<std::vector<Fragment>> inputs, Target ta
   }
 
   for (const auto &input : inputs.drop_front()) {
-    auto whole = llvm::map_to_vector(input, [](const Fragment &fragment) { return fragment.rows; });
+    auto whole = llvm::map_to_vector(input, [](const Fragment &fragment) { return &fragment; });
     for (Launch &launch : launches)
       launch.addInput(whole);
   }
@@ -298,7 +296,7 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 }
 
 /// Runs one launch over room enough for what it turns out to hold, and
-/// returns the rows it produced. `attempt` is the launch itself, given the
+/// returns the rows it produced, wherever they are. `attempt` is the launch itself, given the
 /// room for its output buffers and the probe limit of the table over them.
 ///
 /// The one place a reported code is read, and the two kinds of room are
@@ -309,9 +307,8 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 /// could not put them anywhere to count them — so it is asked for a
 /// bigger one until it fits, and how big is the table's own to say.
 template <typename Attempt>
-arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Target target,
-                  Attempt attempt) {
+arrow::Result<LaunchAnswer> runOverRoomEnough(const CompiledUnit &unit, const Launch &launch,
+                                              int64_t lanes, Target target, Attempt attempt) {
   if (unit.aggregation.groups()) {
     const GroupTableAllocator *allocator = groupTableAllocatorFor(target, unit.groupTable);
     if (!allocator)
@@ -327,7 +324,7 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
 
       const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
       if (!stopped)
-        return std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answered));
+        return answered;
 
       if (stopped->status != meldStatusGroupTableFull)
         return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
@@ -346,7 +343,7 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
 
     const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
     if (!stopped)
-      return std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answered));
+      return answered;
 
     if (stopped->status != meldStatusOutputFull)
       return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
@@ -360,9 +357,8 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
 
 /// Runs a unit over one launch's fragments on this machine and returns the
 /// rows it produced.
-arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
-               const std::shared_ptr<arrow::Schema> &outputSchema) {
+arrow::Result<LaunchAnswer> runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
+                                           const std::shared_ptr<arrow::Schema> &outputSchema) {
   // One thread runs the whole of a launch, so it is the one lane there is.
   return runOverRoomEnough(
       unit, launch, /*lanes=*/1, Target::Cpu,
@@ -381,9 +377,8 @@ runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
 /// and returns the rows it produced. The fragments going over to the card
 /// and their answer coming back is the whole of what this does that the
 /// host does not.
-arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
-               const std::shared_ptr<arrow::Schema> &outputSchema) {
+arrow::Result<LaunchAnswer> runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
+                                           const std::shared_ptr<arrow::Schema> &outputSchema) {
   // Enough lanes for the rows of every fragment, because one launch runs
   // all of them. Of the table the launch reads first: a lane is a row of
   // that one, and the pairs a join makes of it are the lane's to run.
@@ -407,12 +402,12 @@ runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
 /// buffers — which is what lets them run side by side at all, and it is
 /// how the launches were decided: a thread's share of the fragments on the
 /// CPU, a device's on a GPU.
-arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>
+arrow::Result<std::vector<LaunchAnswer>>
 dispatchLaunches(const CompiledUnit &unit, ArrayRef<Launch> launches,
                  const std::shared_ptr<arrow::Schema> &outputSchema) {
   llvm::DefaultThreadPool pool(llvm::hardware_concurrency(std::max<unsigned>(launches.size(), 1)));
 
-  using LaunchResult = arrow::Result<std::shared_ptr<arrow::RecordBatch>>;
+  using LaunchResult = arrow::Result<LaunchAnswer>;
   std::vector<std::shared_future<LaunchResult>> pending;
   pending.reserve(launches.size());
   // By index, because what the task reads has to outlive the loop that
@@ -429,7 +424,7 @@ dispatchLaunches(const CompiledUnit &unit, ArrayRef<Launch> launches,
     }));
   }
 
-  std::vector<std::shared_ptr<arrow::RecordBatch>> results;
+  std::vector<LaunchAnswer> results;
   results.reserve(launches.size());
   for (auto &task : pending) {
     LaunchResult result = task.get();
@@ -764,21 +759,20 @@ FailureOr<std::vector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &
 
 /// `cap` rounded down to whole chunks of every encoded column of `table`,
 /// and to at least one of each, since a fragment of one starts at a chunk.
-int64_t alignedToChunks(const arrow::Table &table, int64_t cap) {
+int64_t alignedToChunks(const BoundTable &table, int64_t cap) {
   if (cap <= 0)
     return cap;
   int64_t chunkRows = 1;
-  for (const auto &field : table.schema()->fields())
-    if (const EncodedType *encoded = encodedTypeOf(*field->type()))
-      chunkRows = std::lcm(chunkRows, encoded->chunkRows());
+  for (const BoundColumn &column : table.columns)
+    if (column.encoding)
+      chunkRows = std::lcm(chunkRows, column.encoding->chunkRows);
   return std::max(cap / chunkRows, int64_t{1}) * chunkRows;
 }
 
 /// Puts the scheme of every encoded column a scan reads beside the plan, and
 /// names it in the scan's `codec.schemes`. The bound tables decide which
 /// columns are encoded, so whatever the plan said before is replaced.
-LogicalResult bindSchemes(ModuleOp module,
-                          const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
+LogicalResult bindSchemes(ModuleOp module, const llvm::StringMap<BoundTable> &tables) {
   MLIRContext *context = module.getContext();
   StringRef attrName = codec::CodecDialect::getSchemesAttrName();
   SmallVector<NamedTableOp> scans;
@@ -794,20 +788,20 @@ LogicalResult bindSchemes(ModuleOp module,
 
     SmallVector<NamedAttribute> schemes;
     for (StringRef column : scanOp.getColumns().getAsValueRange<StringAttr>()) {
-      auto field = table->second->schema()->GetFieldByName(column.str());
-      const EncodedType *encoded = field ? encodedTypeOf(*field->type()) : nullptr;
-      if (!encoded)
+      const BoundColumn *bound = table->second.column(column);
+      if (!bound || !bound->encoding)
         continue;
 
-      FlatSymbolRefAttr &symbol = byScheme[encoded->scheme()];
+      const std::string &scheme = bound->encoding->scheme;
+      FlatSymbolRefAttr &symbol = byScheme[scheme];
       if (!symbol) {
         Block parsed;
-        if (failed(parseSourceString(encoded->scheme(), &parsed, ParserConfig(context))))
+        if (failed(parseSourceString(scheme, &parsed, ParserConfig(context))))
           return failure();
         auto schemeOp = dyn_cast<codec::SchemeOp>(parsed.front());
         if (!schemeOp || parsed.getOperations().size() != 1)
-          return scanOp.emitError() << "column '" << column << "' is bound encoded by '"
-                                    << encoded->scheme() << "', which is not one codec.scheme";
+          return scanOp.emitError() << "column '" << column << "' is bound encoded by '" << scheme
+                                    << "', which is not one codec.scheme";
         schemeOp->remove();
         symbol = FlatSymbolRefAttr::get(symbols.insert(schemeOp));
       }
@@ -819,18 +813,65 @@ LogicalResult bindSchemes(ModuleOp module,
   return success();
 }
 
-#if MELD_ENABLE_CUDF
-bool readsEncoded(const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables) {
-  return llvm::any_of(tables, [](const auto &table) {
-    return llvm::any_of(table.second->schema()->fields(),
-                        [](const auto &field) { return encodedTypeOf(*field->type()); });
-  });
+/// The rows each launch produced, as batches on the host.
+std::vector<std::shared_ptr<arrow::RecordBatch>> batchesOf(std::vector<LaunchAnswer> answers) {
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  for (LaunchAnswer &answer : answers)
+    batches.push_back(std::get<std::shared_ptr<arrow::RecordBatch>>(std::move(answer)));
+  return batches;
 }
-#endif
+
+/// Folding, compacting and assembling the answer, on the host: everything
+/// a root does once every launch is in.
+arrow::Result<std::shared_ptr<arrow::Table>>
+finishOnHost(const RootShape &shape, std::vector<std::shared_ptr<arrow::RecordBatch>> results) {
+  if (shape.aggregation.aggregates) {
+    // Each launch left rows of running totals behind, which is what kept
+    // them independent: one row per group it met, and a launch that
+    // groups by nothing meets the one group. Folding the rows a group
+    // was left by different launches is the rest of the aggregate, and
+    // small enough to do here — and there is nothing left of it at all
+    // where one launch saw every fragment.
+    ARROW_ASSIGN_OR_RAISE(auto combined,
+                          combinePartials(results, shape.aggregation, shape.unitOutputSchema));
+    results = {std::move(combined)};
+  }
+
+  // A launch every row of which was filtered out contributes nothing, and
+  // an empty batch in the result is only noise.
+  llvm::erase_if(results, [](const std::shared_ptr<arrow::RecordBatch> &rows) {
+    return rows->num_rows() == 0;
+  });
+
+  // Where the root asked for its columns in an order of its own, or for
+  // an average, this is the whole of what that costs. It is left until
+  // here because a measure is not what it will answer with until the
+  // launches have been folded together — least of all an average, which
+  // is not even the column it will answer from — and a key is not where
+  // it will answer from.
+  if (!shape.answerColumns.empty())
+    for (auto &rows : results) {
+      ARROW_ASSIGN_OR_RAISE(rows, readAnswer(*rows, shape.answerColumns, shape.answerSchema));
+    }
+
+  ARROW_ASSIGN_OR_RAISE(auto result, arrow::Table::FromRecordBatches(shape.answerSchema, results));
+  if (!shape.decodedColumns.empty()) {
+    ARROW_ASSIGN_OR_RAISE(result, decodeAnswer(*result, shape.decodedColumns));
+  }
+
+  // Last of all, and over the answer's own columns: the rows have to be
+  // every row the root answers with before any of them can be put in
+  // order or counted off, and they are not that until the launches have
+  // been folded and the columns read.
+  if (!shape.ordering.empty()) {
+    ARROW_ASSIGN_OR_RAISE(result, applyOrdering(result, shape.ordering));
+  }
+  return result;
+}
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &shapes,
-                ModuleOp module, const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                ModuleOp module, const llvm::StringMap<BoundTable> &tables,
                 const RunOptions &options) {
   Location loc = module.getLoc();
   std::vector<std::shared_ptr<arrow::Table>> outputs;
@@ -847,11 +888,9 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // whose table was bound without it.
     for (const KeyColumn &key : shape.keyColumns) {
       auto table = key.table.empty() ? tables.end() : tables.find(key.table);
-      auto field =
-          table == tables.end() ? nullptr : table->second->schema()->GetFieldByName(key.column);
-      if (field)
-        field = field->WithType(decodedTypeOf(field->type()));
-      unit->keyFields.push_back(std::move(field));
+      const BoundColumn *column =
+          table == tables.end() ? nullptr : table->second.column(key.column);
+      unit->keyFields.push_back(column ? column->field : nullptr);
     }
 
     // One table is bound per name, and two scans may read different
@@ -866,15 +905,15 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       if (table == tables.end())
         fatal(Twine("no table bound to '") + input.tableName + "'");
 
-      auto read =
-          selectColumns(*table->second, input.schema, Twine("table '") + input.tableName + "'");
+      BoundTable read =
+          selectColumns(table->second, input.schema, Twine("table '") + input.tableName + "'");
 
       // Fragmenting a table finer only buys anything for the one that is
       // dealt out between the calls, which is the first. The others are
       // read whole by every call however they arrive, so they are left
       // as they came.
-      int64_t cap = inputs.empty() ? alignedToChunks(*read, options.chunkRows) : 0;
-      auto fragments = HostFragmentCache::fragmentsOf(*read, input.tableName, cap);
+      int64_t cap = inputs.empty() ? alignedToChunks(read, options.chunkRows) : 0;
+      auto fragments = HostFragmentCache::fragmentsOf(read, input.tableName, cap);
       if (!fragments.ok())
         return emitError(loc) << "could not read '" << input.tableName
                               << "' in fragments: " << fragments.status().message();
@@ -895,10 +934,11 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // Built before any launch and read by all of them.
     std::vector<BuildSideTable> built;
     for (const BuildSide &side : shape.joins) {
-      auto rows = llvm::map_to_vector(inputs[side.input],
-                                      [](const Fragment &fragment) { return fragment.rows; });
+      auto fragments = llvm::map_to_vector(inputs[side.input],
+                                           [](const Fragment &fragment) { return &fragment; });
 
-      auto table = BuildSideTable::buildOver(rows, side.keyColumns);
+      auto table =
+          BuildSideTable::buildOver(fragments, *shape.inputs[side.input].schema, side.keyColumns);
       if (!table.ok())
         return emitError(loc) << "could not build a join's table: " << table.status().message();
 
@@ -930,63 +970,10 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     if (!results.ok())
       return emitError(loc) << "could not run the plan: " << results.status().message();
 
-    if (shape.aggregation.aggregates) {
-      // Each launch left rows of running totals behind, which is what kept
-      // them independent: one row per group it met, and a launch that
-      // groups by nothing meets the one group. Folding the rows a group
-      // was left by different launches is the rest of the aggregate, and
-      // small enough to do here — and there is nothing left of it at all
-      // where one launch saw every fragment.
-      auto combined = combinePartials(*results, shape.aggregation, shape.unitOutputSchema);
-      if (!combined.ok())
-        return emitError(loc) << "could not combine the running totals: "
-                              << combined.status().message();
-
-      results = std::vector<std::shared_ptr<arrow::RecordBatch>>{*combined};
-    }
-
-    // A launch every row of which was filtered out contributes nothing, and
-    // an empty batch in the result is only noise.
-    llvm::erase_if(*results, [](const std::shared_ptr<arrow::RecordBatch> &rows) {
-      return rows->num_rows() == 0;
-    });
-
-    // Where the root asked for its columns in an order of its own, or for
-    // an average, this is the whole of what that costs. It is left until
-    // here because a measure is not what it will answer with until the
-    // launches have been folded together — least of all an average, which
-    // is not even the column it will answer from — and a key is not where
-    // it will answer from.
-    if (!shape.answerColumns.empty()) {
-      for (auto &rows : *results) {
-        auto read = readAnswer(*rows, shape.answerColumns, shape.answerSchema);
-        if (!read.ok())
-          return emitError(loc) << "could not assemble the result: " << read.status().message();
-        rows = *read;
-      }
-    }
-
-    auto result = arrow::Table::FromRecordBatches(shape.answerSchema, *results);
-    if (!result.ok())
-      return emitError(loc) << "could not assemble the result: " << result.status().message();
-
-    if (!shape.decodedColumns.empty()) {
-      result = decodeAnswer(**result, shape.decodedColumns);
-      if (!result.ok())
-        return emitError(loc) << "could not assemble the result: " << result.status().message();
-    }
-
-    // Last of all, and over the answer's own columns: the rows have to be
-    // every row the root answers with before any of them can be put in
-    // order or counted off, and they are not that until the launches have
-    // been folded and the columns read.
-    if (!shape.ordering.empty()) {
-      result = applyOrdering(*result, shape.ordering);
-      if (!result.ok())
-        return emitError(loc) << "could not order the result: " << result.status().message();
-    }
-
-    outputs.push_back(*result);
+    auto finished = finishOnHost(shape, batchesOf(std::move(*results)));
+    if (!finished.ok())
+      return emitError(loc) << "could not assemble the result: " << finished.status().message();
+    outputs.push_back(std::move(*finished));
   }
   return outputs;
 }
@@ -1095,11 +1082,20 @@ FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &in
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
-                    const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
-                    const DictionaryMap &dictionaries, const RunOptions &options) {
+                    const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
+                    const RunOptions &options) {
   if (!isAvailable(options.target))
     return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
                                       << " target: " << unavailableBecause(options.target);
+
+  for (const auto &table : tables) {
+    if (arrow::Status bound = checkBound(table.second); !bound.ok())
+      return emitError(module.getLoc())
+             << "table '" << table.first() << "' is not bound right: " << bound.message();
+    if (table.second.onDevice())
+      return emitError(module.getLoc()) << "no target reads a column on the GPU yet, and table '"
+                                        << table.first() << "' has one there";
+  }
 
   // Before anything is read, because what the caches may hold decides what
   // this run has to copy.
@@ -1115,9 +1111,16 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   // applies to it.
 #if MELD_ENABLE_CUDF
   if (options.target == Target::Cudf) {
-    if (readsEncoded(tables))
-      return emitError(module.getLoc()) << "cuDF reads no encoded column";
-    return runPlanWithCudf(module, tables, dictionaries);
+    llvm::StringMap<std::shared_ptr<arrow::Table>> arrowTables;
+    for (const auto &table : tables) {
+      if (table.second.encoded())
+        return emitError(module.getLoc()) << "cuDF reads no encoded column";
+      auto converted = table.second.toArrow();
+      if (!converted.ok())
+        return emitError(module.getLoc()) << converted.status().message();
+      arrowTables[table.first()] = *converted;
+    }
+    return runPlanWithCudf(module, arrowTables, dictionaries);
   }
 #endif
 
@@ -1133,4 +1136,19 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return failure();
 
   return runCompiledPlan(*compiledPlan, *shapes, module, tables, options);
+}
+
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
+                    const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
+                    const DictionaryMap &dictionaries, const RunOptions &options) {
+  llvm::StringMap<BoundTable> bound;
+  for (const auto &table : tables) {
+    auto converted = BoundTable::fromArrow(*table.second);
+    if (!converted.ok())
+      return emitError(module.getLoc())
+             << "could not bind table '" << table.first() << "': " << converted.status().message();
+    bound[table.first()] = std::move(*converted);
+  }
+  return runPlan(module, inputs, bound, dictionaries, options);
 }

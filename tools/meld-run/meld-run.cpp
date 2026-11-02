@@ -16,6 +16,7 @@
 #include "meld/Config.h"
 #include "meld/Dialect/Codec/IR/CodecOps.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Execution/BoundTable.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/FragmentCache.h"
@@ -300,7 +301,7 @@ int main(int argc, char **argv) {
   if (failed(bind))
     return 1;
 
-  llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
+  llvm::StringMap<BoundTable> tables;
   for (const auto &[name, schema] : *bind) {
     auto path = pathsByTable.find(name);
     if (path == pathsByTable.end()) {
@@ -316,28 +317,35 @@ int main(int argc, char **argv) {
       return 1;
     }
 
+    if (printInputs)
+      llvm::outs() << name << " = " << (*table)->ToString() << "\n";
+
+    auto bound = BoundTable::fromArrow(**table);
+    if (!bound.ok()) {
+      llvm::errs() << "meld-run: could not bind table '" << name
+                   << "': " << bound.status().message() << "\n";
+      return 1;
+    }
+
     for (const auto &[columnName, schemeOp] : encodingsByTable.lookup(name)) {
-      int index = (*table)->schema()->GetFieldIndex(columnName);
-      if (index < 0) {
+      auto column = llvm::find_if(bound->columns, [&](const BoundColumn &column) {
+        return column.field->name() == columnName;
+      });
+      if (column == bound->columns.end()) {
         llvm::errs() << "meld-run: --encode names column '" << columnName << "' of table '" << name
                      << "', which the plan does not read\n";
         return 1;
       }
-      auto encoded = encodeColumn(*(*table)->column(index), schemeOp);
-      if (encoded.ok())
-        table = (*table)->SetColumn(index, (*table)->field(index)->WithType((*encoded)->type()),
-                                    *encoded);
-      if (!encoded.ok() || !table.ok()) {
+      auto encoded = encodeColumn(*column, schemeOp);
+      if (!encoded.ok()) {
         llvm::errs() << "meld-run: could not encode '" << columnName << "' of table '" << name
-                     << "': " << (encoded.ok() ? table.status() : encoded.status()).message()
-                     << "\n";
+                     << "': " << encoded.status().message() << "\n";
         return 1;
       }
+      *column = std::move(*encoded);
     }
 
-    if (printInputs)
-      llvm::outs() << name << " = " << (*table)->ToString() << "\n";
-    tables[name] = *table;
+    tables[name] = std::move(*bound);
   }
 
   for (const auto &encoded : encodingsByTable)

@@ -13,8 +13,8 @@
 #include "HashGroupTable.h"
 
 #include "meld/Execution/DeviceMemory.h"
-#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/FragmentCache.h"
 #include "meld/Runtime/DeviceRuntime.h"
 #include "meld/Runtime/GroupTable.h"
 
@@ -144,19 +144,31 @@ namespace {
 
 /// The buffers of one column as they sit on the device.
 ///
-/// Shared rather than owned outright, because an input column has two
+/// Held rather than owned outright, because an input column has two
 /// holders: the launch reading it, and the card's cache keeping it for the
 /// next one. Either may let go first, and the allocation goes when the
 /// last of them does.
-struct DeviceColumn {
-  std::shared_ptr<DeviceMemory> values;
-  std::shared_ptr<DeviceMemory> validity;
-  bool hasValidity = false;
+struct CardColumn {
+  DataBuffer values;
+  /// Absent where the column has no NULLs.
+  DataBuffer validity;
+};
+
+/// A host buffer a copy on a card was made from: what owns it, and which of
+/// its bytes were copied.
+struct HostBufferKey {
+  std::shared_ptr<const void> owner;
+  const void *data = nullptr;
+  int64_t bytes = 0;
+
+  bool operator==(const HostBufferKey &other) const {
+    return owner == other.owner && data == other.data && bytes == other.bytes;
+  }
 };
 
 struct HashHostBuffer {
-  size_t operator()(const std::shared_ptr<arrow::Buffer> &buffer) const {
-    return std::hash<const void *>()(buffer.get());
+  size_t operator()(const HostBufferKey &key) const {
+    return llvm::hash_combine(key.owner.get(), key.data, key.bytes);
   }
 };
 
@@ -179,7 +191,7 @@ struct HashHostBuffer {
 struct CardResidency {
   CUdevice card = 0;
   CUcontext context = nullptr;
-  LruCache<std::shared_ptr<arrow::Buffer>, DeviceMemory, HashHostBuffer> columns;
+  LruCache<HostBufferKey, DeviceMemory, HashHostBuffer> columns;
 
   CardResidency(CUdevice card, int64_t budget) : card(card), columns(budget) {}
 
@@ -295,21 +307,21 @@ struct DeviceTable {
   DeviceTable(DeviceTable &&) noexcept = default;
   DeviceTable &operator=(DeviceTable &&) noexcept = default;
 
-  std::vector<DeviceColumn> columns;
+  std::vector<CardColumn> columns;
   llvm::SmallVector<CUdeviceptr> pointers;
 
   /// Encoded columns' channel buffers, which follow the last column's pair.
-  std::vector<std::shared_ptr<DeviceMemory>> channels;
+  std::vector<DataBuffer> channels;
 
-  void add(DeviceColumn column) {
-    pointers.push_back(column.values ? column.values->address() : 0);
-    pointers.push_back(column.hasValidity ? column.validity->address() : 0);
+  void add(CardColumn column) {
+    pointers.push_back(reinterpret_cast<CUdeviceptr>(column.values.data));
+    pointers.push_back(reinterpret_cast<CUdeviceptr>(column.validity.data));
     columns.push_back(std::move(column));
   }
 
   void addChannels() {
     for (const auto &channel : channels)
-      pointers.push_back(channel->address());
+      pointers.push_back(reinterpret_cast<CUdeviceptr>(channel.data));
   }
 
   int64_t pointerBytes() const {
@@ -350,55 +362,46 @@ struct DeviceFragments {
   DeviceMemory fragmentCounts;
 };
 
-/// The card's copy of `host`, taken from what it is already holding or
+/// The card's copy of `buffer`, taken from what it is already holding or
 /// made and left there.
-arrow::Result<std::shared_ptr<DeviceMemory>>
-columnToDevice(CardResidency &card, const std::shared_ptr<arrow::Buffer> &host) {
-  return card.columns.lookupOrMake(host, [&]() -> arrow::Result<CacheEntry<DeviceMemory>> {
-    ARROW_ASSIGN_OR_RAISE(DeviceMemory copied, DeviceMemory::copyOf(host->data(), host->size()));
-    return CacheEntry<DeviceMemory>{std::make_shared<DeviceMemory>(std::move(copied)),
-                                    reservedFor(host->size())};
-  });
+arrow::Result<DataBuffer> columnToDevice(CardResidency &card, const DataBuffer &buffer) {
+  if (!buffer.present())
+    return buffer;
+  ARROW_ASSIGN_OR_RAISE(
+      std::shared_ptr<DeviceMemory> copy,
+      card.columns.lookupOrMake(
+          HostBufferKey{buffer.owner, buffer.data, buffer.bytes},
+          [&]() -> arrow::Result<CacheEntry<DeviceMemory>> {
+            ARROW_ASSIGN_OR_RAISE(DeviceMemory copied,
+                                  DeviceMemory::copyOf(buffer.data, buffer.bytes));
+            return CacheEntry<DeviceMemory>{std::make_shared<DeviceMemory>(std::move(copied)),
+                                            reservedFor(buffer.bytes)};
+          }));
+  return DataBuffer::device(reinterpret_cast<const void *>(copy->address()), buffer.bytes, copy);
 }
 
 /// Puts one fragment's columns on the device, copying over whatever the
 /// card has not got.
-arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
-                                            CardResidency &card) {
+arrow::Result<DeviceTable> fragmentToDevice(const Fragment &fragment, CardResidency &card) {
   DeviceTable inputs;
-  for (int column = 0; column < fragment.num_columns(); ++column) {
-    // Arrow's own offset is not passed on. The fragments a launch is
-    // given have none, since the host cache lays out any that do; an
-    // array from anywhere else is compacted here, as on the CPU.
-    auto array = fragment.column(column);
-    bool encoded = encodedTypeOf(*array->type());
-    if (array->offset() != 0) {
-      ARROW_ASSIGN_OR_RAISE(array, encoded ? encodedAtRowZero(array) : arrow::Concatenate({array}));
+  for (const FragmentColumn &column : fragment.columns) {
+    CardColumn copied;
+    for (const DataBuffer &channel : column.channels) {
+      ARROW_ASSIGN_OR_RAISE(DataBuffer onCard, columnToDevice(card, channel));
+      inputs.channels.push_back(std::move(onCard));
     }
-    const arrow::ArrayData &data = *array->data();
-
-    DeviceColumn copied;
-    if (encoded) {
-      for (const EncodedChannel &channel : encodedTypeOf(*array->type())->channels()) {
-        ARROW_ASSIGN_OR_RAISE(std::shared_ptr<DeviceMemory> onCard,
-                              columnToDevice(card, channel.buffer));
-        inputs.channels.push_back(std::move(onCard));
-      }
-    } else if (data.buffers.size() > 1 && data.buffers[1]) {
-      ARROW_ASSIGN_OR_RAISE(copied.values, columnToDevice(card, data.buffers[1]));
-    } else {
+    if (column.values.present()) {
+      ARROW_ASSIGN_OR_RAISE(copied.values, columnToDevice(card, column.values));
+    } else if (column.channels.empty()) {
       // Nothing to copy and no buffer to find a copy by, so this one is
       // the launch's own: a column of no values is still a column, and a
       // launch still wants a pointer for it.
       ARROW_ASSIGN_OR_RAISE(DeviceMemory empty, DeviceMemory::zeroed(0));
-      copied.values = std::make_shared<DeviceMemory>(std::move(empty));
+      auto held = std::make_shared<DeviceMemory>(std::move(empty));
+      copied.values = DataBuffer::device(reinterpret_cast<const void *>(held->address()), 0, held);
     }
-    // Arrow leaves the validity bitmap out when nothing is NULL.
-    if (!data.buffers.empty() && data.buffers[0]) {
-      ARROW_ASSIGN_OR_RAISE(copied.validity, columnToDevice(card, data.buffers[0]));
-      copied.hasValidity = true;
-    }
-
+    // A fragment leaves the bitmap out when nothing is NULL.
+    ARROW_ASSIGN_OR_RAISE(copied.validity, columnToDevice(card, column.validity));
     inputs.add(std::move(copied));
   }
   inputs.addChannels();
@@ -407,9 +410,9 @@ arrow::Result<DeviceTable> fragmentToDevice(const arrow::RecordBatch &fragment,
 
 /// Puts every fragment of a launch on the device, along with the two
 /// arrays that say where each one's columns are and how far they run.
-arrow::Result<DeviceFragments>
-inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
-               ArrayRef<int64_t> fragmentCounts, CardResidency &card) {
+arrow::Result<DeviceFragments> inputsToDevice(ArrayRef<const Fragment *> fragments,
+                                              ArrayRef<int64_t> fragmentCounts,
+                                              CardResidency &card) {
   DeviceFragments copied;
 
   llvm::SmallVector<CUdeviceptr> columnTablePointers;
@@ -420,7 +423,7 @@ inputsToDevice(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
                           DeviceMemory::copyOf(table.pointers.data(), table.pointerBytes()));
 
     columnTablePointers.push_back(columnTable.address());
-    rows.push_back(fragment->num_rows());
+    rows.push_back(fragment->rows);
     copied.tables.push_back(std::move(table));
     copied.columnTables.push_back(std::move(columnTable));
   }
@@ -449,6 +452,13 @@ int64_t valuesBytesFor(const arrow::DataType &type, int64_t rows) {
   return arrow::bit_util::BytesForBits(static_cast<int64_t>(fixedWidth.bit_width()) * rows);
 }
 
+/// `bytes` of cleared device memory, which nothing but its holders keeps.
+arrow::Result<DataBuffer> zeroedOnCard(int64_t bytes) {
+  ARROW_ASSIGN_OR_RAISE(DeviceMemory room, DeviceMemory::zeroed(bytes));
+  auto held = std::make_shared<DeviceMemory>(std::move(room));
+  return DataBuffer::device(reinterpret_cast<const void *>(held->address()), bytes, held);
+}
+
 /// Reserves room for `capacity` rows of `schema` on the device and on the
 /// host.
 arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_t capacity) {
@@ -468,13 +478,10 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
 
     // The launch's own, and not the cache's: these are where an answer is
     // written, and an answer is never one a card is already holding.
-    DeviceColumn allocated;
-    ARROW_ASSIGN_OR_RAISE(DeviceMemory room, DeviceMemory::zeroed(values->size()));
-    allocated.values = std::make_shared<DeviceMemory>(std::move(room));
+    CardColumn allocated;
+    ARROW_ASSIGN_OR_RAISE(allocated.values, zeroedOnCard(values->size()));
     if (validity) {
-      ARROW_ASSIGN_OR_RAISE(DeviceMemory bitmap, DeviceMemory::zeroed(validity->size()));
-      allocated.validity = std::make_shared<DeviceMemory>(std::move(bitmap));
-      allocated.hasValidity = true;
+      ARROW_ASSIGN_OR_RAISE(allocated.validity, zeroedOnCard(validity->size()));
     }
 
     outputs.device.add(std::move(allocated));
@@ -692,11 +699,12 @@ arrow::Status outputsToHost(LaunchOutputs &outputs, std::optional<int64_t> effec
                              ? valuesBytesFor(*data->type, *effectivelyWrittenRows)
                              : values.size();
     if (valueBytes > 0) {
-      MELD_CUDA_RETURN_NOT_OK(
-          cuMemcpyDtoH(values.mutable_data(), device.values->address(), valueBytes),
-          "read back a column");
+      MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(values.mutable_data(),
+                                           reinterpret_cast<CUdeviceptr>(device.values.data),
+                                           valueBytes),
+                              "read back a column");
     }
-    if (!device.hasValidity)
+    if (!device.validity.present())
       continue;
 
     // The bits past the rows a unit reported are left as they arrived,
@@ -707,9 +715,10 @@ arrow::Status outputsToHost(LaunchOutputs &outputs, std::optional<int64_t> effec
                                 ? arrow::bit_util::BytesForBits(*effectivelyWrittenRows)
                                 : validity.size();
     if (validityBytes > 0) {
-      MELD_CUDA_RETURN_NOT_OK(
-          cuMemcpyDtoH(validity.mutable_data(), device.validity->address(), validityBytes),
-          "read back a column's validity");
+      MELD_CUDA_RETURN_NOT_OK(cuMemcpyDtoH(validity.mutable_data(),
+                                           reinterpret_cast<CUdeviceptr>(device.validity.data),
+                                           validityBytes),
+                              "read back a column's validity");
     }
   }
   return arrow::Status::OK();
@@ -983,7 +992,7 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
 }
 
 arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
-    ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
+    ArrayRef<const Fragment *> fragments, ArrayRef<int64_t> fragmentCounts,
     const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
     GroupKeyFields keyFields, ArrayRef<const MeldJoinTable *> joins) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
@@ -1012,9 +1021,8 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
     // where the launch writes them is the card's.
     ARROW_ASSIGN_OR_RAISE(SmallVector<MeldColumn> columns, answerColumns(prepared->outputs.host));
     for (auto [column, device] : llvm::zip_equal(columns, prepared->outputs.device.columns)) {
-      column.values = reinterpret_cast<void *>(device.values->address());
-      column.validity =
-          reinterpret_cast<uint8_t *>(device.hasValidity ? device.validity->address() : 0);
+      column.values = const_cast<void *>(device.values.data);
+      column.validity = static_cast<uint8_t *>(const_cast<void *>(device.validity.data));
     }
 
     ARROW_ASSIGN_OR_RAISE(prepared->table, allocator->allocate(columns, prepared->outputs.host,

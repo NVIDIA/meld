@@ -1,4 +1,4 @@
-//===- EncodedColumn.cpp - Encoded columns as Arrow arrays ------*- C++ -*-===//
+//===- EncodedColumn.cpp - Columns encoded by a codec.scheme ----*- C++ -*-===//
 //
 // Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -53,16 +53,19 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> bufferOf(ArrayRef<uint64_t> values
   return std::shared_ptr<arrow::Buffer>(std::move(buffer));
 }
 
-/// The validity of `length` rows from `offset` of `data`, or null when none
+/// The validity of a host chunk's rows from its first, or absent when none
 /// is NULL.
-arrow::Result<std::shared_ptr<arrow::Buffer>> validityOf(const arrow::ArrayData &data,
-                                                         int64_t offset, int64_t length) {
-  const std::shared_ptr<arrow::Buffer> &bitmap = data.buffers.empty() ? nullptr : data.buffers[0];
-  if (!bitmap)
-    return nullptr;
-  if (offset % 8 == 0)
-    return arrow::SliceBuffer(bitmap, offset / 8, arrow::bit_util::BytesForBits(length));
-  return arrow::internal::CopyBitmap(arrow::default_memory_pool(), bitmap->data(), offset, length);
+arrow::Result<DataBuffer> validityOf(const ColumnChunk &chunk) {
+  if (!chunk.validity.present())
+    return DataBuffer{};
+  if (chunk.offset % 8 == 0)
+    return chunk.validity.from(chunk.offset / 8);
+  ARROW_ASSIGN_OR_RAISE(
+      std::shared_ptr<arrow::Buffer> copied,
+      arrow::internal::CopyBitmap(arrow::default_memory_pool(),
+                                  static_cast<const uint8_t *>(chunk.validity.data), chunk.offset,
+                                  chunk.rows));
+  return DataBuffer::host(std::move(copied));
 }
 
 bool isChannel(Value value) { return isa<codec::ChannelsOp>(*value.getUsers().begin()); }
@@ -247,14 +250,12 @@ arrow::Status checkEncodes(codec::SchemeOp scheme, const arrow::DataType &type) 
   return arrow::Status::OK();
 }
 
-/// `makeEncodedArray` past `checkEncodes`, with the scheme already printed.
-arrow::Result<std::shared_ptr<arrow::Array>>
-makeArray(codec::SchemeOp scheme, const std::string &text,
-          std::shared_ptr<arrow::DataType> valueType, int64_t rows,
-          std::vector<std::shared_ptr<arrow::Buffer>> buffers,
-          std::shared_ptr<arrow::Buffer> validity, int64_t nullCount) {
+/// A chunk of `rows` rows encoded by `scheme`, past `checkEncodes`.
+arrow::Result<ColumnChunk> makeChunk(codec::SchemeOp scheme, int64_t rows,
+                                     std::vector<DataBuffer> buffers, DataBuffer validity,
+                                     int64_t nullCount) {
   if (rows < 0)
-    return arrow::Status::Invalid("an encoded array of ", rows, " rows");
+    return arrow::Status::Invalid("an encoded column of ", rows, " rows");
   SmallVector<codec::ChannelBuffer> layout = codec::channelBuffersOf(scheme);
   if (buffers.size() != layout.size())
     return arrow::Status::Invalid("scheme @", scheme.getSymName().str(), " stores ", layout.size(),
@@ -262,7 +263,8 @@ makeArray(codec::SchemeOp scheme, const std::string &text,
 
   int64_t chunkRows = scheme.getChunkSize();
   int64_t chunks = (rows + chunkRows - 1) / chunkRows;
-  std::vector<EncodedChannel> channels;
+  ColumnChunk chunk;
+  chunk.rows = rows;
   for (auto [buffer, channel] : llvm::zip_equal(buffers, layout)) {
     EncodedChannel bound{std::move(buffer)};
     if (auto perChunk = dyn_cast<codec::PerChunkType>(channel.type))
@@ -271,146 +273,79 @@ makeArray(codec::SchemeOp scheme, const std::string &text,
       bound.bytesPerRow = strided.getElementType().getIntOrFloatBitWidth() / 8;
 
     int64_t needed = chunks * bound.bytesPerChunk + rows * bound.bytesPerRow;
-    if (!bound.buffer || bound.buffer->size() < needed)
+    if (!bound.buffer.present() || bound.buffer.bytes < needed)
       return arrow::Status::Invalid("'", channel.field.str(), "' of node ", channel.node,
                                     " of scheme @", scheme.getSymName().str(), " holds ",
-                                    bound.buffer ? bound.buffer->size() : 0, " bytes, not the ",
-                                    needed, " its rows need");
-    channels.push_back(std::move(bound));
+                                    bound.buffer.bytes, " bytes, not the ", needed,
+                                    " its rows need");
+    chunk.channels.push_back(std::move(bound));
   }
 
-  if (!validity)
+  if (!validity.present()) {
     nullCount = 0;
-  else if (validity->size() < arrow::bit_util::BytesForBits(rows))
-    return arrow::Status::Invalid("an encoded array's validity holds ", validity->size(),
+  } else if (validity.bytes < arrow::bit_util::BytesForBits(rows)) {
+    return arrow::Status::Invalid("an encoded column's validity holds ", validity.bytes,
                                   " bytes, fewer than its ", rows, " rows need");
-
-  auto type =
-      std::make_shared<EncodedType>(std::move(valueType), text, chunkRows, std::move(channels));
-  return type->MakeArray(arrow::ArrayData::Make(type, rows, {std::move(validity)}, nullCount));
+  } else if (nullCount < 0 && validity.onDevice()) {
+    return arrow::Status::Invalid("an encoded column's validity is on the GPU, and its NULLs "
+                                  "are not counted");
+  }
+  chunk.validity = std::move(validity);
+  chunk.nullCount = nullCount;
+  return chunk;
 }
 
-arrow::Result<std::shared_ptr<arrow::Array>>
-encodeArray(const arrow::Array &array, codec::SchemeOp scheme, const std::string &text) {
-  const arrow::ArrayData &data = *array.data();
+arrow::Result<ColumnChunk> encodeChunk(const ColumnChunk &plain, codec::SchemeOp scheme) {
   unsigned bytes = scheme.getElementType().getIntOrFloatBitWidth() / 8;
-  std::vector<uint64_t> values(data.length);
-  if (data.length > 0) {
-    const uint8_t *from = data.buffers[1]->data() + data.offset * bytes;
+  std::vector<uint64_t> values(plain.rows);
+  if (plain.rows > 0) {
+    const uint8_t *from = static_cast<const uint8_t *>(plain.values.data) + plain.offset * bytes;
     for (auto [index, value] : llvm::enumerate(values))
       std::memcpy(&value, from + index * bytes, bytes);
   }
 
-  ARROW_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<arrow::Buffer>> buffers,
-                        Encoder(scheme, data.length).encode(std::move(values)));
-  std::shared_ptr<arrow::Buffer> validity;
-  if (array.null_count() != 0) {
-    ARROW_ASSIGN_OR_RAISE(validity, validityOf(data, data.offset, data.length));
-  }
-  return makeArray(scheme, text, array.type(), data.length, std::move(buffers), std::move(validity),
-                   array.null_count());
+  ARROW_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<arrow::Buffer>> encoded,
+                        Encoder(scheme, plain.rows).encode(std::move(values)));
+  std::vector<DataBuffer> buffers;
+  for (auto &buffer : encoded)
+    buffers.push_back(DataBuffer::host(std::move(buffer)));
+  ARROW_ASSIGN_OR_RAISE(DataBuffer validity, validityOf(plain));
+  return makeChunk(scheme, plain.rows, std::move(buffers), std::move(validity), plain.nullCount);
 }
 
 } // namespace
 
-EncodedType::EncodedType(std::shared_ptr<arrow::DataType> valueType, std::string scheme,
-                         int64_t chunkRows, std::vector<EncodedChannel> channels)
-    : arrow::ExtensionType(arrow::struct_({})), valueType_(std::move(valueType)),
-      scheme_(std::move(scheme)), chunkRows_(chunkRows), channels_(std::move(channels)) {}
-
-std::string EncodedType::ToString(bool) const {
-  return "extension<" + std::string(extensionName) + "<" + valueType_->ToString() + ", chunk " +
-         std::to_string(chunkRows_) + ">>";
+arrow::Result<BoundColumn> mlir::meld::makeEncodedColumn(codec::SchemeOp scheme,
+                                                         std::shared_ptr<arrow::Field> field,
+                                                         int64_t rows,
+                                                         std::vector<DataBuffer> channels,
+                                                         DataBuffer validity, int64_t nullCount) {
+  ARROW_RETURN_NOT_OK(checkEncodes(scheme, *field->type()));
+  BoundColumn column;
+  column.field = std::move(field);
+  column.encoding = ColumnEncoding{printed(scheme), scheme.getChunkSize()};
+  ARROW_ASSIGN_OR_RAISE(ColumnChunk chunk, makeChunk(scheme, rows, std::move(channels),
+                                                     std::move(validity), nullCount));
+  column.chunks.push_back(std::move(chunk));
+  return column;
 }
 
-bool EncodedType::ExtensionEquals(const arrow::ExtensionType &other) const {
-  if (other.extension_name() != extensionName)
-    return false;
-  const auto &encoded = static_cast<const EncodedType &>(other);
-  return valueType_->Equals(*encoded.valueType_) && scheme_ == encoded.scheme_ &&
-         chunkRows_ == encoded.chunkRows_;
-}
-
-std::shared_ptr<arrow::Array> EncodedType::MakeArray(std::shared_ptr<arrow::ArrayData> data) const {
-  return std::make_shared<arrow::ExtensionArray>(std::move(data));
-}
-
-arrow::Result<std::shared_ptr<arrow::DataType>>
-EncodedType::Deserialize(std::shared_ptr<arrow::DataType>, const std::string &) const {
-  return arrow::Status::NotImplemented("an encoded column's channels are not read through Arrow "
-                                       "IPC");
-}
-
-const EncodedType *mlir::meld::encodedTypeOf(const arrow::DataType &type) {
-  if (type.id() != arrow::Type::EXTENSION)
-    return nullptr;
-  const auto &extension = static_cast<const arrow::ExtensionType &>(type);
-  if (extension.extension_name() != EncodedType::extensionName)
-    return nullptr;
-  return static_cast<const EncodedType *>(&extension);
-}
-
-std::shared_ptr<arrow::DataType>
-mlir::meld::decodedTypeOf(const std::shared_ptr<arrow::DataType> &type) {
-  const EncodedType *encoded = encodedTypeOf(*type);
-  return encoded ? encoded->valueType() : type;
-}
-
-arrow::Result<std::shared_ptr<arrow::Array>>
-mlir::meld::makeEncodedArray(codec::SchemeOp scheme, std::shared_ptr<arrow::DataType> valueType,
-                             int64_t rows, std::vector<std::shared_ptr<arrow::Buffer>> channels,
-                             std::shared_ptr<arrow::Buffer> validity, int64_t nullCount) {
-  ARROW_RETURN_NOT_OK(checkEncodes(scheme, *valueType));
-  return makeArray(scheme, printed(scheme), std::move(valueType), rows, std::move(channels),
-                   std::move(validity), nullCount);
-}
-
-arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
-mlir::meld::encodeColumn(const arrow::ChunkedArray &column, codec::SchemeOp scheme) {
-  ARROW_RETURN_NOT_OK(checkEncodes(scheme, *column.type()));
-  std::string text = printed(scheme);
-  arrow::ArrayVector chunks;
-  for (const auto &chunk : column.chunks()) {
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> encoded, encodeArray(*chunk, scheme, text));
-    chunks.push_back(std::move(encoded));
+arrow::Result<BoundColumn> mlir::meld::encodeColumn(const BoundColumn &column,
+                                                    codec::SchemeOp scheme) {
+  if (column.encoded() || column.onDevice())
+    return arrow::Status::Invalid("column '", column.field->name(),
+                                  "' is not a plain column in this machine's memory");
+  ARROW_RETURN_NOT_OK(checkEncodes(scheme, *column.field->type()));
+  BoundColumn encoded;
+  encoded.field = column.field;
+  encoded.encoding = ColumnEncoding{printed(scheme), scheme.getChunkSize()};
+  for (const ColumnChunk &chunk : column.chunks) {
+    ARROW_ASSIGN_OR_RAISE(ColumnChunk made, encodeChunk(chunk, scheme));
+    encoded.chunks.push_back(std::move(made));
   }
-  if (chunks.empty()) {
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> empty,
-                          arrow::MakeEmptyArray(column.type()));
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> encoded, encodeArray(*empty, scheme, text));
-    chunks.push_back(std::move(encoded));
+  if (encoded.chunks.empty()) {
+    ARROW_ASSIGN_OR_RAISE(ColumnChunk made, encodeChunk(ColumnChunk{}, scheme));
+    encoded.chunks.push_back(std::move(made));
   }
-  return std::make_shared<arrow::ChunkedArray>(std::move(chunks));
-}
-
-arrow::Result<std::shared_ptr<arrow::Array>>
-mlir::meld::encodedAtRowZero(const std::shared_ptr<arrow::Array> &array) {
-  const arrow::ArrayData &data = *array->data();
-  if (data.offset == 0)
-    return array;
-
-  const EncodedType &type = *encodedTypeOf(*array->type());
-  if (data.offset % type.chunkRows() != 0)
-    return arrow::Status::Invalid("a fragment of an encoded column starts at row ", data.offset,
-                                  ", which does not start a chunk of ", type.chunkRows(), " rows");
-
-  int64_t chunk = data.offset / type.chunkRows();
-  std::vector<EncodedChannel> channels;
-  for (const EncodedChannel &channel : type.channels()) {
-    int64_t from = chunk * channel.bytesPerChunk + data.offset * channel.bytesPerRow;
-    if (from > channel.buffer->size())
-      return arrow::Status::Invalid("an encoded column's channel ends before row ", data.offset);
-    EncodedChannel sliced = channel;
-    if (from != 0)
-      sliced.buffer = arrow::SliceBuffer(channel.buffer, from);
-    channels.push_back(std::move(sliced));
-  }
-
-  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> validity,
-                        validityOf(data, data.offset, data.length));
-  int64_t nullCount = validity ? arrow::kUnknownNullCount : 0;
-  auto rebased = std::make_shared<EncodedType>(type.valueType(), std::string(type.scheme()),
-                                               type.chunkRows(), std::move(channels));
-  return rebased->MakeArray(
-      arrow::ArrayData::Make(rebased, data.length, {std::move(validity)}, nullCount));
+  return encoded;
 }

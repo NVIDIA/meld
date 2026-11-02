@@ -11,7 +11,6 @@
 #include "HashGroupTable.h"
 
 #include "meld/Execution/ArrowTable.h"
-#include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/FragmentCache.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -33,30 +32,21 @@ struct ColumnBuffers {
   void *validity = nullptr;
 };
 
-/// An input array's buffers. Arrow's own offset is not passed on, so an
-/// array that does not start at row zero is copied into one that does; that
-/// is rare, and the alternative is a shift in every generated load. An
-/// encoded array has no values pointer; its channels are added to `channels`.
-arrow::Result<ColumnBuffers> inputBuffers(std::shared_ptr<arrow::Array> &array,
+/// A fragment column's buffers, which start at the fragment's first row.
+/// An encoded column has no values pointer; its channels are added to
+/// `channels`.
+arrow::Result<ColumnBuffers> inputBuffers(const FragmentColumn &column,
                                           SmallVectorImpl<void *> &channels) {
-  const EncodedType *encoded = encodedTypeOf(*array->type());
-  if (array->offset() != 0) {
-    ARROW_ASSIGN_OR_RAISE(array, encoded ? encodedAtRowZero(array) : arrow::Concatenate({array}));
-    encoded = encodedTypeOf(*array->type());
-  }
+  if (column.values.onDevice() || column.validity.onDevice() ||
+      llvm::any_of(column.channels, [](const DataBuffer &channel) { return channel.onDevice(); }))
+    return arrow::Status::NotImplemented("the cpu target reads no column on the GPU");
 
-  const arrow::ArrayData &data = *array->data();
-  ColumnBuffers buffers;
-  if (encoded)
-    for (const EncodedChannel &channel : encoded->channels())
-      channels.push_back(const_cast<uint8_t *>(channel.buffer->data()));
-  else if (data.buffers.size() > 1 && data.buffers[1])
-    buffers.values = const_cast<void *>(static_cast<const void *>(data.buffers[1]->data()));
-  // Arrow leaves the validity bitmap out when nothing is NULL, and a unit
-  // reads the absence as exactly that.
-  if (!data.buffers.empty() && data.buffers[0])
-    buffers.validity = const_cast<void *>(static_cast<const void *>(data.buffers[0]->data()));
-  return buffers;
+  for (const DataBuffer &channel : column.channels)
+    channels.push_back(const_cast<void *>(channel.data));
+  // A column with no bitmap has no NULLs, and a unit reads the absence as
+  // exactly that.
+  return ColumnBuffers{const_cast<void *>(column.values.data),
+                       const_cast<void *>(column.validity.data)};
 }
 
 ColumnBuffers outputBuffers(const arrow::ArrayData &data) {
@@ -87,10 +77,8 @@ struct CpuLaunchExecutor::State {
   int64_t capacity = 0;
   GroupShape groups;
 
-  /// The input arrays are held on to as well as their pointers, because
-  /// compacting a sliced array produces a new one that has to outlive the
-  /// call; the output arrays are what the answer is made of.
-  std::vector<std::shared_ptr<arrow::Array>> inputArrays;
+  /// The output arrays, which are what the answer is made of. The inputs
+  /// are the caller's, and outlive the call.
   std::vector<std::shared_ptr<arrow::ArrayData>> outputData;
 
   /// What a unit is handed: a fragment at a time, two pointers per column
@@ -123,7 +111,7 @@ CpuLaunchExecutor &CpuLaunchExecutor::operator=(CpuLaunchExecutor &&) noexcept =
 CpuLaunchExecutor::~CpuLaunchExecutor() = default;
 
 arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
-    ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
+    ArrayRef<const Fragment *> fragments, ArrayRef<int64_t> fragmentCounts,
     const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
     GroupKeyFields keyFields, ArrayRef<const MeldJoinTable *> joins) {
   auto prepared = std::make_unique<State>();
@@ -138,15 +126,13 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
   for (const auto &fragment : fragments) {
     SmallVector<ColumnBuffers> inputs;
     SmallVector<void *> channels;
-    for (int column = 0; column < fragment->num_columns(); ++column) {
-      prepared->inputArrays.push_back(fragment->column(column));
-      ARROW_ASSIGN_OR_RAISE(ColumnBuffers buffers,
-                            inputBuffers(prepared->inputArrays.back(), channels));
+    for (const FragmentColumn &column : fragment->columns) {
+      ARROW_ASSIGN_OR_RAISE(ColumnBuffers buffers, inputBuffers(column, channels));
       inputs.push_back(buffers);
     }
     prepared->fragmentColumns.push_back(flatten(inputs));
     llvm::append_range(prepared->fragmentColumns.back(), channels);
-    prepared->inputRows.push_back(fragment->num_rows());
+    prepared->inputRows.push_back(fragment->rows);
   }
   // Taken after the last fragment is in, because growing the vector of them
   // would move the arrays these point at.

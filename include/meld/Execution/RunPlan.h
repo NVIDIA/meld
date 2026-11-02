@@ -10,6 +10,7 @@
 #define MELD_EXECUTION_RUNPLAN_H
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
+#include "meld/Execution/BoundTable.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/Target.h"
 
@@ -143,6 +144,14 @@ struct RunOptions {
 ///
 /// Every other table a root reads goes to each of those calls whole,
 /// because a row of it may pair with a row of any fragment of the first.
+///
+/// A bound column may be on the GPU already, for a run on the GPU, and
+/// may be encoded, which the plan is compiled to read as it is.
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+runPlan(ModuleOp module, const PlanInputs &inputs, const llvm::StringMap<BoundTable> &tables,
+        const DictionaryMap &dictionaries, const RunOptions &options);
+
+/// The same, over tables of Arrow's.
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
 runPlan(ModuleOp module, const PlanInputs &inputs,
         const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,

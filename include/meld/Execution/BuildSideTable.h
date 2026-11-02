@@ -17,6 +17,7 @@
 #ifndef MELD_EXECUTION_BUILDSIDETABLE_H
 #define MELD_EXECUTION_BUILDSIDETABLE_H
 
+#include "meld/Execution/FragmentCache.h"
 #include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Support/LLVM.h"
@@ -48,9 +49,10 @@ public:
   /// Sorts every row of `fragments` into buckets by the columns
   /// `keyColumns` names, in the order a probe hands its keys over.
   /// `fragments` has to be every fragment of the build input, in the order
-  /// the unit is handed them.
-  static arrow::Result<BuildSideTable>
-  buildOver(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<unsigned> keyColumns);
+  /// the unit is handed them, and `schema` is what they are read as.
+  static arrow::Result<BuildSideTable> buildOver(ArrayRef<const Fragment *> fragments,
+                                                 const arrow::Schema &schema,
+                                                 ArrayRef<unsigned> keyColumns);
 
   /// What a unit is handed.
   const MeldJoinTable &descriptor() const { return table; }

@@ -21,6 +21,7 @@
 #define MELD_EXECUTION_CPULAUNCHEXECUTOR_H
 
 #include "meld/Execution/ExecutionUnitABI.h"
+#include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/GroupTable.h"
 #include "meld/Execution/LaunchAnswer.h"
 #include "meld/Runtime/JoinTable.h"
@@ -57,14 +58,14 @@ public:
   /// makes of all of them in the same place, which is the whole of why
   /// they are handed over together.
   ///
-  /// Nothing is copied that does not have to be: a unit reads the buffers
-  /// Arrow already has, bar the rare array that does not start at row
-  /// zero.
-  static arrow::Result<CpuLaunchExecutor> prepareInputAndOutput(
-      ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments, ArrayRef<int64_t> fragmentCounts,
-      const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
-      GroupShape groups = {}, ArrayRef<std::shared_ptr<arrow::Field>> keyFields = {},
-      ArrayRef<const MeldJoinTable *> joins = {});
+  /// Nothing is copied: a unit reads the fragments' own buffers, which
+  /// have to be in this machine's memory.
+  static arrow::Result<CpuLaunchExecutor>
+  prepareInputAndOutput(ArrayRef<const Fragment *> fragments, ArrayRef<int64_t> fragmentCounts,
+                        const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
+                        GroupShape groups = {},
+                        ArrayRef<std::shared_ptr<arrow::Field>> keyFields = {},
+                        ArrayRef<const MeldJoinTable *> joins = {});
 
   /// Runs `code` over these buffers and returns the rows it produced, or
   /// the code it reported instead of them. `literals` is the unit's

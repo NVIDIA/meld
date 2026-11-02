@@ -9,7 +9,6 @@
 #include "meld/Execution/BuildSideTable.h"
 
 #include "meld/Execution/ArrowTable.h"
-#include "meld/Execution/EncodedColumn.h"
 
 #include "llvm/ADT/STLExtras.h"
 
@@ -22,36 +21,26 @@ using namespace mlir::meld;
 
 namespace {
 
-/// One key column of one fragment, as the runtime reads it. An array that
-/// does not start at row zero is compacted, a unit reading from row zero.
-arrow::Result<MeldColumn> keyColumn(std::shared_ptr<arrow::Array> &array) {
-  if (encodedTypeOf(*array->type()))
+/// One key column of one fragment, as the runtime reads it.
+arrow::Result<MeldColumn> keyColumn(const FragmentColumn &column, const arrow::DataType &type) {
+  if (!column.channels.empty())
     return arrow::Status::NotImplemented("no pairing on an encoded column on the build side yet");
 
-  if (array->offset() != 0) {
-    ARROW_ASSIGN_OR_RAISE(array, arrow::Concatenate({array}));
-  }
-
-  auto bytes = valueBytesOf(*array->type());
+  auto bytes = valueBytesOf(type);
   if (!bytes)
-    return arrow::Status::NotImplemented("no pairing on a column of type ",
-                                         array->type()->ToString());
+    return arrow::Status::NotImplemented("no pairing on a column of type ", type.ToString());
 
-  const arrow::ArrayData &data = *array->data();
-  MeldColumn column{nullptr, nullptr, *bytes};
-  if (data.buffers.size() > 1 && data.buffers[1])
-    column.values = const_cast<void *>(static_cast<const void *>(data.buffers[1]->data()));
-  // Arrow leaves the bitmap out when nothing is NULL.
-  if (!data.buffers.empty() && data.buffers[0])
-    column.validity = const_cast<uint8_t *>(static_cast<const uint8_t *>(data.buffers[0]->data()));
-  return column;
+  MeldColumn described{const_cast<void *>(column.values.data), nullptr, *bytes};
+  // A fragment leaves the bitmap out when nothing is NULL.
+  described.validity = static_cast<uint8_t *>(const_cast<void *>(column.validity.data));
+  return described;
 }
 
 } // namespace
 
-arrow::Result<BuildSideTable>
-BuildSideTable::buildOver(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragments,
-                          ArrayRef<unsigned> keyColumns) {
+arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment *> fragments,
+                                                        const arrow::Schema &schema,
+                                                        ArrayRef<unsigned> keyColumns) {
   auto keyCount = static_cast<int32_t>(keyColumns.size());
   if (keyCount > meldMaxJoinKeys)
     return arrow::Status::NotImplemented("no pairing on ", keyCount,
@@ -60,11 +49,6 @@ BuildSideTable::buildOver(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragment
 
   BuildSideTable built;
 
-  // Read by the build and by nothing after it: an array compacted here is
-  // not the one a unit goes on to read.
-  std::vector<std::shared_ptr<arrow::Array>> keyArrays;
-  keyArrays.reserve(fragments.size() * keyColumns.size());
-
   // Taken before any is filled in: the descriptions below point at them.
   std::vector<MeldColumn> columns(fragments.size() * keyColumns.size());
   SmallVector<MeldJoinFragment> described;
@@ -72,18 +56,18 @@ BuildSideTable::buildOver(ArrayRef<std::shared_ptr<arrow::RecordBatch>> fragment
 
   int64_t rows = 0;
   for (auto [index, fragment] : llvm::enumerate(fragments)) {
-    if (fragment->num_rows() > meldMaxJoinFragmentRows)
-      return arrow::Status::NotImplemented("no pairing against a fragment of ",
-                                           fragment->num_rows(), " rows, which is more than the ",
+    if (fragment->rows > meldMaxJoinFragmentRows)
+      return arrow::Status::NotImplemented("no pairing against a fragment of ", fragment->rows,
+                                           " rows, which is more than the ",
                                            meldMaxJoinFragmentRows, " a row id has room for");
 
     for (auto [key, column] : llvm::enumerate(keyColumns)) {
-      keyArrays.push_back(fragment->column(static_cast<int>(column)));
-      ARROW_ASSIGN_OR_RAISE(columns[index * keyColumns.size() + key], keyColumn(keyArrays.back()));
+      ARROW_ASSIGN_OR_RAISE(
+          columns[index * keyColumns.size() + key],
+          keyColumn(fragment->columns[column], *schema.field(static_cast<int>(column))->type()));
     }
-    described.push_back(
-        MeldJoinFragment{&columns[index * keyColumns.size()], fragment->num_rows()});
-    rows += fragment->num_rows();
+    described.push_back(MeldJoinFragment{&columns[index * keyColumns.size()], fragment->rows});
+    rows += fragment->rows;
   }
 
   // An empty build side is still probed: it needs a bucket to find empty.

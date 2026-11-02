@@ -13,17 +13,20 @@
 // generated load pays for an offset — and a fragmented table does not
 // give one: every fragment but the first of a chunk starts partway into
 // it, and a bitmap cannot even be pointed at partway through. Those
-// fragments are copied, and the copy is kept here for the next query over
-// the same rows.
+// fragments of a plain column are copied, and the copy is kept here for
+// the next query over the same rows.
 //
 // Nothing else is copied and nothing else is held: a fragment that does
-// start at row zero is Arrow's own buffer, handed straight on.
+// start at row zero is the chunk's own buffer, handed straight on. So is a
+// fragment of an encoded column, whose channels are read from the chunk
+// it starts.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef MELD_EXECUTION_FRAGMENTCACHE_H
 #define MELD_EXECUTION_FRAGMENTCACHE_H
 
+#include "meld/Execution/BoundTable.h"
 #include "meld/Execution/LruCache.h"
 
 #include "mlir/Support/LLVM.h"
@@ -40,15 +43,27 @@
 
 namespace mlir::meld {
 
-/// One record batch of an input table, and where it came from.
+/// One column of a fragment as a unit reads it, from the fragment's first
+/// row.
+struct FragmentColumn {
+  /// Absent for an encoded column.
+  DataBuffer values;
+  /// Absent when no row is NULL.
+  DataBuffer validity;
+  /// An encoded column's channels, rebased to the fragment's first chunk.
+  std::vector<DataBuffer> channels;
+};
+
+/// A run of an input table's rows, and where it came from.
 ///
-/// A table is rarely one batch: it may be backed by a file apiece, or
+/// A table is rarely one run: it may be backed by a file apiece, or
 /// fragmented to be read. The origin says which of those a fragment
 /// belongs to, and it is what decides where the fragment runs: fragments
 /// of one origin are read by one card. It is an opaque label, so what
 /// derives it is no concern of a run's.
 struct Fragment {
-  std::shared_ptr<arrow::RecordBatch> rows;
+  int64_t rows = 0;
+  std::vector<FragmentColumn> columns;
   StringRef origin;
 };
 
@@ -65,9 +80,10 @@ public:
   /// Every column of every fragment starts at row zero, which is what a
   /// unit is promised. A column already starting there is the table's
   /// own; one that does not is a copy, taken from the cache when the
-  /// cache has it and put there when it does not.
-  static arrow::Result<std::vector<Fragment>> fragmentsOf(const arrow::Table &table,
-                                                          StringRef origin, int64_t cap);
+  /// cache has it and put there when it does not. A fragment of an encoded
+  /// column has to start a chunk of its scheme.
+  static arrow::Result<std::vector<Fragment>> fragmentsOf(const BoundTable &table, StringRef origin,
+                                                          int64_t cap);
 
   /// Holds at most `bytes` of copies from here on. The default is half
   /// of what the machine has: a copy kept here keeps the rows it was made
