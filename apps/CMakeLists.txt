@@ -9,6 +9,7 @@
 # above it, so that a build with MELD_BUILD_APPS off neither looks for them
 # nor fails without them.
 
+add_subdirectory(meld-colstore)
 add_subdirectory(meld-group-range)
 add_subdirectory(meld-sql)
 add_subdirectory(meld-store)

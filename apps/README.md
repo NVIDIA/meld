@@ -26,6 +26,7 @@ Rules:
 
 | Application | What it does |
 | --- | --- |
+| [meld-colstore](./meld-colstore) | Keeps tables on disk as Meld binds them, with columns encoded by a `codec.scheme` and read back without being decoded |
 | [meld-group-range](./meld-group-range) | An example group table written outside Meld, which addresses a dense key range directly instead of hashing |
 | [meld-sql](./meld-sql) | Runs SQL on Meld, by planning the query with DuckDB and importing the Substrait plan that comes out |
 | [meld-server](./meld-server) | Serves SQL on Meld over Arrow Flight SQL, by putting a socket in front of what `meld-sql` does |

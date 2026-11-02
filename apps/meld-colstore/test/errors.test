@@ -1,0 +1,33 @@
+# A store is read through makeEncodedColumn, which turns away channels that
+# cannot hold the rows they are said to, and a scheme that does not encode
+# the column's type.
+#
+# RUN: %python %inputs/lineitem-integers.py 3000 > %t.csv
+# RUN: rm -rf %t.store
+# RUN: meld-colstore write %plans/encoded-tpch-q6.mlir --store %t.store \
+# RUN:   --table tpch.lineitem=%t.csv \
+# RUN:   --codec-schemes %inputs/lineitem-schemes.mlir \
+# RUN:   --encode tpch.lineitem.l_quantity=quantity
+#
+# RUN: rm -rf %t.short && cp -r %t.store %t.short
+# RUN: %python %S/Inputs/edit-manifest.py %t.short/tpch.lineitem/manifest.json \
+# RUN:   l_quantity shorten
+# RUN: not meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.short 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=SHORT
+#
+# SHORT: meld-colstore: could not read the store of 'tpch.lineitem': column 'l_quantity':
+# SHORT-SAME: of scheme @quantity holds 1 bytes, not the {{[0-9]+}} its rows need
+#
+# RUN: rm -rf %t.retyped && cp -r %t.store %t.retyped
+# RUN: %python %S/Inputs/edit-manifest.py %t.retyped/tpch.lineitem/manifest.json \
+# RUN:   l_quantity retype
+# RUN: not meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.retyped 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=RETYPED
+#
+# RETYPED: column 'l_quantity': scheme @quantity encodes i32, not int64
+#
+# RUN: rm -rf %t.missing && cp -r %t.store %t.missing && rm %t.missing/tpch.lineitem/column0.bin
+# RUN: not meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.missing 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=MISSING
+#
+# MISSING: column 'l_quantity': could not read column0.bin

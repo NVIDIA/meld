@@ -1,0 +1,31 @@
+# TPC-H Q6 over a store whose four columns are kept encoded, against the
+# same rows read plain from the file they were stored from. The plan reads
+# the columns as they are kept: nothing decodes them on the way in.
+#
+# RUN: %python %inputs/lineitem-integers.py 5000 > %t.csv
+# RUN: meld-run %plans/encoded-tpch-q6.mlir --table tpch.lineitem=%t.csv > %t.plain
+# RUN: rm -rf %t.store
+# RUN: meld-colstore write %plans/encoded-tpch-q6.mlir --store %t.store \
+# RUN:   --table tpch.lineitem=%t.csv \
+# RUN:   --codec-schemes %inputs/lineitem-schemes.mlir \
+# RUN:   --encode tpch.lineitem.l_quantity=quantity \
+# RUN:   --encode tpch.lineitem.l_extendedprice=price \
+# RUN:   --encode tpch.lineitem.l_discount=discount \
+# RUN:   --encode tpch.lineitem.l_shipdate=shipdate
+# RUN: meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.store > %t.cpu
+# RUN: diff %t.plain %t.cpu
+# RUN: meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.store \
+# RUN:   --chunk-rows 1500 > %t.chunks
+# RUN: diff %t.plain %t.chunks
+#
+# The manifest says what each column is, and an encoded one carries its
+# scheme.
+#
+# RUN: FileCheck %s < %t.store/tpch.lineitem/manifest.json
+#
+# CHECK: "name": "l_quantity"
+# CHECK: "scheme": "codec.scheme @quantity
+# CHECK: "name": "l_shipdate"
+# CHECK: "scheme": "codec.scheme @shipdate
+# CHECK: "rows": 5000
+# CHECK: "table": "tpch.lineitem"

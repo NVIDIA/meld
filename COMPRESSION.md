@@ -480,8 +480,9 @@ Answers come back to the host for now.
 
 ## 11. Open questions
 
-- How a compressed column is stored and read back. A `BoundTable` lives in one process (§6), and
-  no valid Arrow layout holds channels cheaply: a struct's children are as long as its rows.
+- How a compressed column is stored and read back beyond `apps/meld-colstore`, which keeps a
+  `BoundTable`'s buffers in files with a JSON manifest. No valid Arrow layout holds channels
+  cheaply, because a struct's children are as long as its rows.
 - Whether Meld's format stays bit-identical to the reference beyond the comparison, or may change,
   for example to record a chunk size per scheme. Simpatico's selection layouts and Sirius's late
   materialization would then have to take it as a parameter.
