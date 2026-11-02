@@ -261,11 +261,16 @@ keeps that pair, with an unused values pointer and Arrow's validity bitmap. Its 
 last column's pair, in column order, each in the scheme's order (`codec::channelBuffersOf`), so no
 column's pair moves. A fragment of a compressed column starts at a chunk boundary.
 
-The runtime binds a compressed column as an Arrow array of the `meld.encoded` extension type
-(`EncodedColumn.h`). Its storage is `struct<>`, which carries the rows and their validity, and the
-type holds the scheme and the channel buffers. These do not survive Arrow IPC. Before compiling,
-`runPlan` adds each bound scheme to the module and names it in the scan's `codec.schemes`. The host
-fragment cache rebases a fragment by slicing its channels at its first chunk.
+The runtime binds tables as `BoundTable`s (`BoundTable.h`) rather than Arrow tables. A column is
+a field, which holds the decoded type, and chunks of buffers. Each buffer is a pointer, a size, a
+residence (host or device) and an owner that keeps it alive. A compressed column also names its
+scheme and chunk size, and each of its chunks holds the scheme's channels. `makeEncodedColumn`
+binds channels the caller already has, and `encodeColumn` runs Meld's encoder
+(`EncodedColumn.h`). An Arrow table converts to and from a `BoundTable` when no column is
+compressed or on the device. Before compiling, `runPlan` adds each bound scheme to the module and
+names it in the scan's `codec.schemes`. The fragment cache rebases a fragment by slicing its
+channels at its first chunk. A fragment of a column on the device is sliced in place, and is cut
+on a byte of its validity, so the bitmap needs no copy.
 
 Some metadata is derived when a column is loaded rather than stored. The reference stores each
 chunk's count of packed words and computes word offsets from them with a prefix sum on the device.
@@ -420,6 +425,18 @@ The comparison records:
 - **Compile time** per kernel, cold, against NVRTC with its disk cache off.
 - **End to end**, TPC-H in Sirius over compressed tables, under each backend.
 
+### 9.5 Beyond decoding: running units in Sirius
+
+Decoding is the first seam. The second is the one that lets fusion go past what Sirius does
+today. Sirius hands Meld tables that are already on the device.
+
+A `BoundTable` whose buffers are on the GPU, plain or compressed, is read where it is. A host
+buffer is copied once and cached on the card. `tableToDevice` (`DeviceAnswer.h`) puts a table there
+with memory from a `DeviceAllocator`, which may be an RMM one.
+
+How answers go back is left until the integration shows what Sirius's operators want from a batch.
+Answers come back to the host for now.
+
 ## 10. Sequence
 
 ### 10.1 Phase 1: alongside Simpatico
@@ -463,7 +480,7 @@ The comparison records:
 
 ## 11. Open questions
 
-- How a compressed column is stored and read back. `meld.encoded` lives in one process (§6), and
+- How a compressed column is stored and read back. A `BoundTable` lives in one process (§6), and
   no valid Arrow layout holds channels cheaply: a struct's children are as long as its rows.
 - Whether Meld's format stays bit-identical to the reference beyond the comparison, or may change,
   for example to record a chunk size per scheme. Simpatico's selection layouts and Sirius's late

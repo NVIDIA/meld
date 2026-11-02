@@ -145,6 +145,9 @@ the file `--codec-schemes` names, and the plan then reads that column encoded
 (`COMPRESSION.md` §6). A fragment of an encoded column starts at a chunk, so `--chunk-rows` is
 rounded down to whole chunks.
 
+On the gpu target, `--device-inputs` copies the tables to the GPU before running, as a caller
+that already holds its columns there would bind them (`COMPRESSION.md` §9.5).
+
 `--chunk-rows` splits the input into fragments, and `--jobs` says how many calls of a unit the CPU
 target runs a table in, each over a share of them; neither changes the answer. `meld-opt
 --meld-to-execution-unit` prints the code a plan compiles to, and
