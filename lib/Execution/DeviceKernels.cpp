@@ -1,0 +1,134 @@
+//===- DeviceKernels.cpp - What follows a launch, on the card ---*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+#include "DeviceKernels.h"
+
+#if MELD_ENABLE_CUDA
+
+#include "llvm/ADT/DenseMap.h"
+
+#include <arrow/api.h>
+#include <arrow/util/bit_util.h>
+
+#include <cuda.h>
+
+#include <algorithm>
+#include <mutex>
+
+using namespace mlir;
+using namespace mlir::meld;
+
+namespace {
+
+#if MELD_ENABLE_DEVICE_RUNTIME
+const char kernelsPtx[] =
+#include "meld/Execution/DeviceKernelsPtx.inc"
+    ;
+#endif
+
+/// The block every kernel runs in.
+constexpr unsigned blockRows = 256;
+
+arrow::Status check(CUresult result, const char *what) {
+  if (result == CUDA_SUCCESS)
+    return arrow::Status::OK();
+  const char *name = nullptr;
+  cuGetErrorName(result, &name);
+  return arrow::Status::ExecutionError("could not ", what,
+                                       " on the GPU: ", name ? name : "unknown error");
+}
+
+CUdeviceptr address(const DataBuffer &buffer) { return reinterpret_cast<CUdeviceptr>(buffer.data); }
+
+/// The kernels' module on each card that has asked for one, by context.
+/// Never unloaded: a module goes with its context.
+struct LoadedKernels {
+  std::mutex mutex;
+  llvm::DenseMap<CUcontext, CUmodule> modules;
+};
+
+LoadedKernels &loaded() {
+  static auto *kernels = new LoadedKernels;
+  return *kernels;
+}
+
+arrow::Result<CUfunction> kernelNamed(const char *name) {
+#if MELD_ENABLE_DEVICE_RUNTIME
+  CUcontext context = nullptr;
+  ARROW_RETURN_NOT_OK(check(cuCtxGetCurrent(&context), "find the current context"));
+  if (!context)
+    return arrow::Status::ExecutionError("no GPU context is current");
+
+  CUmodule module = nullptr;
+  {
+    LoadedKernels &kernels = loaded();
+    std::lock_guard<std::mutex> held(kernels.mutex);
+    CUmodule &found = kernels.modules[context];
+    if (!found)
+      ARROW_RETURN_NOT_OK(check(cuModuleLoadData(&found, kernelsPtx), "load Meld's kernels"));
+    module = found;
+  }
+  CUfunction function = nullptr;
+  ARROW_RETURN_NOT_OK(check(cuModuleGetFunction(&function, module, name), name));
+  return function;
+#else
+  return arrow::Status::NotImplemented("this build has no kernels of Meld's own for a GPU");
+#endif
+}
+
+CUstream streamOf(const DeviceWork &work) { return static_cast<CUstream>(work.stream); }
+
+/// Launches `name` over `grid` blocks of `blockRows` lanes.
+template <typename... Arguments>
+arrow::Status launch(const DeviceWork &work, const char *name, int64_t grid,
+                     Arguments... arguments) {
+  if (grid <= 0)
+    return arrow::Status::OK();
+  ARROW_ASSIGN_OR_RAISE(CUfunction function, kernelNamed(name));
+  void *pointers[] = {static_cast<void *>(&arguments)...};
+  return check(cuLaunchKernel(function, static_cast<unsigned>(grid), 1, 1, blockRows, 1, 1,
+                              /*sharedMemBytes=*/0, streamOf(work), pointers, nullptr),
+               name);
+}
+
+/// Enough blocks of lanes for `rows` rows, the kernels striding over any
+/// more.
+int64_t gridFor(int64_t rows) {
+  return std::clamp<int64_t>((rows + blockRows - 1) / blockRows, 1, 4096);
+}
+
+} // namespace
+
+arrow::Result<DataBuffer> mlir::meld::zeroedOnDevice(const DeviceWork &work, int64_t bytes) {
+  int64_t padded = (std::max<int64_t>(bytes, 1) + 7) / 8 * 8;
+  ARROW_ASSIGN_OR_RAISE(DataBuffer room, allocateOnDevice(*work.allocator, padded, work.stream));
+  ARROW_RETURN_NOT_OK(
+      check(cuMemsetD8Async(address(room), 0, padded, streamOf(work)), "clear a buffer"));
+  room.bytes = bytes;
+  return room;
+}
+
+arrow::Result<DataBuffer> mlir::meld::shiftBitsOnDevice(const DataBuffer &bits, int64_t offset,
+                                                        int64_t rows, const DeviceWork &work) {
+  ARROW_ASSIGN_OR_RAISE(DataBuffer shifted,
+                        zeroedOnDevice(work, arrow::bit_util::BytesForBits(rows)));
+  ARROW_RETURN_NOT_OK(launch(work, "meld_copy_bits", gridFor(rows), address(bits), offset, rows,
+                             address(shifted), int64_t{0}));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "shift a bitmap"));
+  return shifted;
+}
+
+arrow::Result<DataBuffer> mlir::meld::copyToHostMemory(const DataBuffer &device) {
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> host, arrow::AllocateBuffer(device.bytes));
+  if (device.bytes > 0)
+    ARROW_RETURN_NOT_OK(check(cuMemcpyDtoH(host->mutable_data(), address(device), device.bytes),
+                              "read a column back from"));
+  return DataBuffer::host(std::move(host));
+}
+
+#endif // MELD_ENABLE_CUDA

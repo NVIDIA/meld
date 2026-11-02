@@ -8,6 +8,8 @@
 
 #include "meld/Execution/FragmentCache.h"
 
+#include "DeviceKernels.h"
+
 #include "meld/Config.h"
 #include "meld/Execution/CudaDevice.h"
 
@@ -126,11 +128,17 @@ arrow::Result<DataBuffer> copyOfBits(const DataBuffer &bits, int64_t offset, int
 
 /// `rows` bits of `bits` from bit `offset`, from a byte of their own: a
 /// window on them where `offset` starts a byte, and a copy where it does
-/// not.
+/// not, a card's on the card.
 arrow::Result<DataBuffer> bitsFrom(const DataBuffer &bits, int64_t offset, int64_t rows) {
   if (!bits.present() || offset % 8 == 0)
     return bits.from(offset / 8);
-  return copyOfBits(bits, offset, rows);
+  if (!bits.onDevice())
+    return copyOfBits(bits, offset, rows);
+#if MELD_ENABLE_CUDA
+  return shiftBitsOnDevice(bits, offset, rows);
+#else
+  return arrow::Status::NotImplemented("no GPU to shift a bitmap on");
+#endif
 }
 
 /// The rows `rows` from `row` of `chunk`'s plain column, from row zero:
@@ -146,6 +154,17 @@ arrow::Result<FragmentColumn> plainAt(const BoundColumn &column, const ColumnChu
   int64_t bits = type.id() == arrow::Type::BOOL
                      ? 1
                      : static_cast<const arrow::FixedWidthType &>(type).bit_width();
+
+  // A column on the GPU is read in place, which only a bitmap that does not
+  // start at a byte of its own gets in the way of.
+  if (chunk.values.onDevice()) {
+    FragmentColumn sliced;
+    ARROW_ASSIGN_OR_RAISE(
+        sliced.values, bits == 1 ? bitsFrom(chunk.values, start, rows)
+                                 : arrow::Result<DataBuffer>(chunk.values.from(start * bits / 8)));
+    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, start, rows));
+    return sliced;
+  }
 
   ARROW_ASSIGN_OR_RAISE(
       std::shared_ptr<FragmentColumn> entry,
@@ -189,7 +208,7 @@ arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnC
     sliced.channels.push_back(channel.buffer.from(from));
   }
 
-  if (row % 8 == 0 || !chunk.validity.present()) {
+  if (row % 8 == 0 || !chunk.validity.present() || chunk.validity.onDevice()) {
     ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, row, rows));
     return sliced;
   }

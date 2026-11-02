@@ -19,3 +19,14 @@
 // RUN:   --encode tpch.lineitem.l_discount=discount \
 // RUN:   --encode tpch.lineitem.l_shipdate=shipdate > %t.fragments
 // RUN: diff %t.plain %t.fragments
+//
+// And from encoded columns already on the card.
+//
+// RUN: meld-run %S/encoded-tpch-q6.mlir --target gpu --chunk-rows 1500 \
+// RUN:   --device-inputs --table tpch.lineitem=%t.csv \
+// RUN:   --codec-schemes %S/Inputs/lineitem-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_quantity=quantity \
+// RUN:   --encode tpch.lineitem.l_extendedprice=price \
+// RUN:   --encode tpch.lineitem.l_discount=discount \
+// RUN:   --encode tpch.lineitem.l_shipdate=shipdate > %t.device
+// RUN: diff %t.plain %t.device

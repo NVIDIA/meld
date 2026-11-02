@@ -29,7 +29,7 @@ if(MELD_ENABLE_NVPTX)
 endif()
 
 if(MELD_ENABLE_CUDA)
-  list(APPEND MELD_EXECUTION_SOURCES CudaDevice.cpp)
+  list(APPEND MELD_EXECUTION_SOURCES CudaDevice.cpp DeviceKernels.cpp)
 endif()
 
 if(MELD_ENABLE_CUDF)
@@ -68,6 +68,30 @@ add_mlir_library(MLIRMeldExecution
   ${MELD_ARROW}
   ${MELD_ARROW_COMPUTE}
   )
+
+if(MELD_ENABLE_DEVICE_RUNTIME)
+  # Meld's own kernels, which are fixed rather than generated and so are
+  # compiled here and carried as PTX, as the device runtime is. Not
+  # relocatable: nothing is linked against them.
+  set(kernels_ptx ${CMAKE_CURRENT_BINARY_DIR}/DeviceKernels.ptx)
+  set(kernels_literal ${MELD_BINARY_DIR}/include/meld/Execution/DeviceKernelsPtx.inc)
+  add_custom_command(
+    OUTPUT ${kernels_ptx}
+    COMMAND ${MELD_NVCC_EXECUTABLE}
+            -x cu -std=c++${CMAKE_CXX_STANDARD} -O3 -ptx
+            -arch=${MELD_DEVICE_RUNTIME_ARCH}
+            -o ${kernels_ptx} ${CMAKE_CURRENT_SOURCE_DIR}/DeviceKernels.cu
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/DeviceKernels.cu
+    COMMENT "Compiling DeviceKernels for ${MELD_DEVICE_RUNTIME_ARCH}")
+  add_custom_command(
+    OUTPUT ${kernels_literal}
+    COMMAND ${CMAKE_COMMAND} -DPTX=${kernels_ptx} -DLITERAL=${kernels_literal}
+            -P ${MELD_SOURCE_DIR}/lib/Runtime/EmbedPtx.cmake
+    DEPENDS ${kernels_ptx} ${MELD_SOURCE_DIR}/lib/Runtime/EmbedPtx.cmake
+    COMMENT "Embedding DeviceKernels for the device")
+  add_custom_target(MeldDeviceKernels DEPENDS ${kernels_literal})
+  add_dependencies(obj.MLIRMeldExecution MeldDeviceKernels)
+endif()
 
 if(MELD_ENABLE_NVPTX)
   llvm_update_compile_flags(MLIRMeldExecution)

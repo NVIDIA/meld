@@ -17,6 +17,7 @@
 #include "meld/Dialect/Codec/IR/CodecOps.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/BoundTable.h"
+#include "meld/Execution/DeviceAnswer.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/FragmentCache.h"
@@ -141,6 +142,12 @@ cl::opt<bool> printFragmentCache("print-fragment-cache",
                                           "are holding, after running"));
 
 cl::opt<bool> printInputs("print-inputs", cl::desc("Print the tables read, before running"));
+
+#if MELD_ENABLE_CUDA
+cl::opt<bool> deviceInputs("device-inputs",
+                           cl::desc("Copy the tables read to the GPU before running, as a "
+                                    "caller holding its columns there would bind them"));
+#endif
 
 #if MELD_ENABLE_NVPTX
 cl::opt<bool> printPtx("print-ptx",
@@ -345,6 +352,16 @@ int main(int argc, char **argv) {
       *column = std::move(*encoded);
     }
 
+#if MELD_ENABLE_CUDA
+    if (deviceInputs) {
+      bound = tableToDevice(*bound);
+      if (!bound.ok()) {
+        llvm::errs() << "meld-run: could not copy table '" << name
+                     << "' to the GPU: " << bound.status().message() << "\n";
+        return 1;
+      }
+    }
+#endif
     tables[name] = std::move(*bound);
   }
 

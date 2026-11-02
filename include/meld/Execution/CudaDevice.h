@@ -91,8 +91,9 @@ public:
 /// on the card, room there for the rows a unit may write, and the group
 /// table over that room when the unit groups.
 ///
-/// The columns are the card's copies of their host buffers, taken from
-/// `DeviceFragmentCache` and copied over only where it has not got them.
+/// A column already on the card is read where it is. One on the host is
+/// read from the card's copy, taken from `DeviceFragmentCache` and copied
+/// over only where it has not got it.
 /// Reading the answer back is a copy out every time, because the answer is
 /// new. Keeping a whole pipeline's columns on the card rather than its
 /// inputs is what the cuDF backend is for.
@@ -145,7 +146,8 @@ public:
   /// `CudaDevice` of this process, is loaded rather than assembled afresh.
   arrow::Status load(const std::string &ptx);
 
-  /// Copies the columns of every one of `fragments` onto the card and
+  /// Copies the columns of every one of `fragments` onto the card, where
+  /// they are not there already, and
   /// reserves room there for the `outputCapacity` rows of `outputSchema` a
   /// unit may write, with a group table over that room when the unit
   /// groups — in which case the room is the table's slots rather than rows

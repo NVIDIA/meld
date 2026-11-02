@@ -8,6 +8,10 @@
 
 #include "meld/Execution/BuildSideTable.h"
 
+#include "DeviceKernels.h"
+
+#include "meld/Config.h"
+
 #include "meld/Execution/ArrowTable.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -21,8 +25,10 @@ using namespace mlir::meld;
 
 namespace {
 
-/// One key column of one fragment, as the runtime reads it.
-arrow::Result<MeldColumn> keyColumn(const FragmentColumn &column, const arrow::DataType &type) {
+/// One key column of one fragment, as the runtime reads it. A column on
+/// the GPU is copied here, which `held` keeps for as long as the build.
+arrow::Result<MeldColumn> keyColumn(const FragmentColumn &column, const arrow::DataType &type,
+                                    std::vector<DataBuffer> &held) {
   if (!column.channels.empty())
     return arrow::Status::NotImplemented("no pairing on an encoded column on the build side yet");
 
@@ -30,9 +36,24 @@ arrow::Result<MeldColumn> keyColumn(const FragmentColumn &column, const arrow::D
   if (!bytes)
     return arrow::Status::NotImplemented("no pairing on a column of type ", type.ToString());
 
-  MeldColumn described{const_cast<void *>(column.values.data), nullptr, *bytes};
+  auto onHost = [&](const DataBuffer &buffer) -> arrow::Result<const void *> {
+    if (!buffer.onDevice())
+      return buffer.data;
+#if MELD_ENABLE_CUDA
+    ARROW_ASSIGN_OR_RAISE(DataBuffer copied, copyToHostMemory(buffer));
+    held.push_back(std::move(copied));
+    return held.back().data;
+#else
+    return arrow::Status::NotImplemented("no GPU to read a build side from");
+#endif
+  };
+
+  MeldColumn described{nullptr, nullptr, *bytes};
+  ARROW_ASSIGN_OR_RAISE(const void *values, onHost(column.values));
+  ARROW_ASSIGN_OR_RAISE(const void *validity, onHost(column.validity));
+  described.values = const_cast<void *>(values);
   // A fragment leaves the bitmap out when nothing is NULL.
-  described.validity = static_cast<uint8_t *>(const_cast<void *>(column.validity.data));
+  described.validity = static_cast<uint8_t *>(const_cast<void *>(validity));
   return described;
 }
 
@@ -49,6 +70,10 @@ arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment 
 
   BuildSideTable built;
 
+  // Read by the build and by nothing after it: a column copied here from
+  // the GPU is not the one a unit goes on to read.
+  std::vector<DataBuffer> held;
+
   // Taken before any is filled in: the descriptions below point at them.
   std::vector<MeldColumn> columns(fragments.size() * keyColumns.size());
   SmallVector<MeldJoinFragment> described;
@@ -62,9 +87,9 @@ arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment 
                                            meldMaxJoinFragmentRows, " a row id has room for");
 
     for (auto [key, column] : llvm::enumerate(keyColumns)) {
-      ARROW_ASSIGN_OR_RAISE(
-          columns[index * keyColumns.size() + key],
-          keyColumn(fragment->columns[column], *schema.field(static_cast<int>(column))->type()));
+      ARROW_ASSIGN_OR_RAISE(columns[index * keyColumns.size() + key],
+                            keyColumn(fragment->columns[column],
+                                      *schema.field(static_cast<int>(column))->type(), held));
     }
     described.push_back(MeldJoinFragment{&columns[index * keyColumns.size()], fragment->rows});
     rows += fragment->rows;

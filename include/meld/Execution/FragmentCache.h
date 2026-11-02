@@ -13,13 +13,14 @@
 // generated load pays for an offset — and a fragmented table does not
 // give one: every fragment but the first of a chunk starts partway into
 // it, and a bitmap cannot even be pointed at partway through. Those
-// fragments of a plain column are copied, and the copy is kept here for
-// the next query over the same rows.
+// fragments of a plain column in this machine's memory are copied, and the
+// copy is kept here for the next query over the same rows.
 //
 // Nothing else is copied and nothing else is held: a fragment that does
 // start at row zero is the chunk's own buffer, handed straight on. So is a
 // fragment of an encoded column, whose channels are read from the chunk
-// it starts.
+// it starts, and of a column on the GPU, which starts partway into its
+// buffers unless a bitmap has to be shifted there.
 //
 //===----------------------------------------------------------------------===//
 

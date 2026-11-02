@@ -10,6 +10,7 @@
 
 #if MELD_ENABLE_CUDA
 
+#include "DeviceKernels.h"
 #include "HashGroupTable.h"
 
 #include "meld/Execution/DeviceMemory.h"
@@ -147,7 +148,8 @@ namespace {
 /// Held rather than owned outright, because an input column has two
 /// holders: the launch reading it, and the card's cache keeping it for the
 /// next one. Either may let go first, and the allocation goes when the
-/// last of them does.
+/// last of them does. A column the caller put on the card is the caller's,
+/// and held for as long as the launch reads it.
 struct CardColumn {
   DataBuffer values;
   /// Absent where the column has no NULLs.
@@ -363,9 +365,9 @@ struct DeviceFragments {
 };
 
 /// The card's copy of `buffer`, taken from what it is already holding or
-/// made and left there.
+/// made and left there; `buffer` itself where it is on the card already.
 arrow::Result<DataBuffer> columnToDevice(CardResidency &card, const DataBuffer &buffer) {
-  if (!buffer.present())
+  if (!buffer.present() || buffer.onDevice())
     return buffer;
   ARROW_ASSIGN_OR_RAISE(
       std::shared_ptr<DeviceMemory> copy,
@@ -1089,6 +1091,86 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
   }
 
   return LaunchAnswer{toRecordBatch(state->outputs, written, state->outputSchema)};
+}
+
+//===----------------------------------------------------------------------===//
+// Tables on the card
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// Meld's own reservations, which take room from the fragment caches.
+class ReservingAllocator : public DeviceAllocator {
+public:
+  arrow::Result<void *> allocate(int64_t bytes, void *) override {
+    ARROW_ASSIGN_OR_RAISE(CUdeviceptr pointer, reserveOnDevice(bytes));
+    return reinterpret_cast<void *>(pointer);
+  }
+
+  void deallocate(void *pointer, int64_t, void *) override {
+    cuMemFree(reinterpret_cast<CUdeviceptr>(pointer));
+  }
+};
+
+/// Makes the primary context of the first GPU this thread's.
+arrow::Status useFirstCard() {
+  MELD_CUDA_RETURN_NOT_OK(cuInit(0), "reach the driver");
+  CUdevice device = 0;
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGet(&device, 0), "open a GPU");
+  CUcontext context = nullptr;
+  // Retained for good: what is copied there outlives this call.
+  MELD_CUDA_RETURN_NOT_OK(cuDevicePrimaryCtxRetain(&context, device), "make a context");
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(context), "use a context");
+  return arrow::Status::OK();
+}
+
+} // namespace
+
+DeviceAllocator &mlir::meld::defaultDeviceAllocator() {
+  static ReservingAllocator allocator;
+  return allocator;
+}
+
+arrow::Result<DataBuffer> mlir::meld::allocateOnDevice(DeviceAllocator &allocator, int64_t bytes,
+                                                       void *stream) {
+  int64_t reserved = reservedFor(bytes);
+  ARROW_ASSIGN_OR_RAISE(void *pointer, allocator.allocate(reserved, stream));
+  std::shared_ptr<void> owner(pointer, [&allocator, reserved, stream](void *allocated) {
+    allocator.deallocate(allocated, reserved, stream);
+  });
+  return DataBuffer::device(pointer, bytes, std::move(owner));
+}
+
+arrow::Result<BoundTable> mlir::meld::tableToDevice(const BoundTable &table,
+                                                    DeviceAllocator &allocator) {
+  ARROW_RETURN_NOT_OK(useFirstCard());
+  auto toCard = [&](const DataBuffer &buffer) -> arrow::Result<DataBuffer> {
+    if (!buffer.present() || buffer.onDevice())
+      return buffer;
+    ARROW_ASSIGN_OR_RAISE(DataBuffer copied, allocateOnDevice(allocator, buffer.bytes, nullptr));
+    if (buffer.bytes > 0)
+      MELD_CUDA_RETURN_NOT_OK(
+          cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(copied.data), buffer.data, buffer.bytes),
+          "copy a column to");
+    return copied;
+  };
+
+  BoundTable onCard = table;
+  for (BoundColumn &column : onCard.columns) {
+    for (ColumnChunk &chunk : column.chunks) {
+      // Counted while the bitmap is still here to count.
+      if (chunk.validity.present() && chunk.nullCount < 0 && !chunk.validity.onDevice()) {
+        BoundColumn one{column.field, column.encoding, {chunk}};
+        ARROW_ASSIGN_OR_RAISE(chunk.nullCount, one.nullCount());
+      }
+      ARROW_ASSIGN_OR_RAISE(chunk.values, toCard(chunk.values));
+      ARROW_ASSIGN_OR_RAISE(chunk.validity, toCard(chunk.validity));
+      for (EncodedChannel &channel : chunk.channels) {
+        ARROW_ASSIGN_OR_RAISE(channel.buffer, toCard(channel.buffer));
+      }
+    }
+  }
+  return onCard;
 }
 
 #endif // MELD_ENABLE_CUDA

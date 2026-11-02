@@ -49,7 +49,8 @@ public:
   /// Sorts every row of `fragments` into buckets by the columns
   /// `keyColumns` names, in the order a probe hands its keys over.
   /// `fragments` has to be every fragment of the build input, in the order
-  /// the unit is handed them, and `schema` is what they are read as.
+  /// the unit is handed them, and `schema` is what they are read as. Key
+  /// columns on the GPU are copied here for the build.
   static arrow::Result<BuildSideTable> buildOver(ArrayRef<const Fragment *> fragments,
                                                  const arrow::Schema &schema,
                                                  ArrayRef<unsigned> keyColumns);

@@ -1,0 +1,50 @@
+//===- DeviceKernels.h - What follows a launch, on the card -----*- C++ -*-===//
+//
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+//
+// The host side of `DeviceKernels.cu`: each of these runs on the card
+// whose context is current and leaves its result there, in memory from the
+// run's allocator, ordered on the run's stream.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef MELD_LIB_EXECUTION_DEVICEKERNELS_H
+#define MELD_LIB_EXECUTION_DEVICEKERNELS_H
+
+#include "meld/Config.h"
+
+#if MELD_ENABLE_CUDA
+
+#include "meld/Execution/BoundTable.h"
+#include "meld/Execution/DeviceAnswer.h"
+
+#include <arrow/result.h>
+
+namespace mlir::meld {
+
+/// Where kernels run from and put what they make.
+struct DeviceWork {
+  DeviceAllocator *allocator = &defaultDeviceAllocator();
+  void *stream = nullptr;
+};
+
+/// `bytes` of cleared device memory, padded to a word.
+arrow::Result<DataBuffer> zeroedOnDevice(const DeviceWork &work, int64_t bytes);
+
+/// `rows` bits of `bits` from bit `offset`, from bit zero of new memory.
+arrow::Result<DataBuffer> shiftBitsOnDevice(const DataBuffer &bits, int64_t offset, int64_t rows,
+                                            const DeviceWork &work = {});
+
+/// A device buffer's bytes in this machine's memory. What wrote them has to
+/// have finished.
+arrow::Result<DataBuffer> copyToHostMemory(const DataBuffer &device);
+
+} // namespace mlir::meld
+
+#endif // MELD_ENABLE_CUDA
+
+#endif // MELD_LIB_EXECUTION_DEVICEKERNELS_H

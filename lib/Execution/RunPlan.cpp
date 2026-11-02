@@ -759,10 +759,12 @@ FailureOr<std::vector<RootShape>> rootShapes(ModuleOp module, const PlanInputs &
 
 /// `cap` rounded down to whole chunks of every encoded column of `table`,
 /// and to at least one of each, since a fragment of one starts at a chunk.
+/// A table on the GPU is cut on a byte of its bitmaps too, which a card
+/// can then read where they are.
 int64_t alignedToChunks(const BoundTable &table, int64_t cap) {
   if (cap <= 0)
     return cap;
-  int64_t chunkRows = 1;
+  int64_t chunkRows = table.onDevice() ? 8 : 1;
   for (const BoundColumn &column : table.columns)
     if (column.encoding)
       chunkRows = std::lcm(chunkRows, column.encoding->chunkRows);
@@ -1092,9 +1094,12 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     if (arrow::Status bound = checkBound(table.second); !bound.ok())
       return emitError(module.getLoc())
              << "table '" << table.first() << "' is not bound right: " << bound.message();
-    if (table.second.onDevice())
-      return emitError(module.getLoc()) << "no target reads a column on the GPU yet, and table '"
-                                        << table.first() << "' has one there";
+    // Turned away here, before the fragments are cut, since cutting one
+    // on a card is work for a card.
+    if (options.target != Target::Gpu && table.second.onDevice())
+      return emitError(module.getLoc())
+             << "the " << targetName(options.target) << " target reads no column on the GPU, "
+             << "and table '" << table.first() << "' has one there";
   }
 
   // Before anything is read, because what the caches may hold decides what
