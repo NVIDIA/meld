@@ -230,7 +230,13 @@ add_subdirectory(include/meld)
 add_subdirectory(lib)
 add_subdirectory(plugins)
 add_subdirectory(tools)
-add_subdirectory(test)
+
+# Off for an engine that builds Meld into itself and has no lit to run the
+# tests with.
+option(MELD_INCLUDE_TESTS "Configure Meld's lit tests" ON)
+if(MELD_INCLUDE_TESTS)
+  add_subdirectory(test)
+endif()
 
 #===-----------------------------------------------------------------------===#
 # Applications
