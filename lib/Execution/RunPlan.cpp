@@ -991,7 +991,7 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
     compiledPlan.engine = std::move(*compiled);
   } else {
 #if MELD_ENABLE_CUDA
-    auto opened = CudaDevice::open();
+    auto opened = CudaDevice::open(options.device);
     if (!opened.ok())
       return emitError(module.getLoc()) << opened.status().message();
     compiledPlan.gpuDevice = std::move(*opened);

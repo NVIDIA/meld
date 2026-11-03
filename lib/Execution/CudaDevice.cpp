@@ -924,7 +924,7 @@ CudaDevice::~CudaDevice() {
     cuDevicePrimaryCtxRelease(state->device);
 }
 
-arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open() {
+arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open(int ordinal) {
   MELD_CUDA_RETURN_NOT_OK(cuInit(0), "reach the driver");
 
   // Where this target puts a group table, said once the target is known
@@ -936,9 +936,15 @@ arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open() {
   MELD_CUDA_RETURN_NOT_OK(cuDeviceGetCount(&count), "count the GPUs");
   if (count == 0)
     return arrow::Status::ExecutionError("this machine has no GPU");
+  if (count == 1 && ordinal != 0)
+    return arrow::Status::ExecutionError("there is no GPU ", ordinal,
+                                         "; this machine has one, GPU 0");
+  if (ordinal < 0 || ordinal >= count)
+    return arrow::Status::ExecutionError("there is no GPU ", ordinal, "; this machine has ", count,
+                                         ", numbered 0 to ", count - 1);
 
   auto state = std::make_unique<State>();
-  MELD_CUDA_RETURN_NOT_OK(cuDeviceGet(&state->device, 0), "open a GPU");
+  MELD_CUDA_RETURN_NOT_OK(cuDeviceGet(&state->device, ordinal), "open a GPU");
   // The primary context, so that Meld shares one with anything else in the
   // process that talks to the same card, cuDF included.
   MELD_CUDA_RETURN_NOT_OK(cuDevicePrimaryCtxRetain(&state->context, state->device),

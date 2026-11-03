@@ -94,6 +94,10 @@ struct RunOptions {
   /// making anything of them.
   int64_t chunkRows = 0;
 
+  /// The GPU the GPU target runs on, as the driver numbers it. A bound
+  /// column already on a GPU has to be on this one.
+  int device = 0;
+
   /// The launch shape for the GPU target. Zero picks one from the number of
   /// rows there are to get through.
   unsigned blockSize = 0;

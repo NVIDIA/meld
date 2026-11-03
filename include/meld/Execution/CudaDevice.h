@@ -133,8 +133,8 @@ public:
   CudaDevice(const CudaDevice &) = delete;
   CudaDevice &operator=(const CudaDevice &) = delete;
 
-  /// Opens the machine's first GPU.
-  static arrow::Result<std::unique_ptr<CudaDevice>> open();
+  /// Opens the GPU the driver numbers `ordinal`.
+  static arrow::Result<std::unique_ptr<CudaDevice>> open(int ordinal = 0);
 
   /// The compute capability, named as the toolchain names it: `sm_80`.
   /// This is what the plan should be compiled for.

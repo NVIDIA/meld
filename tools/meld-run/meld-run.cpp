@@ -144,6 +144,9 @@ cl::opt<bool> printFragmentCache("print-fragment-cache",
 cl::opt<bool> printInputs("print-inputs", cl::desc("Print the tables read, before running"));
 
 #if MELD_ENABLE_CUDA
+cl::opt<int> device("device", cl::desc("The GPU the gpu target runs on, as the driver numbers it"),
+                    cl::value_desc("n"), cl::init(0));
+
 cl::opt<bool> deviceInputs("device-inputs",
                            cl::desc("Copy the tables read to the GPU before running, as a "
                                     "caller holding its columns there would bind them"));
@@ -377,6 +380,9 @@ int main(int argc, char **argv) {
   options.threads =
       jobCount ? jobCount.getValue() : std::max(1u, std::thread::hardware_concurrency());
   options.chunkRows = chunkRows;
+#if MELD_ENABLE_CUDA
+  options.device = device;
+#endif
   options.blockSize = blockSize;
   options.gridSize = gridSize;
   options.groupTableSlots = groupTableSlots;
