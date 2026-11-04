@@ -178,7 +178,7 @@ cmake --build build
 ```
 
 `MLIR_DIR` locates `MLIRConfig.cmake`, which in turn locates the matching LLVM. Any LLVM 21
-installation works; adjust the path to match.
+or later installation works; adjust the path to match.
 
 Running plans on a GPU additionally needs the CUDA driver and its headers, which the build looks
 for and does without if they are not there. cuDF is most easily had as a wheel, whose libraries

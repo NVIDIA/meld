@@ -81,8 +81,8 @@ set(LLVM_LIBRARY_OUTPUT_INTDIR ${CMAKE_BINARY_DIR}/lib)
 # exception flags, so the project's own options come after it.
 add_compile_options(-Wall -Wextra)
 
-# SYSTEM, because LLVM 21's headers are not warning-clean under C++20 with GCC
-# and their diagnostics would otherwise bury Meld's own.
+# SYSTEM, because LLVM's headers (21 and later) are not warning-clean under
+# C++20 with GCC and their diagnostics would otherwise bury Meld's own.
 include_directories(SYSTEM ${LLVM_INCLUDE_DIRS})
 include_directories(SYSTEM ${MLIR_INCLUDE_DIRS})
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/include")
