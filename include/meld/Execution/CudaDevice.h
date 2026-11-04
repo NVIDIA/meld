@@ -22,6 +22,7 @@
 
 #if MELD_ENABLE_CUDA
 
+#include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/GroupTable.h"
 #include "meld/Execution/LaunchAnswer.h"
@@ -133,8 +134,10 @@ public:
   CudaDevice(const CudaDevice &) = delete;
   CudaDevice &operator=(const CudaDevice &) = delete;
 
-  /// Opens the GPU the driver numbers `ordinal`.
-  static arrow::Result<std::unique_ptr<CudaDevice>> open(int ordinal = 0);
+  /// Opens the GPU the driver numbers `ordinal`, whose launches take their
+  /// memory from `allocator`, or from Meld's own where that is null.
+  static arrow::Result<std::unique_ptr<CudaDevice>> open(int ordinal = 0,
+                                                         DeviceAllocator *allocator = nullptr);
 
   /// The compute capability, named as the toolchain names it: `sm_80`.
   /// This is what the plan should be compiled for.

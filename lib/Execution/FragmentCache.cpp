@@ -129,14 +129,19 @@ arrow::Result<DataBuffer> copyOfBits(const DataBuffer &bits, int64_t offset, int
 /// `rows` bits of `bits` from bit `offset`, from a byte of their own: a
 /// window on them where `offset` starts a byte, and a copy where it does
 /// not, a card's on the card.
-arrow::Result<DataBuffer> bitsFrom(const DataBuffer &bits, int64_t offset, int64_t rows) {
+arrow::Result<DataBuffer> bitsFrom(const DataBuffer &bits, int64_t offset, int64_t rows,
+                                   DeviceAllocator *deviceMemory) {
   if (!bits.present() || offset % 8 == 0)
     return bits.from(offset / 8);
   if (!bits.onDevice())
     return copyOfBits(bits, offset, rows);
 #if MELD_ENABLE_CUDA
-  return shiftBitsOnDevice(bits, offset, rows);
+  DeviceWork work;
+  if (deviceMemory)
+    work.allocator = deviceMemory;
+  return shiftBitsOnDevice(bits, offset, rows, work);
 #else
+  (void)deviceMemory;
   return arrow::Status::NotImplemented("no GPU to shift a bitmap on");
 #endif
 }
@@ -145,7 +150,7 @@ arrow::Result<DataBuffer> bitsFrom(const DataBuffer &bits, int64_t offset, int64
 /// the chunk's own buffers where they start there, and the copy the cache
 /// holds of them where they do not.
 arrow::Result<FragmentColumn> plainAt(const BoundColumn &column, const ColumnChunk &chunk,
-                                      int64_t row, int64_t rows) {
+                                      int64_t row, int64_t rows, DeviceAllocator *deviceMemory) {
   int64_t start = chunk.offset + row;
   if (start == 0)
     return FragmentColumn{chunk.values, chunk.validity, {}};
@@ -160,9 +165,9 @@ arrow::Result<FragmentColumn> plainAt(const BoundColumn &column, const ColumnChu
   if (chunk.values.onDevice()) {
     FragmentColumn sliced;
     ARROW_ASSIGN_OR_RAISE(
-        sliced.values, bits == 1 ? bitsFrom(chunk.values, start, rows)
+        sliced.values, bits == 1 ? bitsFrom(chunk.values, start, rows, deviceMemory)
                                  : arrow::Result<DataBuffer>(chunk.values.from(start * bits / 8)));
-    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, start, rows));
+    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, start, rows, deviceMemory));
     return sliced;
   }
 
@@ -194,7 +199,7 @@ arrow::Result<FragmentColumn> plainAt(const BoundColumn &column, const ColumnChu
 /// chunk of its scheme: its channels from that chunk on, and its validity
 /// from that row, which is the cache's copy where it does not start a byte.
 arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnChunk &chunk,
-                                        int64_t row, int64_t rows) {
+                                        int64_t row, int64_t rows, DeviceAllocator *deviceMemory) {
   int64_t chunkRows = column.encoding->chunkRows;
   if (row % chunkRows != 0)
     return arrow::Status::Invalid("a fragment of an encoded column starts at row ", row,
@@ -209,7 +214,7 @@ arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnC
   }
 
   if (row % 8 == 0 || !chunk.validity.present() || chunk.validity.onDevice()) {
-    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, row, rows));
+    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, row, rows, deviceMemory));
     return sliced;
   }
 
@@ -235,7 +240,8 @@ void reportLine(llvm::raw_ostream &stream, StringRef memory, const CacheStatisti
 } // namespace
 
 arrow::Result<std::vector<Fragment>> HostFragmentCache::fragmentsOf(const BoundTable &table,
-                                                                    StringRef origin, int64_t cap) {
+                                                                    StringRef origin, int64_t cap,
+                                                                    DeviceAllocator *deviceMemory) {
   // A fragment lies within one chunk of every column, so it ends wherever
   // any column's chunk does, and after `cap` rows of one.
   std::vector<int64_t> ends{table.rows};
@@ -267,9 +273,9 @@ arrow::Result<std::vector<Fragment>> HostFragmentCache::fragmentsOf(const BoundT
         }
         const ColumnChunk &chunk = column.chunks[chunkOf[index]];
         int64_t row = start - chunkStart[index];
-        ARROW_ASSIGN_OR_RAISE(FragmentColumn read, column.encoded()
-                                                       ? encodedAt(column, chunk, row, rows)
-                                                       : plainAt(column, chunk, row, rows));
+        ARROW_ASSIGN_OR_RAISE(FragmentColumn read,
+                              column.encoded() ? encodedAt(column, chunk, row, rows, deviceMemory)
+                                               : plainAt(column, chunk, row, rows, deviceMemory));
         fragment.columns.push_back(std::move(read));
       }
       fragments.push_back(std::move(fragment));

@@ -28,6 +28,7 @@
 #define MELD_EXECUTION_FRAGMENTCACHE_H
 
 #include "meld/Execution/BoundTable.h"
+#include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/LruCache.h"
 
 #include "mlir/Support/LLVM.h"
@@ -83,8 +84,12 @@ public:
   /// own; one that does not is a copy, taken from the cache when the
   /// cache has it and put there when it does not. A fragment of an encoded
   /// column has to start a chunk of its scheme.
+  ///
+  /// A bitmap on a card that does not start a byte is shifted there, into
+  /// memory from `deviceMemory`, or from Meld's own where that is null.
   static arrow::Result<std::vector<Fragment>> fragmentsOf(const BoundTable &table, StringRef origin,
-                                                          int64_t cap);
+                                                          int64_t cap,
+                                                          DeviceAllocator *deviceMemory = nullptr);
 
   /// Holds at most `bytes` of copies from here on. The default is half
   /// of what the machine has: a copy kept here keeps the rows it was made

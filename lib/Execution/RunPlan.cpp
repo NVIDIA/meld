@@ -915,7 +915,8 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
       // read whole by every call however they arrive, so they are left
       // as they came.
       int64_t cap = inputs.empty() ? alignedToChunks(read, options.chunkRows) : 0;
-      auto fragments = HostFragmentCache::fragmentsOf(read, input.tableName, cap);
+      auto fragments =
+          HostFragmentCache::fragmentsOf(read, input.tableName, cap, options.deviceAllocator);
       if (!fragments.ok())
         return emitError(loc) << "could not read '" << input.tableName
                               << "' in fragments: " << fragments.status().message();
@@ -991,7 +992,7 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
     compiledPlan.engine = std::move(*compiled);
   } else {
 #if MELD_ENABLE_CUDA
-    auto opened = CudaDevice::open(options.device);
+    auto opened = CudaDevice::open(options.device, options.deviceAllocator);
     if (!opened.ok())
       return emitError(module.getLoc()) << opened.status().message();
     compiledPlan.gpuDevice = std::move(*opened);

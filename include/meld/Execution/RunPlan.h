@@ -11,6 +11,7 @@
 
 #include "meld/Conversion/MeldToExecutionUnit.h"
 #include "meld/Execution/BoundTable.h"
+#include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/Target.h"
 
@@ -121,6 +122,15 @@ struct RunOptions {
   /// after it too.
   std::optional<int64_t> hostFragmentCacheBytes;
   std::optional<int64_t> deviceFragmentCacheBytes;
+
+  /// Where a run on a GPU takes the device memory it makes: the copies of
+  /// columns it is given in this machine's memory, the room its answer is
+  /// written in, its group tables and the arrays a launch is handed. Null
+  /// is Meld's own allocator. A system Meld runs inside hands its own, so
+  /// that what Meld takes is counted and pooled with the rest of what that
+  /// system takes; it has to last the run, and nothing it gives is kept
+  /// past it, the copies a card would otherwise keep included.
+  DeviceAllocator *deviceAllocator = nullptr;
 };
 
 /// Compiles the plans in `module` and runs them over `tables`, which are

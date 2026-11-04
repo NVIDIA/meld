@@ -103,35 +103,44 @@ arrow::Result<CUdeviceptr> reserveOnDevice(int64_t bytes) {
 
 DeviceMemory::~DeviceMemory() {
   if (address_)
-    cuMemFree(address_);
+    allocator_->deallocate(reinterpret_cast<void *>(address_), reserved_, nullptr);
 }
 
 DeviceMemory::DeviceMemory(DeviceMemory &&other) noexcept
-    : address_(std::exchange(other.address_, 0)) {}
+    : address_(std::exchange(other.address_, 0)), reserved_(std::exchange(other.reserved_, 0)),
+      allocator_(std::exchange(other.allocator_, nullptr)) {}
 
 DeviceMemory &DeviceMemory::operator=(DeviceMemory &&other) noexcept {
   std::swap(address_, other.address_);
+  std::swap(reserved_, other.reserved_);
+  std::swap(allocator_, other.allocator_);
   return *this;
+}
+
+arrow::Result<DeviceMemory> DeviceMemory::reserve(int64_t bytes, DeviceAllocator &allocator) {
+  DeviceMemory memory;
+  memory.reserved_ = reservedFor(bytes);
+  ARROW_ASSIGN_OR_RAISE(void *pointer, allocator.allocate(memory.reserved_, nullptr));
+  memory.address_ = reinterpret_cast<uint64_t>(pointer);
+  memory.allocator_ = &allocator;
+  return memory;
 }
 
 /// Cleared, because a unit only ever sets bits in a bitmap and an unset
 /// validity bit reads as NULL, which is what an unwritten row is. The whole
 /// reservation is cleared, padding included, so that a word-wide write to
 /// the last few bits of a bitmap reads nothing undefined.
-arrow::Result<DeviceMemory> DeviceMemory::zeroed(int64_t bytes) {
-  ARROW_ASSIGN_OR_RAISE(CUdeviceptr pointer, reserveOnDevice(bytes));
-  DeviceMemory memory;
-  memory.address_ = pointer;
-  MELD_CUDA_RETURN_NOT_OK(cuMemsetD8(pointer, 0, reservedFor(bytes)), "clear a buffer on");
+arrow::Result<DeviceMemory> DeviceMemory::zeroed(int64_t bytes, DeviceAllocator &allocator) {
+  ARROW_ASSIGN_OR_RAISE(DeviceMemory memory, reserve(bytes, allocator));
+  MELD_CUDA_RETURN_NOT_OK(cuMemsetD8(memory.address_, 0, memory.reserved_), "clear a buffer on");
   return memory;
 }
 
-arrow::Result<DeviceMemory> DeviceMemory::copyOf(const void *host, int64_t bytes) {
-  ARROW_ASSIGN_OR_RAISE(CUdeviceptr pointer, reserveOnDevice(bytes));
-  DeviceMemory memory;
-  memory.address_ = pointer;
+arrow::Result<DeviceMemory> DeviceMemory::copyOf(const void *host, int64_t bytes,
+                                                 DeviceAllocator &allocator) {
+  ARROW_ASSIGN_OR_RAISE(DeviceMemory memory, reserve(bytes, allocator));
   if (bytes > 0)
-    MELD_CUDA_RETURN_NOT_OK(cuMemcpyHtoD(pointer, host, bytes), "copy a buffer to");
+    MELD_CUDA_RETURN_NOT_OK(cuMemcpyHtoD(memory.address_, host, bytes), "copy a buffer to");
   return memory;
 }
 
@@ -366,9 +375,19 @@ struct DeviceFragments {
 
 /// The card's copy of `buffer`, taken from what it is already holding or
 /// made and left there; `buffer` itself where it is on the card already.
-arrow::Result<DataBuffer> columnToDevice(CardResidency &card, const DataBuffer &buffer) {
+///
+/// Only memory of Meld's own is left there: the card keeps what it holds
+/// past the run, and a caller's allocator need not last that long.
+arrow::Result<DataBuffer> columnToDevice(CardResidency &card, const DataBuffer &buffer,
+                                         DeviceAllocator &allocator) {
   if (!buffer.present() || buffer.onDevice())
     return buffer;
+  if (&allocator != &defaultDeviceAllocator()) {
+    ARROW_ASSIGN_OR_RAISE(DeviceMemory copied,
+                          DeviceMemory::copyOf(buffer.data, buffer.bytes, allocator));
+    auto held = std::make_shared<DeviceMemory>(std::move(copied));
+    return DataBuffer::device(reinterpret_cast<const void *>(held->address()), buffer.bytes, held);
+  }
   ARROW_ASSIGN_OR_RAISE(
       std::shared_ptr<DeviceMemory> copy,
       card.columns.lookupOrMake(
@@ -384,26 +403,27 @@ arrow::Result<DataBuffer> columnToDevice(CardResidency &card, const DataBuffer &
 
 /// Puts one fragment's columns on the device, copying over whatever the
 /// card has not got.
-arrow::Result<DeviceTable> fragmentToDevice(const Fragment &fragment, CardResidency &card) {
+arrow::Result<DeviceTable> fragmentToDevice(const Fragment &fragment, CardResidency &card,
+                                            DeviceAllocator &allocator) {
   DeviceTable inputs;
   for (const FragmentColumn &column : fragment.columns) {
     CardColumn copied;
     for (const DataBuffer &channel : column.channels) {
-      ARROW_ASSIGN_OR_RAISE(DataBuffer onCard, columnToDevice(card, channel));
+      ARROW_ASSIGN_OR_RAISE(DataBuffer onCard, columnToDevice(card, channel, allocator));
       inputs.channels.push_back(std::move(onCard));
     }
     if (column.values.present()) {
-      ARROW_ASSIGN_OR_RAISE(copied.values, columnToDevice(card, column.values));
+      ARROW_ASSIGN_OR_RAISE(copied.values, columnToDevice(card, column.values, allocator));
     } else if (column.channels.empty()) {
       // Nothing to copy and no buffer to find a copy by, so this one is
       // the launch's own: a column of no values is still a column, and a
       // launch still wants a pointer for it.
-      ARROW_ASSIGN_OR_RAISE(DeviceMemory empty, DeviceMemory::zeroed(0));
+      ARROW_ASSIGN_OR_RAISE(DeviceMemory empty, DeviceMemory::zeroed(0, allocator));
       auto held = std::make_shared<DeviceMemory>(std::move(empty));
       copied.values = DataBuffer::device(reinterpret_cast<const void *>(held->address()), 0, held);
     }
     // A fragment leaves the bitmap out when nothing is NULL.
-    ARROW_ASSIGN_OR_RAISE(copied.validity, columnToDevice(card, column.validity));
+    ARROW_ASSIGN_OR_RAISE(copied.validity, columnToDevice(card, column.validity, allocator));
     inputs.add(std::move(copied));
   }
   inputs.addChannels();
@@ -413,16 +433,17 @@ arrow::Result<DeviceTable> fragmentToDevice(const Fragment &fragment, CardReside
 /// Puts every fragment of a launch on the device, along with the two
 /// arrays that say where each one's columns are and how far they run.
 arrow::Result<DeviceFragments> inputsToDevice(ArrayRef<const Fragment *> fragments,
-                                              ArrayRef<int64_t> fragmentCounts,
-                                              CardResidency &card) {
+                                              ArrayRef<int64_t> fragmentCounts, CardResidency &card,
+                                              DeviceAllocator &allocator) {
   DeviceFragments copied;
 
   llvm::SmallVector<CUdeviceptr> columnTablePointers;
   llvm::SmallVector<int64_t> rows;
   for (const auto &fragment : fragments) {
-    ARROW_ASSIGN_OR_RAISE(DeviceTable table, fragmentToDevice(*fragment, card));
-    ARROW_ASSIGN_OR_RAISE(DeviceMemory columnTable,
-                          DeviceMemory::copyOf(table.pointers.data(), table.pointerBytes()));
+    ARROW_ASSIGN_OR_RAISE(DeviceTable table, fragmentToDevice(*fragment, card, allocator));
+    ARROW_ASSIGN_OR_RAISE(
+        DeviceMemory columnTable,
+        DeviceMemory::copyOf(table.pointers.data(), table.pointerBytes(), allocator));
 
     columnTablePointers.push_back(columnTable.address());
     rows.push_back(fragment->rows);
@@ -433,14 +454,17 @@ arrow::Result<DeviceFragments> inputsToDevice(ArrayRef<const Fragment *> fragmen
   ARROW_ASSIGN_OR_RAISE(
       copied.inputs,
       DeviceMemory::copyOf(columnTablePointers.data(),
-                           static_cast<int64_t>(columnTablePointers.size() * sizeof(CUdeviceptr))));
-  ARROW_ASSIGN_OR_RAISE(
-      copied.inputRows,
-      DeviceMemory::copyOf(rows.data(), static_cast<int64_t>(rows.size() * sizeof(int64_t))));
+                           static_cast<int64_t>(columnTablePointers.size() * sizeof(CUdeviceptr)),
+                           allocator));
+  ARROW_ASSIGN_OR_RAISE(copied.inputRows,
+                        DeviceMemory::copyOf(rows.data(),
+                                             static_cast<int64_t>(rows.size() * sizeof(int64_t)),
+                                             allocator));
   ARROW_ASSIGN_OR_RAISE(
       copied.fragmentCounts,
       DeviceMemory::copyOf(fragmentCounts.data(),
-                           static_cast<int64_t>(fragmentCounts.size() * sizeof(int64_t))));
+                           static_cast<int64_t>(fragmentCounts.size() * sizeof(int64_t)),
+                           allocator));
   return copied;
 }
 
@@ -455,15 +479,16 @@ int64_t valuesBytesFor(const arrow::DataType &type, int64_t rows) {
 }
 
 /// `bytes` of cleared device memory, which nothing but its holders keeps.
-arrow::Result<DataBuffer> zeroedOnCard(int64_t bytes) {
-  ARROW_ASSIGN_OR_RAISE(DeviceMemory room, DeviceMemory::zeroed(bytes));
+arrow::Result<DataBuffer> zeroedOnCard(int64_t bytes, DeviceAllocator &allocator) {
+  ARROW_ASSIGN_OR_RAISE(DeviceMemory room, DeviceMemory::zeroed(bytes, allocator));
   auto held = std::make_shared<DeviceMemory>(std::move(room));
   return DataBuffer::device(reinterpret_cast<const void *>(held->address()), bytes, held);
 }
 
 /// Reserves room for `capacity` rows of `schema` on the device and on the
 /// host.
-arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_t capacity) {
+arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_t capacity,
+                                             DeviceAllocator &allocator) {
   LaunchOutputs outputs;
   for (const auto &field : schema.fields()) {
     std::shared_ptr<arrow::Buffer> values;
@@ -481,9 +506,9 @@ arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_
     // The launch's own, and not the cache's: these are where an answer is
     // written, and an answer is never one a card is already holding.
     CardColumn allocated;
-    ARROW_ASSIGN_OR_RAISE(allocated.values, zeroedOnCard(values->size()));
+    ARROW_ASSIGN_OR_RAISE(allocated.values, zeroedOnCard(values->size(), allocator));
     if (validity) {
-      ARROW_ASSIGN_OR_RAISE(allocated.validity, zeroedOnCard(validity->size()));
+      ARROW_ASSIGN_OR_RAISE(allocated.validity, zeroedOnCard(validity->size(), allocator));
     }
 
     outputs.device.add(std::move(allocated));
@@ -504,7 +529,7 @@ public:
   /// claims arrive cleared, which reads as an empty table.
   static arrow::Result<std::unique_ptr<DeviceGroupTable>>
   over(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-       GroupShape groups, int64_t slots);
+       GroupShape groups, int64_t slots, DeviceAllocator &allocator);
 
   llvm::ArrayRef<void *> unitPointers() const override { return unitPointers_; }
 
@@ -529,16 +554,18 @@ private:
 arrow::Result<std::unique_ptr<DeviceGroupTable>>
 DeviceGroupTable::over(ArrayRef<MeldColumn> columns,
                        ArrayRef<std::shared_ptr<arrow::ArrayData>> answer, GroupShape groups,
-                       int64_t slots) {
+                       int64_t slots, DeviceAllocator &allocator) {
   auto table = std::unique_ptr<DeviceGroupTable>(new DeviceGroupTable);
   table->slots_ = slots;
   table->groups_ = groups;
   table->answer_.assign(answer.begin(), answer.end());
 
-  ARROW_ASSIGN_OR_RAISE(table->claims_,
-                        DeviceMemory::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim))));
+  ARROW_ASSIGN_OR_RAISE(
+      table->claims_,
+      DeviceMemory::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim)), allocator));
   int64_t columnBytes = static_cast<int64_t>(columns.size() * sizeof(MeldColumn));
-  ARROW_ASSIGN_OR_RAISE(table->columns_, DeviceMemory::copyOf(columns.data(), columnBytes));
+  ARROW_ASSIGN_OR_RAISE(table->columns_,
+                        DeviceMemory::copyOf(columns.data(), columnBytes, allocator));
 
   MeldGroupTable described{reinterpret_cast<const MeldColumn *>(table->columns_.address()),
                            static_cast<int32_t>(columns.size()),
@@ -546,7 +573,8 @@ DeviceGroupTable::over(ArrayRef<MeldColumn> columns,
                            reinterpret_cast<void *>(table->claims_.address()),
                            slots,
                            groups.probeSlots(slots)};
-  ARROW_ASSIGN_OR_RAISE(table->descriptor_, DeviceMemory::copyOf(&described, sizeof(described)));
+  ARROW_ASSIGN_OR_RAISE(table->descriptor_,
+                        DeviceMemory::copyOf(&described, sizeof(described), allocator));
   table->unitPointers_.push_back(reinterpret_cast<void *>(table->descriptor_.address()));
   return table;
 }
@@ -562,9 +590,10 @@ public:
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, GroupKeyFields, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields, int64_t slots,
+           DeviceAllocator *deviceMemory) const override {
     ARROW_ASSIGN_OR_RAISE(std::unique_ptr<DeviceGroupTable> table,
-                          DeviceGroupTable::over(columns, answer, groups, slots));
+                          DeviceGroupTable::over(columns, answer, groups, slots, *deviceMemory));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
   }
 };
@@ -579,7 +608,8 @@ struct DeviceJoinTables {
 };
 
 /// Puts every one of `joins` on the device.
-arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable *> joins) {
+arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable *> joins,
+                                                   DeviceAllocator &allocator) {
   DeviceJoinTables copied;
   if (joins.empty())
     return copied;
@@ -591,14 +621,15 @@ arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable 
     int64_t idBytes = join->bucketOffsets[join->buckets] * static_cast<int64_t>(sizeof(int64_t));
 
     ARROW_ASSIGN_OR_RAISE(DeviceMemory offsets,
-                          DeviceMemory::copyOf(join->bucketOffsets, offsetBytes));
-    ARROW_ASSIGN_OR_RAISE(DeviceMemory rowIds, DeviceMemory::copyOf(join->rowIds, idBytes));
+                          DeviceMemory::copyOf(join->bucketOffsets, offsetBytes, allocator));
+    ARROW_ASSIGN_OR_RAISE(DeviceMemory rowIds,
+                          DeviceMemory::copyOf(join->rowIds, idBytes, allocator));
 
     MeldJoinTable described{reinterpret_cast<const int64_t *>(offsets.address()),
                             reinterpret_cast<const int64_t *>(rowIds.address()), join->buckets,
                             join->keyCount};
     ARROW_ASSIGN_OR_RAISE(DeviceMemory descriptor,
-                          DeviceMemory::copyOf(&described, sizeof(described)));
+                          DeviceMemory::copyOf(&described, sizeof(described), allocator));
 
     descriptorPointers.push_back(descriptor.address());
     copied.arrays.push_back(std::move(offsets));
@@ -609,7 +640,8 @@ arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable 
   ARROW_ASSIGN_OR_RAISE(
       copied.pointers,
       DeviceMemory::copyOf(descriptorPointers.data(),
-                           static_cast<int64_t>(descriptorPointers.size() * sizeof(CUdeviceptr))));
+                           static_cast<int64_t>(descriptorPointers.size() * sizeof(CUdeviceptr)),
+                           allocator));
   return copied;
 }
 
@@ -624,23 +656,24 @@ struct KernelAnswer {
 arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &inputs,
                                    const DeviceJoinTables &joins, const DeviceTable &outputs,
                                    int64_t outputCapacity, GpuLaunchShape shape,
-                                   ArrayRef<uint8_t> literals) {
+                                   ArrayRef<uint8_t> literals, DeviceAllocator &allocator) {
   // The output table is an array of pointers, and a unit reads it the same
   // way it reads anything else, so it has to be on the device too. The
   // input side is already there: its arrays were built as the fragments
   // were copied over.
-  ARROW_ASSIGN_OR_RAISE(DeviceMemory outputTable,
-                        DeviceMemory::copyOf(outputs.pointers.data(), outputs.pointerBytes()));
-  ARROW_ASSIGN_OR_RAISE(DeviceMemory writtenRows, DeviceMemory::zeroed(sizeof(int64_t)));
+  ARROW_ASSIGN_OR_RAISE(
+      DeviceMemory outputTable,
+      DeviceMemory::copyOf(outputs.pointers.data(), outputs.pointerBytes(), allocator));
+  ARROW_ASSIGN_OR_RAISE(DeviceMemory writtenRows, DeviceMemory::zeroed(sizeof(int64_t), allocator));
 
   // A copy per launch rather than one kept beside the compiled code: the
   // bytes are few, and the code is shared by plans that differ in them.
   ARROW_ASSIGN_OR_RAISE(
       DeviceMemory literalBuffer,
-      DeviceMemory::copyOf(literals.data(), static_cast<int64_t>(literals.size())));
+      DeviceMemory::copyOf(literals.data(), static_cast<int64_t>(literals.size()), allocator));
 
   // Cleared, which is the launch having nothing to report.
-  ARROW_ASSIGN_OR_RAISE(DeviceMemory status, DeviceMemory::zeroed(sizeof(MeldStatus)));
+  ARROW_ASSIGN_OR_RAISE(DeviceMemory status, DeviceMemory::zeroed(sizeof(MeldStatus), allocator));
 
   // The lanes work out their own rows from here, so what the kernel is
   // told is the whole range: start at nothing, step by one lane.
@@ -857,6 +890,9 @@ struct CudaDevice::State {
   /// The columns copied onto this card, which belong to the process and
   /// not to this device: see `DeviceFragmentCache`.
   CardResidency *columns = nullptr;
+
+  /// Where every launch on this device takes its memory from.
+  DeviceAllocator *allocator = nullptr;
 };
 
 struct CudaLaunchExecutor::State {
@@ -924,7 +960,8 @@ CudaDevice::~CudaDevice() {
     cuDevicePrimaryCtxRelease(state->device);
 }
 
-arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open(int ordinal) {
+arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open(int ordinal,
+                                                            DeviceAllocator *allocator) {
   MELD_CUDA_RETURN_NOT_OK(cuInit(0), "reach the driver");
 
   // Where this target puts a group table, said once the target is known
@@ -944,6 +981,7 @@ arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open(int ordinal) {
                                          ", numbered 0 to ", count - 1);
 
   auto state = std::make_unique<State>();
+  state->allocator = allocator ? allocator : &defaultDeviceAllocator();
   MELD_CUDA_RETURN_NOT_OK(cuDeviceGet(&state->device, ordinal), "open a GPU");
   // The primary context, so that Meld shares one with anything else in the
   // process that talks to the same card, cuDF included.
@@ -1015,13 +1053,15 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
   // back, which is what keeps the device memory it works over. The columns
   // it reads it holds alongside the card's cache, so this is a copy only
   // of what the card has not got.
+  DeviceAllocator &allocator = *state->allocator;
   ARROW_ASSIGN_OR_RAISE(prepared->inputs,
-                        inputsToDevice(fragments, fragmentCounts, *state->columns));
-  ARROW_ASSIGN_OR_RAISE(prepared->joins, joinTablesToDevice(joins));
-  ARROW_ASSIGN_OR_RAISE(prepared->outputs, allocateOutputs(*outputSchema, outputCapacity));
+                        inputsToDevice(fragments, fragmentCounts, *state->columns, allocator));
+  ARROW_ASSIGN_OR_RAISE(prepared->joins, joinTablesToDevice(joins, allocator));
+  ARROW_ASSIGN_OR_RAISE(prepared->outputs,
+                        allocateOutputs(*outputSchema, outputCapacity, allocator));
   if (groups.groups()) {
-    const GroupTableAllocator *allocator = groupTableAllocatorFor(Target::Gpu, groups.tableKind);
-    if (!allocator)
+    const GroupTableAllocator *tables = groupTableAllocatorFor(Target::Gpu, groups.tableKind);
+    if (!tables)
       return arrow::Status::NotImplemented("a GPU puts no group table of kind '",
                                            groups.tableKind.str(), "'");
 
@@ -1033,8 +1073,8 @@ arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
       column.validity = static_cast<uint8_t *>(const_cast<void *>(device.validity.data));
     }
 
-    ARROW_ASSIGN_OR_RAISE(prepared->table, allocator->allocate(columns, prepared->outputs.host,
-                                                               groups, keyFields, outputCapacity));
+    ARROW_ASSIGN_OR_RAISE(prepared->table, tables->allocate(columns, prepared->outputs.host, groups,
+                                                            keyFields, outputCapacity, &allocator));
 
     // What the columns cannot say about the table follows them, exactly
     // as on the CPU: the table's own pointers after the last column's
@@ -1069,7 +1109,7 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
 
   ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
                         launch(function, state->inputs, state->joins, state->outputs.device,
-                               state->capacity, shape, literals));
+                               state->capacity, shape, literals, *card.allocator));
   int64_t written = answer.written;
 
   if (answer.status != meldStatusOk)

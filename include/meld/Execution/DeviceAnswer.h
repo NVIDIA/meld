@@ -16,6 +16,7 @@
 
 #include "meld/Config.h"
 #include "meld/Execution/BoundTable.h"
+#include "meld/Execution/DeviceMemory.h"
 
 #include <arrow/result.h>
 #include <arrow/type_fwd.h>
@@ -24,22 +25,7 @@
 
 namespace mlir::meld {
 
-/// Where a run on the GPU puts what it makes. Memory is asked for on the
-/// card whose context is current, ordered on `stream` (a `CUstream`, null
-/// for the default one), and given back once nothing Meld handed out holds
-/// it any longer. The allocator has to outlive what it allocated.
-class DeviceAllocator {
-public:
-  virtual ~DeviceAllocator() = default;
-  virtual arrow::Result<void *> allocate(int64_t bytes, void *stream) = 0;
-  virtual void deallocate(void *pointer, int64_t bytes, void *stream) = 0;
-};
-
 #if MELD_ENABLE_CUDA
-
-/// Meld's own: reservations that take room from the cards' fragment caches
-/// when there is none, and are freed when let go of.
-DeviceAllocator &defaultDeviceAllocator();
 
 /// `bytes` from `allocator`, given back when the last holder of the buffer
 /// lets go of it.

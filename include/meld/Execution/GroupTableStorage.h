@@ -18,6 +18,7 @@
 #ifndef MELD_EXECUTION_GROUPTABLESTORAGE_H
 #define MELD_EXECUTION_GROUPTABLESTORAGE_H
 
+#include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/GroupTable.h"
 #include "meld/Execution/Target.h"
 #include "meld/Runtime/GroupTable.h"
@@ -134,10 +135,13 @@ public:
   /// launch writes them — which arrives cleared and ready to fill in.
   /// `answer` is those same columns as the answer is assembled from them,
   /// which on a card are this process's copies rather than the card's.
-  /// `keyFields` is the columns being grouped by.
+  /// `keyFields` is the columns being grouped by. A table on a card takes
+  /// its memory from `deviceMemory`, the run's allocator, which is null on
+  /// the host.
   virtual arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, GroupKeyFields keyFields, int64_t slots) const = 0;
+           GroupShape groups, GroupKeyFields keyFields, int64_t slots,
+           DeviceAllocator *deviceMemory) const = 0;
 };
 
 /// Makes `allocator` where `target` puts the tables of the kind it names,

@@ -13,6 +13,8 @@
 //
 // It says nothing about CUDA. What a caller does with one of these is put
 // bytes in it and tell a unit where they are, and an address is a number.
+// Where the memory comes from is the allocator's to say, which is how a
+// system Meld runs inside gives it memory of its own.
 //
 //===----------------------------------------------------------------------===//
 
@@ -26,11 +28,30 @@
 
 namespace mlir::meld {
 
-/// A reservation on the device, freed with the object.
+/// Where device memory comes from. Memory is asked for on the card whose
+/// context is current, ordered on `stream` (a `CUstream`, null for the
+/// default one), and given back once nothing Meld handed out holds it any
+/// longer. The allocator has to outlive what it allocated.
+///
+/// A system Meld runs inside hands its own, so that what Meld takes is
+/// counted and pooled with the rest of what that system takes.
+class DeviceAllocator {
+public:
+  virtual ~DeviceAllocator() = default;
+  virtual arrow::Result<void *> allocate(int64_t bytes, void *stream) = 0;
+  virtual void deallocate(void *pointer, int64_t bytes, void *stream) = 0;
+};
+
+/// Meld's own: reservations that take room from the cards' fragment caches
+/// when there is none, and are freed when let go of.
+DeviceAllocator &defaultDeviceAllocator();
+
+/// A reservation on the device, given back to its allocator with the
+/// object.
 ///
 /// There has to be a device to reserve on, which there is while a plan is
-/// being run on one and is not otherwise: these are made from a group
-/// table's allocator and nowhere else.
+/// being run on one and is not otherwise: these are made while a launch is
+/// being prepared, from the run's allocator, and nowhere else.
 class DeviceMemory {
 public:
   DeviceMemory() = default;
@@ -42,17 +63,20 @@ public:
   DeviceMemory(const DeviceMemory &) = delete;
   DeviceMemory &operator=(const DeviceMemory &) = delete;
 
-  /// Room for `bytes`, with nothing in it.
+  /// Room for `bytes` from `allocator`, with nothing in it.
   ///
   /// A full card is not a card with nothing to spare: most of what fills
   /// one is columns Meld's cache is keeping against a query that may never
-  /// come. A reservation that finds no room takes it from there, a column
-  /// at a time, and fails only once the card holds nothing it could give
-  /// back.
-  static arrow::Result<DeviceMemory> zeroed(int64_t bytes);
+  /// come. Meld's own allocator takes room from there when it finds none,
+  /// a column at a time, and fails only once the card holds nothing it
+  /// could give back.
+  static arrow::Result<DeviceMemory> zeroed(int64_t bytes,
+                                            DeviceAllocator &allocator = defaultDeviceAllocator());
 
-  /// Room for `bytes`, holding a copy of what is at `host`.
-  static arrow::Result<DeviceMemory> copyOf(const void *host, int64_t bytes);
+  /// Room for `bytes` from `allocator`, holding a copy of what is at
+  /// `host`.
+  static arrow::Result<DeviceMemory> copyOf(const void *host, int64_t bytes,
+                                            DeviceAllocator &allocator = defaultDeviceAllocator());
 
   /// Reads the first `bytes` of it back into `host`.
   arrow::Status readInto(void *host, int64_t bytes) const;
@@ -62,7 +86,11 @@ public:
   uint64_t address() const { return address_; }
 
 private:
+  static arrow::Result<DeviceMemory> reserve(int64_t bytes, DeviceAllocator &allocator);
+
   uint64_t address_ = 0;
+  int64_t reserved_ = 0;
+  DeviceAllocator *allocator_ = nullptr;
 };
 
 } // namespace mlir::meld

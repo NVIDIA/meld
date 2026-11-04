@@ -150,6 +150,37 @@ cl::opt<int> device("device", cl::desc("The GPU the gpu target runs on, as the d
 cl::opt<bool> deviceInputs("device-inputs",
                            cl::desc("Copy the tables read to the GPU before running, as a "
                                     "caller holding its columns there would bind them"));
+
+cl::opt<bool> printDeviceMemory("print-device-memory",
+                                cl::desc("Run on the GPU with device memory from an allocator of "
+                                         "this tool's, as a system Meld runs inside would hand "
+                                         "its own, and report what it gave and got back"));
+
+/// Meld's own memory, counted: how many reservations were asked for and
+/// how many are still out.
+class CountingAllocator : public DeviceAllocator {
+public:
+  arrow::Result<void *> allocate(int64_t bytes, void *stream) override {
+    ARROW_ASSIGN_OR_RAISE(void *pointer, defaultDeviceAllocator().allocate(bytes, stream));
+    ++allocations_;
+    ++held_;
+    return pointer;
+  }
+
+  void deallocate(void *pointer, int64_t bytes, void *stream) override {
+    defaultDeviceAllocator().deallocate(pointer, bytes, stream);
+    --held_;
+  }
+
+  std::string report() const {
+    return "device memory: " + std::to_string(allocations_) + " allocations, " +
+           std::to_string(held_) + " still held\n";
+  }
+
+private:
+  int64_t allocations_ = 0;
+  int64_t held_ = 0;
+};
 #endif
 
 #if MELD_ENABLE_NVPTX
@@ -391,6 +422,11 @@ int main(int argc, char **argv) {
     options.hostFragmentCacheBytes = fragmentCacheBytes;
   if (gpuFragmentCacheBytes >= 0)
     options.deviceFragmentCacheBytes = gpuFragmentCacheBytes;
+#if MELD_ENABLE_CUDA
+  CountingAllocator counted;
+  if (printDeviceMemory)
+    options.deviceAllocator = &counted;
+#endif
 
   auto outputs = runPlan(*module, *inputs, tables, dictionaries, options);
   if (failed(outputs))
@@ -411,6 +447,10 @@ int main(int argc, char **argv) {
   // After the answer, because the answer is what was asked for.
   if (printFragmentCache)
     llvm::outs() << fragmentCacheReport();
+#if MELD_ENABLE_CUDA
+  if (printDeviceMemory)
+    llvm::outs() << counted.report();
+#endif
 
   return 0;
 }

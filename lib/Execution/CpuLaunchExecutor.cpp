@@ -160,9 +160,10 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
     // The launch writes the very buffers the answer is assembled from, so
     // both of these are the same columns.
     ARROW_ASSIGN_OR_RAISE(SmallVector<MeldColumn> columns, answerColumns(prepared->outputData));
-    ARROW_ASSIGN_OR_RAISE(
-        prepared->groupTable,
-        allocator->allocate(columns, prepared->outputData, groups, keyFields, outputCapacity));
+    ARROW_ASSIGN_OR_RAISE(prepared->groupTable,
+                          allocator->allocate(columns, prepared->outputData, groups, keyFields,
+                                              outputCapacity,
+                                              /*deviceMemory=*/nullptr));
 
     // What the columns cannot say about the table follows them, exactly
     // as on a card: the table's own pointers after the last column's

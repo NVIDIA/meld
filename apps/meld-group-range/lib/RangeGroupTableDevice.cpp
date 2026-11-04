@@ -33,7 +33,7 @@ class RangeTableOnDevice : public GroupTableStorage {
 public:
   static arrow::Result<std::unique_ptr<RangeTableOnDevice>>
   over(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-       GroupShape groups, int64_t low, int64_t slots) {
+       GroupShape groups, int64_t low, int64_t slots, DeviceAllocator &memory) {
     auto table = std::unique_ptr<RangeTableOnDevice>(new RangeTableOnDevice);
     table->slots_ = slots;
     table->groups_ = groups;
@@ -42,11 +42,12 @@ public:
     // A word per slot rather than a bit: every lane of the launch reaches
     // into the one table, and a slot there is taken with a single atomic.
     ARROW_ASSIGN_OR_RAISE(
-        table->claims_, DeviceMemory::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim))));
+        table->claims_,
+        DeviceMemory::zeroed(slots * static_cast<int64_t>(sizeof(MeldSlotClaim)), memory));
     ARROW_ASSIGN_OR_RAISE(
         table->columns_,
         DeviceMemory::copyOf(columns.data(),
-                             static_cast<int64_t>(columns.size() * sizeof(MeldColumn))));
+                             static_cast<int64_t>(columns.size() * sizeof(MeldColumn)), memory));
 
     MeldGroupTable described{reinterpret_cast<const MeldColumn *>(table->columns_.address()),
                              static_cast<int32_t>(columns.size()),
@@ -54,11 +55,12 @@ public:
                              reinterpret_cast<void *>(table->claims_.address()),
                              slots,
                              /*probeLimit=*/0};
-    ARROW_ASSIGN_OR_RAISE(table->descriptor_, DeviceMemory::copyOf(&described, sizeof(described)));
+    ARROW_ASSIGN_OR_RAISE(table->descriptor_,
+                          DeviceMemory::copyOf(&described, sizeof(described), memory));
 
     // The launch reads the range where it reads everything else, so on a
     // card it goes over with the rest.
-    ARROW_ASSIGN_OR_RAISE(table->low_, DeviceMemory::copyOf(&low, sizeof(low)));
+    ARROW_ASSIGN_OR_RAISE(table->low_, DeviceMemory::copyOf(&low, sizeof(low), memory));
 
     table->unitPointers_.push_back(reinterpret_cast<void *>(table->descriptor_.address()));
     table->unitPointers_.push_back(reinterpret_cast<void *>(table->low_.address()));
@@ -131,10 +133,12 @@ public:
 
   arrow::Result<std::unique_ptr<GroupTableStorage>>
   allocate(ArrayRef<MeldColumn> columns, ArrayRef<std::shared_ptr<arrow::ArrayData>> answer,
-           GroupShape groups, GroupKeyFields keyFields, int64_t slots) const override {
+           GroupShape groups, GroupKeyFields keyFields, int64_t slots,
+           DeviceAllocator *deviceMemory) const override {
     ARROW_ASSIGN_OR_RAISE(KeyRange range, keyRangeOf(keyFields));
-    ARROW_ASSIGN_OR_RAISE(std::unique_ptr<RangeTableOnDevice> table,
-                          RangeTableOnDevice::over(columns, answer, groups, range.low, slots));
+    ARROW_ASSIGN_OR_RAISE(
+        std::unique_ptr<RangeTableOnDevice> table,
+        RangeTableOnDevice::over(columns, answer, groups, range.low, slots, *deviceMemory));
     return std::unique_ptr<GroupTableStorage>(std::move(table));
   }
 };
