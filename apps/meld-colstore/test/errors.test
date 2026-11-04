@@ -24,7 +24,7 @@
 # RUN: not meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.retyped 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=RETYPED
 #
-# RETYPED: column 'l_quantity': scheme @quantity encodes i32, not int64
+# RETYPED: column 'l_quantity': scheme @quantity encodes i32, not int16
 #
 # RUN: rm -rf %t.missing && cp -r %t.store %t.missing && rm %t.missing/tpch.lineitem/column0.bin
 # RUN: not meld-colstore run %plans/encoded-tpch-q6.mlir --store %t.missing 2>&1 \

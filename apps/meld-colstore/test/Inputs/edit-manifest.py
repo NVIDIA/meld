@@ -4,7 +4,7 @@
 #
 # Spoils one column of a store's manifest, for a test of what reading it
 # turns away: `shorten` makes its first channel one byte long, and `retype`
-# says it holds int64.
+# says it holds int16, narrower than the scheme stores.
 
 import json
 import sys
@@ -17,7 +17,7 @@ stored = next(entry for entry in manifest["columns"] if entry["name"] == column)
 if edit == "shorten":
     stored["channels"][0]["bytes"] = 1
 elif edit == "retype":
-    stored["type"] = "int64"
+    stored["type"] = "int16"
 else:
     sys.exit(f"no edit '{edit}'")
 
