@@ -46,6 +46,14 @@ SmallVector<ChannelBuffer> channelBuffersOf(SchemeOp scheme);
 /// closed-form codecs is. Reports the codec that cannot be.
 LogicalResult checkReadable(SchemeOp scheme);
 
+/// Whether a column read as `payload` can be stored by a scheme of `element`:
+/// at its own type, as a narrower integer each value is sign-extended from,
+/// or, for a float, as the integer of its width that holds its bits.
+bool decodesTo(Type element, Type payload);
+
+/// `value`, of a scheme's element type, as the `payload` it decodes to.
+Value asPayload(OpBuilder &builder, Location loc, Value value, Type payload);
+
 /// Reads rows of a column encoded with a readable scheme, a chunk at a time,
 /// in the arith and LLVM dialects. Layouts and arithmetic match Simpatico
 /// bit for bit: additions wrap.

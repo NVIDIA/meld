@@ -58,7 +58,9 @@ public:
   FieldValue loadField(Value table, int64_t column, Type fieldType, Value row);
 
   /// Reads column `column`, encoded with `scheme`, whose channels' buffers
-  /// start at pointer `firstBuffer` of `table`.
+  /// start at pointer `firstBuffer` of `table`. A value is read at the
+  /// scheme's type and then made the field's (`codec::asPayload`), so one
+  /// loader serves every column of a scheme.
   FieldValue loadEncodedField(Value table, int64_t column, int64_t firstBuffer,
                               codec::SchemeOp scheme, Type fieldType, Value row);
 
@@ -85,7 +87,7 @@ private:
   func::FuncOp loadPayloadFunc(Type payload);
   func::FuncOp loadFieldFunc(Type fieldType);
   func::FuncOp loadEncodedFunc(codec::SchemeOp scheme);
-  func::FuncOp loadEncodedNullableFunc(codec::SchemeOp scheme, Type fieldType);
+  func::FuncOp loadEncodedNullableFunc(codec::SchemeOp scheme);
   func::FuncOp storeFieldFunc(Type fieldType);
 
   EmitContext &context_;

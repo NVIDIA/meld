@@ -38,7 +38,9 @@ built beside it.
   (uncompressed passthrough), composed into arbitrary trees, fused into Meld units.
 - Encoding the same trees, as units of their own.
 - Integer element types of 8 to 128 bits, and the types stored as them: dates, timestamps,
-  decimals, dictionary codes.
+  decimals, dictionary codes. A column may be stored narrower than it is read, each value
+  sign-extended from the scheme's integer, and a float may be stored as the integer of its width
+  that holds its bits.
 
 **Out of scope, for now.**
 

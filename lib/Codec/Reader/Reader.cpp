@@ -80,6 +80,25 @@ LogicalResult mlir::meld::codec::checkReadable(SchemeOp scheme) {
   return success();
 }
 
+bool mlir::meld::codec::decodesTo(Type element, Type payload) {
+  if (element == payload)
+    return true;
+  auto stored = dyn_cast<IntegerType>(element);
+  if (!stored)
+    return false;
+  if (auto read = dyn_cast<IntegerType>(payload))
+    return read.getWidth() > stored.getWidth();
+  return isa<FloatType>(payload) && payload.getIntOrFloatBitWidth() == stored.getWidth();
+}
+
+Value mlir::meld::codec::asPayload(OpBuilder &builder, Location loc, Value value, Type payload) {
+  if (value.getType() == payload)
+    return value;
+  if (isa<FloatType>(payload))
+    return builder.create<arith::BitcastOp>(loc, payload, value);
+  return builder.create<arith::ExtSIOp>(loc, payload, value);
+}
+
 ChunkReader::ChunkReader(SchemeOp scheme, OpBuilder &builder, Location loc)
     : scheme(scheme), builder(builder), loc(loc), element(scheme.getElementType()),
       width(element.getIntOrFloatBitWidth()),

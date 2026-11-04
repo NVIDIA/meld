@@ -232,6 +232,26 @@ bool encodesAsInteger(const arrow::DataType &type) {
   }
 }
 
+/// The integers read as signed, and the types stored as them, which a
+/// narrower scheme's values are sign-extended to.
+bool widensFrom(const arrow::DataType &type) {
+  switch (type.id()) {
+  case arrow::Type::INT8:
+  case arrow::Type::INT16:
+  case arrow::Type::INT32:
+  case arrow::Type::INT64:
+  case arrow::Type::DATE32:
+  case arrow::Type::DATE64:
+  case arrow::Type::TIMESTAMP:
+  case arrow::Type::TIME32:
+  case arrow::Type::TIME64:
+  case arrow::Type::DURATION:
+    return true;
+  default:
+    return false;
+  }
+}
+
 std::string printed(codec::SchemeOp scheme) {
   std::string text;
   llvm::raw_string_ostream stream(text);
@@ -239,12 +259,16 @@ std::string printed(codec::SchemeOp scheme) {
   return text;
 }
 
+/// What `codec::decodesTo` admits, for a column of Arrow's `type`.
 arrow::Status checkEncodes(codec::SchemeOp scheme, const arrow::DataType &type) {
   if (failed(codec::checkReadable(scheme)))
     return arrow::Status::NotImplemented("scheme @", scheme.getSymName().str(),
                                          " has a codec with no decoder yet");
-  unsigned width = scheme.getElementType().getIntOrFloatBitWidth();
-  if (!encodesAsInteger(type) || type.bit_width() != static_cast<int>(width))
+  int width = static_cast<int>(scheme.getElementType().getIntOrFloatBitWidth());
+  bool sameWidth = type.bit_width() == width;
+  bool isFloat = type.id() == arrow::Type::FLOAT || type.id() == arrow::Type::DOUBLE;
+  if (!((encodesAsInteger(type) || isFloat) && sameWidth) &&
+      !(widensFrom(type) && type.bit_width() > width))
     return arrow::Status::TypeError("scheme @", scheme.getSymName().str(), " encodes i", width,
                                     ", not ", type.ToString());
   return arrow::Status::OK();
@@ -295,13 +319,28 @@ arrow::Result<ColumnChunk> makeChunk(codec::SchemeOp scheme, int64_t rows,
   return chunk;
 }
 
-arrow::Result<ColumnChunk> encodeChunk(const ColumnChunk &plain, codec::SchemeOp scheme) {
-  unsigned bytes = scheme.getElementType().getIntOrFloatBitWidth() / 8;
+/// `plain`'s values, of `valueBytes` each, encoded by `scheme`. A value wider
+/// than the scheme's type is stored as its low bits, which have to sign-extend
+/// back to it unless its row is NULL.
+arrow::Result<ColumnChunk> encodeChunk(const ColumnChunk &plain, codec::SchemeOp scheme,
+                                       unsigned valueBytes) {
+  unsigned width = scheme.getElementType().getIntOrFloatBitWidth();
+  unsigned valueWidth = valueBytes * 8;
+  const auto *bits = static_cast<const uint8_t *>(plain.validity.data);
   std::vector<uint64_t> values(plain.rows);
   if (plain.rows > 0) {
-    const uint8_t *from = static_cast<const uint8_t *>(plain.values.data) + plain.offset * bytes;
-    for (auto [index, value] : llvm::enumerate(values))
-      std::memcpy(&value, from + index * bytes, bytes);
+    const uint8_t *from =
+        static_cast<const uint8_t *>(plain.values.data) + plain.offset * valueBytes;
+    for (auto [index, value] : llvm::enumerate(values)) {
+      uint64_t read = 0;
+      std::memcpy(&read, from + index * valueBytes, valueBytes);
+      value = read & maskOf(width);
+      bool isNull = bits && !arrow::bit_util::GetBit(bits, plain.offset + index);
+      if (valueWidth > width && !isNull && signExtend(value, width) != signExtend(read, valueWidth))
+        return arrow::Status::Invalid("scheme @", scheme.getSymName().str(), " of i", width,
+                                      " cannot store ", signExtend(read, valueWidth), ", at row ",
+                                      index);
+    }
   }
 
   ARROW_ASSIGN_OR_RAISE(std::vector<std::shared_ptr<arrow::Buffer>> encoded,
@@ -336,15 +375,16 @@ arrow::Result<BoundColumn> mlir::meld::encodeColumn(const BoundColumn &column,
     return arrow::Status::Invalid("column '", column.field->name(),
                                   "' is not a plain column in this machine's memory");
   ARROW_RETURN_NOT_OK(checkEncodes(scheme, *column.field->type()));
+  unsigned valueBytes = static_cast<unsigned>(column.field->type()->bit_width()) / 8;
   BoundColumn encoded;
   encoded.field = column.field;
   encoded.encoding = ColumnEncoding{printed(scheme), scheme.getChunkSize()};
   for (const ColumnChunk &chunk : column.chunks) {
-    ARROW_ASSIGN_OR_RAISE(ColumnChunk made, encodeChunk(chunk, scheme));
+    ARROW_ASSIGN_OR_RAISE(ColumnChunk made, encodeChunk(chunk, scheme, valueBytes));
     encoded.chunks.push_back(std::move(made));
   }
   if (encoded.chunks.empty()) {
-    ARROW_ASSIGN_OR_RAISE(ColumnChunk made, encodeChunk(ColumnChunk{}, scheme));
+    ARROW_ASSIGN_OR_RAISE(ColumnChunk made, encodeChunk(ColumnChunk{}, scheme, valueBytes));
     encoded.chunks.push_back(std::move(made));
   }
   return encoded;

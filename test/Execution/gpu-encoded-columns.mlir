@@ -14,6 +14,17 @@
 // RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
 // RUN:   --encode tpch.lineitem.l_shipdate=date | FileCheck %S/date-filter.mlir
 
+// RUN: meld-run %S/date-filter.mlir --target gpu --chunk-rows 1 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_shipdate=narrowdate | FileCheck %S/date-filter.mlir
+// RUN: meld-run %S/tpch-q6.mlir --target gpu --chunk-rows 3 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_quantity=key \
+// RUN:   --encode tpch.lineitem.l_extendedprice=key \
+// RUN:   --encode tpch.lineitem.l_discount=key | FileCheck %S/tpch-q6.mlir
+
 // Rows come back in no order, so this counts the pairs.
 // RUN: meld-run %S/hash-join.mlir --target gpu --chunk-rows 2 \
 // RUN:   --table tpch.orders=%S/Inputs/orders.csv \
@@ -29,3 +40,8 @@
 // RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
 // RUN:   --encode tpch.lineitem.l_quantity=signed > %t.encoded
 // RUN: diff %t.plain %t.encoded
+// RUN: meld-run %S/encoded-tpch-q6.mlir --target gpu --chunk-rows 4 \
+// RUN:   --table tpch.lineitem=%t.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_quantity=flag > %t.narrow
+// RUN: diff %t.plain %t.narrow

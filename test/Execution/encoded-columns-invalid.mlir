@@ -26,8 +26,13 @@
 
 // RUN: not meld-run %S/date-filter.mlir --table tpch.lineitem=%S/Inputs/lineitem.csv \
 // RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
-// RUN:   --encode tpch.lineitem.l_extendedprice=key 2>&1 | FileCheck %s --check-prefix=FLOAT
-// FLOAT: meld-run: could not encode 'l_extendedprice' of table 'tpch.lineitem': scheme @key encodes i64, not double
+// RUN:   --encode tpch.lineitem.l_extendedprice=signed 2>&1 | FileCheck %s --check-prefix=FLOAT
+// FLOAT: meld-run: could not encode 'l_extendedprice' of table 'tpch.lineitem': scheme @signed encodes i32, not double
+
+// RUN: not meld-run %S/date-filter.mlir --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_shipdate=flag 2>&1 | FileCheck %s --check-prefix=NARROW
+// NARROW: meld-run: could not encode 'l_shipdate' of table 'tpch.lineitem': scheme @flag of i8 cannot store 8839, at row 0
 
 // A join's table is built on the host, which reads no encoded key yet.
 // RUN: not meld-run %S/hash-join.mlir --table tpch.orders=%S/Inputs/orders.csv \

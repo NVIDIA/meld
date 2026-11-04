@@ -45,15 +45,15 @@ meld.plan version "0.99.0" {
 
 // -----
 
-codec.scheme @data : i64 chunk 1024 {
-^bb0(%column: !codec.strided<i64>):
-  %data = codec.raw %column node 0 : !codec.strided<i64>
-  codec.channels %data : !codec.compact<i64>
+codec.scheme @data : i32 chunk 1024 {
+^bb0(%column: !codec.strided<i32>):
+  %data = codec.raw %column node 0 : !codec.strided<i32>
+  codec.channels %data : !codec.compact<i32>
 }
 
 meld.plan version "0.99.0" {
   meld.root names ["x"] {
-    // expected-error @+1 {{reads column 'x' as '!meld.nullable<f64>', which @data of 'i64' does not decode to}}
+    // expected-error @+1 {{reads column 'x' as '!meld.nullable<f64>', which @data of 'i32' does not decode to}}
     %t = meld.named_table ["t"] columns ["x"] {codec.schemes = {x = @data}}
         : !meld.relation<!meld.nullable<f64>>
     meld.yield %t : !meld.relation<!meld.nullable<f64>>

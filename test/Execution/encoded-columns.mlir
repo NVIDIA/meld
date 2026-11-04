@@ -22,6 +22,19 @@
 // RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
 // RUN:   --encode tpch.lineitem.l_shipdate=date | FileCheck %S/date-filter.mlir
 
+// The same date stored as an i16, and doubles as the i64s that hold their
+// bits.
+// RUN: meld-run %S/date-filter.mlir --chunk-rows 1 --jobs 4 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_shipdate=narrowdate | FileCheck %S/date-filter.mlir
+// RUN: meld-run %S/tpch-q6.mlir --chunk-rows 3 --jobs 4 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_quantity=key \
+// RUN:   --encode tpch.lineitem.l_extendedprice=key \
+// RUN:   --encode tpch.lineitem.l_discount=key | FileCheck %S/tpch-q6.mlir
+
 // A join's probe side, whose deltas are stored a value per row.
 // RUN: meld-run %S/hash-join.mlir --chunk-rows 2 --jobs 1 \
 // RUN:   --table tpch.orders=%S/Inputs/orders.csv \
@@ -38,3 +51,10 @@
 // RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
 // RUN:   --encode tpch.lineitem.l_quantity=signed > %t.encoded
 // RUN: diff %t.plain %t.encoded
+
+// And stored as an i8.
+// RUN: meld-run %S/encoded-tpch-q6.mlir --chunk-rows 4 --jobs 4 \
+// RUN:   --table tpch.lineitem=%t.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_quantity=flag > %t.narrow
+// RUN: diff %t.plain %t.narrow

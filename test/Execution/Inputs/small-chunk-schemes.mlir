@@ -24,6 +24,15 @@ codec.scheme @date : i32 chunk 4 {
       : !codec.per_chunk<i32>, !codec.per_chunk<i32>, !codec.per_chunk<i8>, !codec.words
 }
 
+// A date stored narrower than it is read, as an i16 it is sign-extended from.
+codec.scheme @narrowdate : i16 chunk 4 {
+^bb0(%column: !codec.strided<i16>):
+  %references, %deltas = codec.for %column node 0 : !codec.strided<i16>
+  %min, %bits, %packed = codec.bitpack %deltas node 1 : !codec.strided<i16>
+  codec.channels %references, %min, %bits, %packed
+      : !codec.per_chunk<i16>, !codec.per_chunk<i16>, !codec.per_chunk<i8>, !codec.words
+}
+
 // The deltas are stored as they are, a value per row.
 codec.scheme @key : i64 chunk 4 {
 ^bb0(%column: !codec.strided<i64>):

@@ -33,7 +33,10 @@ class SchemeOp;
 } // namespace codec
 
 /// A column of `rows` rows of `field`'s type, encoded elsewhere by `scheme`,
-/// in one chunk. `channels` are in `codec::channelBuffersOf` order, laid out
+/// in one chunk. The scheme's type is the field's, a narrower one for a
+/// signed integer or a type stored as one, or for a float the integer of its
+/// width (`codec::decodesTo`). `channels` are in `codec::channelBuffersOf`
+/// order, laid out
 /// as Meld's encoder lays them out, and each must hold what the rows need
 /// of it; words and compact data are read through their offsets, which are
 /// not checked. `validity` is absent when no row is NULL, and a device one
@@ -44,7 +47,8 @@ arrow::Result<BoundColumn> makeEncodedColumn(codec::SchemeOp scheme,
                                              DataBuffer validity = {}, int64_t nullCount = -1);
 
 /// `column`, a plain column in this machine's memory, encoded by `scheme`
-/// chunk by chunk of it. Each of its chunks starts a scheme chunk.
+/// chunk by chunk of it. Each of its chunks starts a scheme chunk. A scheme
+/// narrower than the column fails on a value it cannot store.
 arrow::Result<BoundColumn> encodeColumn(const BoundColumn &column, codec::SchemeOp scheme);
 
 } // namespace mlir::meld

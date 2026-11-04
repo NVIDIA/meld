@@ -252,15 +252,17 @@ Value ColumnAccess::isNullAt(Value table, Value column, Value row) {
 
 FieldValue ColumnAccess::loadEncodedField(Value table, int64_t column, int64_t firstBuffer,
                                           codec::SchemeOp scheme, Type fieldType, Value row) {
+  Type payload = context_.payloadType(fieldType);
   if (!isa<NullableType>(fieldType)) {
     auto callOp = builder_.create<func::CallOp>(
         loc_, loadEncodedFunc(scheme), ValueRange{table, context_.constantIndex(firstBuffer), row});
-    return FieldValue{callOp.getResult(0), Value()};
+    return FieldValue{codec::asPayload(builder_, loc_, callOp.getResult(0), payload), Value()};
   }
   auto callOp = builder_.create<func::CallOp>(
-      loc_, loadEncodedNullableFunc(scheme, fieldType),
+      loc_, loadEncodedNullableFunc(scheme),
       ValueRange{table, context_.constantIndex(column), context_.constantIndex(firstBuffer), row});
-  return FieldValue{callOp.getResult(0), callOp.getResult(1)};
+  return FieldValue{codec::asPayload(builder_, loc_, callOp.getResult(0), payload),
+                    callOp.getResult(1)};
 }
 
 // Resulting function signature, for a scheme @quantity of i32:
@@ -304,7 +306,7 @@ func::FuncOp ColumnAccess::loadEncodedFunc(codec::SchemeOp scheme) {
 // Resulting function signature, for a scheme @quantity of i32:
 //   @meld_load_encoded_nullable_quantity(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
 //                                        %arg3: index) -> (i32, i1)
-func::FuncOp ColumnAccess::loadEncodedNullableFunc(codec::SchemeOp scheme, Type fieldType) {
+func::FuncOp ColumnAccess::loadEncodedNullableFunc(codec::SchemeOp scheme) {
   std::string name = (loadEncodedPrefix + "nullable_" + scheme.getSymName()).str();
 
   Type i1 = builder_.getI1Type();
@@ -313,7 +315,7 @@ func::FuncOp ColumnAccess::loadEncodedNullableFunc(codec::SchemeOp scheme, Type 
   return context_.emitOrLookupFunc(
       name,
       builder_.getFunctionType({pointer, indexType, indexType, indexType},
-                               {context_.payloadType(fieldType), i1}),
+                               {scheme.getElementType(), i1}),
       [&](Block *entry) {
         Value table = entry->getArgument(0);
         Value column = entry->getArgument(1);

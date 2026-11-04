@@ -589,7 +589,7 @@ FailureOr<SmallVector<UnitEmitter::ColumnReading>> UnitEmitter::readingOf(NamedT
 
     // A scheme decodes to what Arrow stores: a date reads through an i32.
     Type payload = context_.payloadType(fieldTypes[column]);
-    if (payload != scheme.getElementType())
+    if (!codec::decodesTo(scheme.getElementType(), payload))
       return scanOp.emitError() << "reads column '" << name << "' as " << fieldTypes[column]
                                 << ", which " << symbol << " of " << scheme.getElementType()
                                 << " does not decode to";
