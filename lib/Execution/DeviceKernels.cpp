@@ -135,7 +135,10 @@ arrow::Result<DataBuffer> mlir::meld::copyToHostMemory(const DataBuffer &device)
 arrow::Result<DataBuffer> mlir::meld::copyToDeviceMemory(const DataBuffer &host,
                                                          const DeviceWork &work) {
   ARROW_ASSIGN_OR_RAISE(DataBuffer copied,
-                        allocateOnDevice(*work.allocator, host.bytes, work.stream));
+                        allocateOnDevice(*work.allocator,
+                                         arrow::bit_util::RoundUpToMultipleOf64(host.bytes),
+                                         work.stream));
+  copied.bytes = host.bytes;
   if (host.bytes > 0)
     ARROW_RETURN_NOT_OK(
         check(cuMemcpyHtoDAsync(address(copied), host.data, host.bytes, streamOf(work)),
@@ -179,7 +182,10 @@ arrow::Result<CompactedSlots> mlir::meld::compactSlotsOnDevice(const void *claim
   ARROW_RETURN_NOT_OK(launch(work, "meld_place_claims", tiles, claimed, slots,
                              address(startsOnCard), address(rows)));
 
-  int64_t bitmapBytes = arrow::bit_util::BytesForBits(compacted.rows);
+  // Padded to 64 bytes as Arrow pads buffers, the size a reader may copy a
+  // bitmap at.
+  int64_t bitmapBytes =
+      arrow::bit_util::RoundUpToMultipleOf64(arrow::bit_util::BytesForBits(compacted.rows));
   for (const SlotColumn &column : columns) {
     SlotColumn packed;
     packed.bytes = column.bytes;
@@ -188,9 +194,10 @@ arrow::Result<CompactedSlots> mlir::meld::compactSlotsOnDevice(const void *claim
       ARROW_RETURN_NOT_OK(launch(work, "meld_gather_bits", gridFor(slots), address(column.values),
                                  address(rows), slots, address(packed.values)));
     } else {
-      ARROW_ASSIGN_OR_RAISE(
-          packed.values,
-          allocateOnDevice(*work.allocator, compacted.rows * column.bytes, work.stream));
+      ARROW_ASSIGN_OR_RAISE(packed.values, allocateOnDevice(*work.allocator,
+                                                            arrow::bit_util::RoundUpToMultipleOf64(
+                                                                compacted.rows * column.bytes),
+                                                            work.stream));
       ARROW_RETURN_NOT_OK(launch(work, "meld_gather_values", gridFor(slots), address(column.values),
                                  address(rows), slots, address(packed.values), column.bytes));
     }
