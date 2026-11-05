@@ -151,6 +151,11 @@ cl::opt<bool> deviceInputs("device-inputs",
                            cl::desc("Copy the tables read to the GPU before running, as a "
                                     "caller holding its columns there would bind them"));
 
+cl::opt<bool> answerOnDevice("answer-on-device",
+                             cl::desc("Leave each answer on the GPU, as a caller whose next step "
+                                      "is there would, say whether it went through the host, "
+                                      "and read it back to print it"));
+
 cl::opt<bool> printDeviceMemory("print-device-memory",
                                 cl::desc("Run on the GPU with device memory from an allocator of "
                                          "this tool's, as a system Meld runs inside would hand "
@@ -428,11 +433,39 @@ int main(int argc, char **argv) {
     options.deviceAllocator = &counted;
 #endif
 
-  auto outputs = runPlan(*module, *inputs, tables, dictionaries, options);
-  if (failed(outputs))
-    return 1;
+  std::vector<std::shared_ptr<arrow::Table>> outputs;
+  bool ranOnDevice = false;
+#if MELD_ENABLE_CUDA
+  if (answerOnDevice) {
+    auto answers = runPlanForDeviceResult(*module, *inputs, tables, dictionaries, options);
+    if (failed(answers))
+      return 1;
+    for (const DeviceAnswer &answer : *answers) {
+      llvm::outs() << "answer: " << answer.table.rows << " rows "
+                   << (answer.copiedOver ? "copied to" : "left on") << " the GPU\n";
+      auto readBack = [&]() -> arrow::Result<std::shared_ptr<arrow::Table>> {
+        ARROW_ASSIGN_OR_RAISE(BoundTable onHost, tableToHost(answer.table));
+        return onHost.toArrow();
+      };
+      auto read = readBack();
+      if (!read.ok()) {
+        llvm::errs() << "meld-run: could not read the answer back from the GPU: "
+                     << read.status().message() << "\n";
+        return 1;
+      }
+      outputs.push_back(std::move(*read));
+    }
+    ranOnDevice = true;
+  }
+#endif
+  if (!ranOnDevice) {
+    auto ran = runPlan(*module, *inputs, tables, dictionaries, options);
+    if (failed(ran))
+      return 1;
+    outputs = std::move(*ran);
+  }
 
-  for (const auto &output : *outputs) {
+  for (const auto &output : outputs) {
     if (outputFilename.empty()) {
       llvm::outs() << output->ToString() << "\n";
       continue;

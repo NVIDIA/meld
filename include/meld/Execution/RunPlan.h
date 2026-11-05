@@ -171,6 +171,28 @@ runPlan(ModuleOp module, const PlanInputs &inputs,
         const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables,
         const DictionaryMap &dictionaries, const RunOptions &options);
 
+/// A root's answer left on the GPU, a chunk per column, in memory from
+/// `RunOptions::deviceAllocator`.
+struct DeviceAnswer {
+  BoundTable table;
+
+  /// Whether the answer was worked out on the host and copied over. It is
+  /// where a root folds an ungrouped aggregate's running totals, averages,
+  /// chooses among its columns, decodes or orders them; a root that groups
+  /// or does not aggregate, and answers with its unit's columns as they
+  /// stand, never leaves the card.
+  bool copiedOver = false;
+};
+
+/// `runPlan` on the GPU target, leaving every root's answer on the card
+/// for a caller whose next step is there too. A unit that groups has its
+/// groups packed on the card, in the order of the slots they took rather
+/// than the order of their keys the host answers in.
+FailureOr<std::vector<DeviceAnswer>>
+runPlanForDeviceResult(ModuleOp module, const PlanInputs &inputs,
+                       const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
+                       const RunOptions &options);
+
 } // namespace mlir::meld
 
 #endif // MELD_EXECUTION_RUNPLAN_H

@@ -49,6 +49,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace mlir;
@@ -307,8 +308,9 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
 /// could not put them anywhere to count them — so it is asked for a
 /// bigger one until it fits, and how big is the table's own to say.
 template <typename Attempt>
-arrow::Result<LaunchAnswer> runOverRoomEnough(const CompiledUnit &unit, const Launch &launch,
-                                              int64_t lanes, Target target, Attempt attempt) {
+std::invoke_result_t<Attempt, int64_t, int64_t>
+runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes, Target target,
+                  Attempt attempt) {
   if (unit.aggregation.groups()) {
     const GroupTableAllocator *allocator = groupTableAllocatorFor(target, unit.groupTable);
     if (!allocator)
@@ -320,11 +322,11 @@ arrow::Result<LaunchAnswer> runOverRoomEnough(const CompiledUnit &unit, const La
         allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit.reach),
                               unit.groupTableSlots, unit.keyFields}));
     for (;;) {
-      ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(sizing->slots(), sizing->probeLimit()));
+      ARROW_ASSIGN_OR_RAISE(auto answered, attempt(sizing->slots(), sizing->probeLimit()));
 
       const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
       if (!stopped)
-        return answered;
+        return std::move(answered);
 
       if (stopped->status != meldStatusGroupTableFull)
         return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
@@ -339,11 +341,11 @@ arrow::Result<LaunchAnswer> runOverRoomEnough(const CompiledUnit &unit, const La
 
   ARROW_ASSIGN_OR_RAISE(int64_t capacity, outputCapacity(unit, launch, lanes));
   for (;;) {
-    ARROW_ASSIGN_OR_RAISE(LaunchAnswer answered, attempt(capacity, /*probeLimit=*/0));
+    ARROW_ASSIGN_OR_RAISE(auto answered, attempt(capacity, /*probeLimit=*/0));
 
     const auto *stopped = std::get_if<LaunchIncomplete>(&answered);
     if (!stopped)
-      return answered;
+      return std::move(answered);
 
     if (stopped->status != meldStatusOutputFull)
       return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
@@ -376,9 +378,10 @@ arrow::Result<LaunchAnswer> runLaunchOnCpu(const CompiledUnit &unit, const Launc
 /// Runs a unit over one launch's fragments on the card it was loaded onto
 /// and returns the rows it produced. The fragments going over to the card
 /// and their answer coming back is the whole of what this does that the
-/// host does not.
-arrow::Result<LaunchAnswer> runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
-                                           const std::shared_ptr<arrow::Schema> &outputSchema) {
+/// host does not. A `DeviceLaunchAnswer` is the answer left on the card.
+template <typename Answer = LaunchAnswer>
+arrow::Result<Answer> runLaunchOnGpu(const CompiledUnit &unit, const Launch &launch,
+                                     const std::shared_ptr<arrow::Schema> &outputSchema) {
   // Enough lanes for the rows of every fragment, because one launch runs
   // all of them. Of the table the launch reads first: a lane is a row of
   // that one, and the pairs a join makes of it are the lane's to run.
@@ -386,13 +389,16 @@ arrow::Result<LaunchAnswer> runLaunchOnGpu(const CompiledUnit &unit, const Launc
 
   return runOverRoomEnough(
       unit, launch, shape.lanes(), Target::Gpu,
-      [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<LaunchAnswer> {
+      [&](int64_t capacity, int64_t probeLimit) -> arrow::Result<Answer> {
         GroupShape groups{static_cast<int32_t>(unit.aggregation.keys), probeLimit, unit.groupTable};
         ARROW_ASSIGN_OR_RAISE(CudaLaunchExecutor prepared,
                               unit.device->prepareInputAndOutput(
                                   launch.fragments, launch.fragmentCounts, outputSchema, capacity,
                                   groups, unit.keyFields, unit.joins));
-        return prepared.runForHostResult(unit.kernel, shape, unit.literals);
+        if constexpr (std::is_same_v<Answer, DeviceLaunchAnswer>)
+          return prepared.runForDeviceResult(unit.kernel, shape, unit.literals);
+        else
+          return prepared.runForHostResult(unit.kernel, shape, unit.literals);
       });
 }
 #endif
@@ -871,12 +877,13 @@ finishOnHost(const RootShape &shape, std::vector<std::shared_ptr<arrow::RecordBa
   return result;
 }
 
-FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
-runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &shapes,
-                ModuleOp module, const llvm::StringMap<BoundTable> &tables,
-                const RunOptions &options) {
+/// Prepares every root's unit and launches and hands them to `runRoot`,
+/// which runs them and keeps what they answer with.
+template <typename RunRoot>
+LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<RootShape> &shapes,
+                          ModuleOp module, const llvm::StringMap<BoundTable> &tables,
+                          const RunOptions &options, RunRoot runRoot) {
   Location loc = module.getLoc();
-  std::vector<std::shared_ptr<arrow::Table>> outputs;
   for (auto [index, shape] : llvm::enumerate(shapes)) {
     auto unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
     if (failed(unit))
@@ -968,18 +975,76 @@ runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &
     // across them.
     auto launches = launchesOf(inputs, options.target,
                                /*devices=*/1, options.threads);
-
-    auto results = dispatchLaunches(*unit, launches, shape.unitOutputSchema);
-    if (!results.ok())
-      return emitError(loc) << "could not run the plan: " << results.status().message();
-
-    auto finished = finishOnHost(shape, batchesOf(std::move(*results)));
-    if (!finished.ok())
-      return emitError(loc) << "could not assemble the result: " << finished.status().message();
-    outputs.push_back(std::move(*finished));
+    if (failed(runRoot(shape, *unit, launches)))
+      return failure();
   }
+  return success();
+}
+
+/// Runs a root's launches and finishes its answer on the host.
+FailureOr<std::shared_ptr<arrow::Table>> answerOnHost(Location loc, const RootShape &shape,
+                                                      const CompiledUnit &unit,
+                                                      ArrayRef<Launch> launches) {
+  auto results = dispatchLaunches(unit, launches, shape.unitOutputSchema);
+  if (!results.ok())
+    return emitError(loc) << "could not run the plan: " << results.status().message();
+
+  auto finished = finishOnHost(shape, batchesOf(std::move(*results)));
+  if (!finished.ok())
+    return emitError(loc) << "could not assemble the result: " << finished.status().message();
+  return std::move(*finished);
+}
+
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+runCompiledPlan(const CompiledPlan &compiledPlan, const std::vector<RootShape> &shapes,
+                ModuleOp module, const llvm::StringMap<BoundTable> &tables,
+                const RunOptions &options) {
+  std::vector<std::shared_ptr<arrow::Table>> outputs;
+  auto ran = forEachRoot(compiledPlan, shapes, module, tables, options,
+                         [&](const RootShape &shape, const CompiledUnit &unit,
+                             ArrayRef<Launch> launches) -> LogicalResult {
+                           auto answer = answerOnHost(module.getLoc(), shape, unit, launches);
+                           if (failed(answer))
+                             return failure();
+                           outputs.push_back(std::move(*answer));
+                           return success();
+                         });
+  if (failed(ran))
+    return failure();
   return outputs;
 }
+
+#if MELD_ENABLE_CUDA
+/// Whether what a root answers with is worked out on the host from what its
+/// launch leaves: a fold of the rows of running totals an ungrouped
+/// aggregate leaves a lane apiece, an average, a choice of columns, a
+/// decoding or an ordering.
+bool finishedOnHost(const RootShape &shape) {
+  return (shape.aggregation.aggregates && !shape.aggregation.groups()) ||
+         !shape.answerColumns.empty() || !shape.decodedColumns.empty() || !shape.ordering.empty();
+}
+
+/// Runs a root's launch and leaves its answer on the card, finishing it on
+/// the host first where it is finished there.
+FailureOr<DeviceAnswer> answerOnDevice(Location loc, CudaDevice &device, const RootShape &shape,
+                                       const CompiledUnit &unit, ArrayRef<Launch> launches) {
+  if (finishedOnHost(shape) || launches.size() != 1) {
+    auto answer = answerOnHost(loc, shape, unit, launches);
+    if (failed(answer))
+      return failure();
+    auto copied = device.tableOnCard(**answer);
+    if (!copied.ok())
+      return emitError(loc) << "could not copy the result to the GPU: "
+                            << copied.status().message();
+    return DeviceAnswer{std::move(*copied), /*copiedOver=*/true};
+  }
+
+  auto answer = runLaunchOnGpu<DeviceLaunchAnswer>(unit, launches.front(), shape.unitOutputSchema);
+  if (!answer.ok())
+    return emitError(loc) << "could not run the plan: " << answer.status().message();
+  return DeviceAnswer{std::get<BoundTable>(std::move(*answer)), /*copiedOver=*/false};
+}
+#endif
 
 FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictionaries,
                                     const RunOptions &options) {
@@ -1083,10 +1148,11 @@ FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &in
   return tableInputs;
 }
 
-FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
-mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
-                    const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
-                    const RunOptions &options) {
+namespace {
+
+/// What every run checks of its tables and sets up before it reads them.
+LogicalResult prepareRun(ModuleOp module, const llvm::StringMap<BoundTable> &tables,
+                         const RunOptions &options) {
   if (!isAvailable(options.target))
     return emitError(module.getLoc()) << "cannot run on the " << targetName(options.target)
                                       << " target: " << unavailableBecause(options.target);
@@ -1111,6 +1177,17 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
   if (options.deviceFragmentCacheBytes)
     DeviceFragmentCache::setBudget(*options.deviceFragmentCacheBytes);
 #endif
+  return success();
+}
+
+} // namespace
+
+FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
+mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
+                    const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
+                    const RunOptions &options) {
+  if (failed(prepareRun(module, tables, options)))
+    return failure();
 
   // cuDF is not another way of compiling the plan but another thing to
   // run it, so it takes the plan as it stands and none of what follows
@@ -1142,6 +1219,48 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return failure();
 
   return runCompiledPlan(*compiledPlan, *shapes, module, tables, options);
+}
+
+FailureOr<std::vector<DeviceAnswer>>
+mlir::meld::runPlanForDeviceResult(ModuleOp module, const PlanInputs &inputs,
+                                   const llvm::StringMap<BoundTable> &tables,
+                                   const DictionaryMap &dictionaries, const RunOptions &options) {
+  if (options.target != Target::Gpu)
+    return emitError(module.getLoc()) << "an answer is left on the GPU by a run on the GPU target "
+                                         "only, and this run is on the "
+                                      << targetName(options.target) << " target";
+  if (failed(prepareRun(module, tables, options)))
+    return failure();
+
+#if MELD_ENABLE_CUDA
+  const auto shapes = rootShapes(module, inputs, dictionaries, options.chooseGroupTable);
+  if (failed(shapes))
+    return failure();
+
+  if (failed(bindSchemes(module, tables)))
+    return failure();
+
+  const auto compiledPlan = compilePlan(module, dictionaries, options);
+  if (failed(compiledPlan))
+    return failure();
+
+  std::vector<DeviceAnswer> answers;
+  auto ran = forEachRoot(*compiledPlan, *shapes, module, tables, options,
+                         [&](const RootShape &shape, const CompiledUnit &unit,
+                             ArrayRef<Launch> launches) -> LogicalResult {
+                           auto answer = answerOnDevice(module.getLoc(), *compiledPlan->gpuDevice,
+                                                        shape, unit, launches);
+                           if (failed(answer))
+                             return failure();
+                           answers.push_back(std::move(*answer));
+                           return success();
+                         });
+  if (failed(ran))
+    return failure();
+  return answers;
+#else
+  llvm_unreachable("an unavailable target was reported as available");
+#endif
 }
 
 FailureOr<std::vector<std::shared_ptr<arrow::Table>>>
