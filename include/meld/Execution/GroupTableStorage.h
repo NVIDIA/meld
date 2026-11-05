@@ -31,6 +31,7 @@
 #include <arrow/api.h>
 
 #include <memory>
+#include <optional>
 
 namespace mlir::meld {
 
@@ -71,6 +72,15 @@ public:
   /// walking the table while it happens, and a launch's lanes all run the
   /// same code — there is nowhere in a kernel for work that happens once.
   virtual arrow::Result<int64_t> compact() = 0;
+
+  /// Where a table on a card keeps its claims, a `MeldSlotClaim` per slot,
+  /// for the groups to be packed without leaving the card; and how many
+  /// slots there are. Nothing for a table that keeps them otherwise.
+  struct SlotClaims {
+    const void *claims = nullptr;
+    int64_t slots = 0;
+  };
+  virtual std::optional<SlotClaims> claimsOnCard() const { return std::nullopt; }
 
 protected:
   GroupTableStorage() = default;

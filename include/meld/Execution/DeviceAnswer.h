@@ -36,6 +36,10 @@ arrow::Result<DataBuffer> allocateOnDevice(DeviceAllocator &allocator, int64_t b
 arrow::Result<BoundTable> tableToDevice(const BoundTable &table,
                                         DeviceAllocator &allocator = defaultDeviceAllocator());
 
+/// `table` with every column on the first GPU copied to this machine's
+/// memory, such as an answer a run left there.
+arrow::Result<BoundTable> tableToHost(const BoundTable &table);
+
 #endif // MELD_ENABLE_CUDA
 
 } // namespace mlir::meld

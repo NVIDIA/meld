@@ -69,6 +69,10 @@ public:
 
   ArrayRef<void *> unitPointers() const override { return unitPointers_; }
 
+  std::optional<SlotClaims> claimsOnCard() const override {
+    return SlotClaims{reinterpret_cast<const void *>(claims_.address()), slots_};
+  }
+
   arrow::Result<int64_t> compact() override {
     std::vector<MeldSlotClaim> claims(slots_);
     ARROW_RETURN_NOT_OK(claims_.readInto(

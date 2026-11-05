@@ -535,6 +535,10 @@ public:
 
   arrow::Result<int64_t> compact() override;
 
+  std::optional<SlotClaims> claimsOnCard() const override {
+    return SlotClaims{reinterpret_cast<const void *>(claims_.address()), slots_};
+  }
+
 private:
   DeviceGroupTable() = default;
 
@@ -1037,6 +1041,32 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
   return arrow::Status::OK();
 }
 
+arrow::Result<BoundTable> CudaDevice::tableOnCard(const arrow::Table &table) {
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::RecordBatch> rows, table.CombineChunksToBatch());
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> whole,
+                        arrow::Table::FromRecordBatches({rows}));
+  ARROW_ASSIGN_OR_RAISE(BoundTable onCard, BoundTable::fromArrow(*whole));
+
+  DeviceWork work{state->allocator, /*stream=*/nullptr};
+  for (BoundColumn &column : onCard.columns) {
+    for (ColumnChunk &chunk : column.chunks) {
+      // Counted while the bitmap is still here to count.
+      if (chunk.validity.present() && chunk.nullCount < 0) {
+        BoundColumn one{column.field, std::nullopt, {chunk}};
+        ARROW_ASSIGN_OR_RAISE(chunk.nullCount, one.nullCount());
+      }
+      if (chunk.values.present()) {
+        ARROW_ASSIGN_OR_RAISE(chunk.values, copyToDeviceMemory(chunk.values, work));
+      }
+      if (chunk.validity.present()) {
+        ARROW_ASSIGN_OR_RAISE(chunk.validity, copyToDeviceMemory(chunk.validity, work));
+      }
+    }
+  }
+  return onCard;
+}
+
 arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
     ArrayRef<const Fragment *> fragments, ArrayRef<int64_t> fragmentCounts,
     const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
@@ -1098,8 +1128,8 @@ CudaLaunchExecutor &CudaLaunchExecutor::operator=(CudaLaunchExecutor &&) noexcep
 
 CudaLaunchExecutor::~CudaLaunchExecutor() = default;
 
-arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchShape shape,
-                                                    ArrayRef<uint8_t> literals) {
+arrow::Result<std::variant<int64_t, LaunchIncomplete>>
+CudaLaunchExecutor::runKernel(StringRef kernel, GpuLaunchShape shape, ArrayRef<uint8_t> literals) {
   const CudaDevice::State &card = *state->device->state;
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(card.context), "use a context");
 
@@ -1110,15 +1140,74 @@ arrow::Result<LaunchAnswer> CudaLaunchExecutor::run(StringRef kernel, GpuLaunchS
   ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
                         launch(function, state->inputs, state->joins, state->outputs.device,
                                state->capacity, shape, literals, *card.allocator));
-  int64_t written = answer.written;
-
   if (answer.status != meldStatusOk)
-    return LaunchAnswer{LaunchIncomplete{answer.status}};
+    return LaunchIncomplete{answer.status};
 
   // The lanes went on claiming rows they had nowhere to put, so what they
   // claimed is the room to run the launch over instead of this.
-  if (!state->groups.groups() && written > state->capacity)
-    return LaunchAnswer{LaunchIncomplete{meldStatusOutputFull, written}};
+  if (!state->groups.groups() && answer.written > state->capacity)
+    return LaunchIncomplete{meldStatusOutputFull, answer.written};
+  return answer.written;
+}
+
+arrow::Result<DeviceLaunchAnswer>
+CudaLaunchExecutor::runForDeviceResult(StringRef kernel, GpuLaunchShape shape,
+                                       ArrayRef<uint8_t> literals) {
+  ARROW_ASSIGN_OR_RAISE(auto rowsWritten, runKernel(kernel, shape, literals));
+  if (auto *stopped = std::get_if<LaunchIncomplete>(&rowsWritten))
+    return DeviceLaunchAnswer{*stopped};
+  int64_t rows = std::get<int64_t>(rowsWritten);
+
+  const arrow::Schema &schema = *state->outputSchema;
+  std::vector<SlotColumn> columns;
+  for (auto [field, column] : llvm::zip_equal(schema.fields(), state->outputs.device.columns)) {
+    int32_t bytes =
+        field->type()->id() == arrow::Type::BOOL
+            ? 0
+            : static_cast<const arrow::FixedWidthType &>(*field->type()).bit_width() / 8;
+    columns.push_back({column.values, column.validity, bytes});
+  }
+
+  if (state->table) {
+    auto claims = state->table->claimsOnCard();
+    if (!claims)
+      return arrow::Status::NotImplemented("a group table of kind '", state->groups.tableKind.str(),
+                                           "' is not packed on the card");
+    DeviceWork work{state->device->state->allocator, /*stream=*/nullptr};
+    ARROW_ASSIGN_OR_RAISE(CompactedSlots compacted,
+                          compactSlotsOnDevice(claims->claims, claims->slots, columns, work));
+    rows = compacted.rows;
+    columns = std::move(compacted.columns);
+  }
+
+  BoundTable answer;
+  answer.rows = rows;
+  for (auto [field, column] : llvm::zip_equal(schema.fields(), columns)) {
+    ColumnChunk chunk;
+    chunk.rows = rows;
+    chunk.values = column.values;
+    chunk.values.bytes = valuesBytesFor(*field->type(), rows);
+    chunk.nullCount = 0;
+    if (column.validity.present()) {
+      chunk.validity = column.validity;
+      chunk.validity.bytes = arrow::bit_util::BytesForBits(rows);
+      chunk.nullCount = -1;
+    }
+    BoundColumn bound;
+    bound.field = field;
+    bound.chunks.push_back(std::move(chunk));
+    answer.columns.push_back(std::move(bound));
+  }
+  return DeviceLaunchAnswer{std::move(answer)};
+}
+
+arrow::Result<LaunchAnswer> CudaLaunchExecutor::runForHostResult(StringRef kernel,
+                                                                 GpuLaunchShape shape,
+                                                                 ArrayRef<uint8_t> literals) {
+  ARROW_ASSIGN_OR_RAISE(auto rowsWritten, runKernel(kernel, shape, literals));
+  if (auto *stopped = std::get_if<LaunchIncomplete>(&rowsWritten))
+    return LaunchAnswer{*stopped};
+  int64_t written = std::get<int64_t>(rowsWritten);
 
   // A unit that groups says nothing about how many rows it wrote, and
   // where they are is what the claims answer once they are back here, so
@@ -1217,6 +1306,27 @@ arrow::Result<BoundTable> mlir::meld::tableToDevice(const BoundTable &table,
     }
   }
   return onCard;
+}
+
+arrow::Result<BoundTable> mlir::meld::tableToHost(const BoundTable &table) {
+  ARROW_RETURN_NOT_OK(useFirstCard());
+  auto toHost = [](const DataBuffer &buffer) -> arrow::Result<DataBuffer> {
+    if (!buffer.present() || !buffer.onDevice())
+      return buffer;
+    return copyToHostMemory(buffer);
+  };
+
+  BoundTable onHost = table;
+  for (BoundColumn &column : onHost.columns) {
+    for (ColumnChunk &chunk : column.chunks) {
+      ARROW_ASSIGN_OR_RAISE(chunk.values, toHost(chunk.values));
+      ARROW_ASSIGN_OR_RAISE(chunk.validity, toHost(chunk.validity));
+      for (EncodedChannel &channel : chunk.channels) {
+        ARROW_ASSIGN_OR_RAISE(channel.buffer, toHost(channel.buffer));
+      }
+    }
+  }
+  return onHost;
 }
 
 #endif // MELD_ENABLE_CUDA

@@ -78,7 +78,8 @@ struct ColumnChunk {
   DataBuffer values;
   /// Absent when no row is NULL.
   DataBuffer validity;
-  /// Negative where unknown. A device chunk with validity has to say.
+  /// Negative where unknown. A device chunk with validity bound to a run
+  /// has to say; an answer a run leaves on the GPU does not.
   int64_t nullCount = -1;
   /// An encoded chunk's channels, and nothing for a plain one.
   std::vector<EncodedChannel> channels;

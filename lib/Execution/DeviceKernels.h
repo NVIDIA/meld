@@ -22,7 +22,11 @@
 #include "meld/Execution/BoundTable.h"
 #include "meld/Execution/DeviceAnswer.h"
 
+#include "mlir/Support/LLVM.h"
+
 #include <arrow/result.h>
+
+#include <vector>
 
 namespace mlir::meld {
 
@@ -42,6 +46,30 @@ arrow::Result<DataBuffer> shiftBitsOnDevice(const DataBuffer &bits, int64_t offs
 /// A device buffer's bytes in this machine's memory. What wrote them has to
 /// have finished.
 arrow::Result<DataBuffer> copyToHostMemory(const DataBuffer &device);
+
+/// A host buffer's bytes on the card.
+arrow::Result<DataBuffer> copyToDeviceMemory(const DataBuffer &host, const DeviceWork &work);
+
+/// One column of a group table's slots: its values, `bytes` to a slot, or
+/// a bitmap where that is zero, and its validity where it has one.
+struct SlotColumn {
+  DataBuffer values;
+  DataBuffer validity;
+  int32_t bytes = 0;
+};
+
+/// The groups of a table on the card, packed to the front of new buffers.
+struct CompactedSlots {
+  int64_t rows = 0;
+  std::vector<SlotColumn> columns;
+};
+
+/// The slots of `columns` a group took, as `claims` says with a
+/// `MeldSlotClaim` per slot, packed in slot order without leaving the card.
+/// What filled the table in has to have finished.
+arrow::Result<CompactedSlots> compactSlotsOnDevice(const void *claims, int64_t slots,
+                                                   ArrayRef<SlotColumn> columns,
+                                                   const DeviceWork &work);
 
 } // namespace mlir::meld
 

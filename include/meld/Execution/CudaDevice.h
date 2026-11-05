@@ -22,6 +22,7 @@
 
 #if MELD_ENABLE_CUDA
 
+#include "meld/Execution/BoundTable.h"
 #include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/GroupTable.h"
@@ -43,6 +44,9 @@
 namespace mlir::meld {
 
 struct Fragment;
+
+/// One launch's rows left on the card, or the code it reported instead.
+using DeviceLaunchAnswer = std::variant<BoundTable, LaunchIncomplete>;
 
 /// How a kernel is spread over the GPU. Zero for either is a request to
 /// choose one from the rows there are to get through.
@@ -95,9 +99,8 @@ public:
 /// A column already on the card is read where it is. One on the host is
 /// read from the card's copy, taken from `DeviceFragmentCache` and copied
 /// over only where it has not got it.
-/// Reading the answer back is a copy out every time, because the answer is
-/// new. Keeping a whole pipeline's columns on the card rather than its
-/// inputs is what the cuDF backend is for.
+/// The answer is new, so reading it back is a copy out every time; a
+/// caller whose next step is on the card too can leave it there instead.
 class CudaLaunchExecutor {
 public:
   ~CudaLaunchExecutor();
@@ -107,8 +110,8 @@ public:
   CudaLaunchExecutor &operator=(const CudaLaunchExecutor &) = delete;
 
   /// Runs the kernel named `kernel` over these buffers, spread over the
-  /// card as `shape` says, and returns the rows it produced, or the code
-  /// it reported instead of them.
+  /// card as `shape` says, and returns the rows it produced on the host, or
+  /// the code it reported instead of them.
   ///
   /// `literals` is the unit's buffer, which goes over with the launch.
   ///
@@ -116,13 +119,24 @@ public:
   /// says nothing about how many it met, so what comes back is squeezed
   /// down to the groups there are: the room made for it was the table's
   /// slots, and the rows returned are fewer.
-  arrow::Result<LaunchAnswer> run(StringRef kernel, GpuLaunchShape shape,
-                                  ArrayRef<uint8_t> literals);
+  arrow::Result<LaunchAnswer> runForHostResult(StringRef kernel, GpuLaunchShape shape,
+                                               ArrayRef<uint8_t> literals);
+
+  /// The same, with the rows kept on the card: the room the launch wrote,
+  /// cut to the rows it wrote, or for a unit that groups its groups packed
+  /// into new room there. Either is from the device's allocator.
+  arrow::Result<DeviceLaunchAnswer> runForDeviceResult(StringRef kernel, GpuLaunchShape shape,
+                                                       ArrayRef<uint8_t> literals);
 
 private:
   friend class CudaDevice;
   struct State;
   explicit CudaLaunchExecutor(std::unique_ptr<State> state);
+
+  /// Runs the kernel, which writes its rows into the output buffers on the
+  /// card, and answers how many it wrote, or the code it reported instead.
+  arrow::Result<std::variant<int64_t, LaunchIncomplete>>
+  runKernel(StringRef kernel, GpuLaunchShape shape, ArrayRef<uint8_t> literals);
 
   std::unique_ptr<State> state;
 };
@@ -149,6 +163,10 @@ public:
   /// `CudaDevice` of this process, is loaded rather than assembled afresh.
   arrow::Status load(const std::string &ptx);
 
+  /// `table` copied onto this card, a chunk per column, in memory from the
+  /// allocator its launches take theirs from.
+  arrow::Result<BoundTable> tableOnCard(const arrow::Table &table);
+
   /// Copies the columns of every one of `fragments` onto the card, where
   /// they are not there already, and
   /// reserves room there for the `outputCapacity` rows of `outputSchema` a
@@ -161,7 +179,7 @@ public:
   /// one kernel reads all of them and leaves one answer behind, rather
   /// than a launch and a partial answer apiece.
   ///
-  /// What runs over the buffers is `CudaLaunchExecutor::run`. The two are
+  /// What runs over the buffers is `CudaLaunchExecutor::runForHostResult`. The two are
   /// separate because they are different work: this moves a launch's worth
   /// of memory, and that launches a kernel.
   arrow::Result<CudaLaunchExecutor>

@@ -392,7 +392,7 @@ arrow::Result<LaunchAnswer> runLaunchOnGpu(const CompiledUnit &unit, const Launc
                               unit.device->prepareInputAndOutput(
                                   launch.fragments, launch.fragmentCounts, outputSchema, capacity,
                                   groups, unit.keyFields, unit.joins));
-        return prepared.run(unit.kernel, shape, unit.literals);
+        return prepared.runForHostResult(unit.kernel, shape, unit.literals);
       });
 }
 #endif

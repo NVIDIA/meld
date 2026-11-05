@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <utility>
 
 using namespace mlir;
 using namespace mlir::meld;
@@ -129,6 +130,79 @@ arrow::Result<DataBuffer> mlir::meld::copyToHostMemory(const DataBuffer &device)
     ARROW_RETURN_NOT_OK(check(cuMemcpyDtoH(host->mutable_data(), address(device), device.bytes),
                               "read a column back from"));
   return DataBuffer::host(std::move(host));
+}
+
+arrow::Result<DataBuffer> mlir::meld::copyToDeviceMemory(const DataBuffer &host,
+                                                         const DeviceWork &work) {
+  ARROW_ASSIGN_OR_RAISE(DataBuffer copied,
+                        allocateOnDevice(*work.allocator, host.bytes, work.stream));
+  if (host.bytes > 0)
+    ARROW_RETURN_NOT_OK(
+        check(cuMemcpyHtoDAsync(address(copied), host.data, host.bytes, streamOf(work)),
+              "copy a column to"));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "copy a column to"));
+  return copied;
+}
+
+arrow::Result<CompactedSlots> mlir::meld::compactSlotsOnDevice(const void *claims, int64_t slots,
+                                                               ArrayRef<SlotColumn> columns,
+                                                               const DeviceWork &work) {
+  // As `DeviceKernels.cu` tiles the slots.
+  constexpr int64_t claimRounds = 16;
+  int64_t tileSlots = blockRows * claimRounds;
+  int64_t tiles = (slots + tileSlots - 1) / tileSlots;
+  auto claimed = reinterpret_cast<CUdeviceptr>(claims);
+
+  int64_t tileBytes = tiles * static_cast<int64_t>(sizeof(int64_t));
+  ARROW_ASSIGN_OR_RAISE(DataBuffer counts,
+                        allocateOnDevice(*work.allocator, tileBytes, work.stream));
+  ARROW_RETURN_NOT_OK(launch(work, "meld_count_claims", tiles, claimed, slots, address(counts)));
+
+  // A word per tile, which is what makes adding them up here worth less
+  // than a kernel to do it.
+  std::vector<int64_t> starts(tiles);
+  ARROW_RETURN_NOT_OK(
+      check(cuMemcpyDtoHAsync(starts.data(), address(counts), tileBytes, streamOf(work)),
+            "count a group table's groups"));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "count a group table's groups"));
+  CompactedSlots compacted;
+  for (int64_t &start : starts)
+    compacted.rows += std::exchange(start, compacted.rows);
+
+  ARROW_ASSIGN_OR_RAISE(
+      DataBuffer startsOnCard,
+      copyToDeviceMemory(DataBuffer{starts.data(), tileBytes, Residence::Host, nullptr}, work));
+  ARROW_ASSIGN_OR_RAISE(DataBuffer rows,
+                        allocateOnDevice(*work.allocator,
+                                         slots * static_cast<int64_t>(sizeof(int64_t)),
+                                         work.stream));
+  ARROW_RETURN_NOT_OK(launch(work, "meld_place_claims", tiles, claimed, slots,
+                             address(startsOnCard), address(rows)));
+
+  int64_t bitmapBytes = arrow::bit_util::BytesForBits(compacted.rows);
+  for (const SlotColumn &column : columns) {
+    SlotColumn packed;
+    packed.bytes = column.bytes;
+    if (column.bytes == 0) {
+      ARROW_ASSIGN_OR_RAISE(packed.values, zeroedOnDevice(work, bitmapBytes));
+      ARROW_RETURN_NOT_OK(launch(work, "meld_gather_bits", gridFor(slots), address(column.values),
+                                 address(rows), slots, address(packed.values)));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(
+          packed.values,
+          allocateOnDevice(*work.allocator, compacted.rows * column.bytes, work.stream));
+      ARROW_RETURN_NOT_OK(launch(work, "meld_gather_values", gridFor(slots), address(column.values),
+                                 address(rows), slots, address(packed.values), column.bytes));
+    }
+    if (column.validity.present()) {
+      ARROW_ASSIGN_OR_RAISE(packed.validity, zeroedOnDevice(work, bitmapBytes));
+      ARROW_RETURN_NOT_OK(launch(work, "meld_gather_bits", gridFor(slots), address(column.validity),
+                                 address(rows), slots, address(packed.validity)));
+    }
+    compacted.columns.push_back(std::move(packed));
+  }
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "compact a group table"));
+  return compacted;
 }
 
 #endif // MELD_ENABLE_CUDA
