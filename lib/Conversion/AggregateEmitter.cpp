@@ -47,7 +47,7 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
 
   auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
 
-  for (Value yielded : measuresYield.getValues()) {
+  for (auto [measure, yielded] : llvm::enumerate(measuresYield.getValues())) {
     auto measureOp = cast<MeasureOp>(yielded.getDefiningOp());
     auto functionOp = context_.planSymbols().lookup<FunctionOp>(measureOp.getCallee());
     if (!functionOp)
@@ -100,7 +100,10 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       accumulator.hasArgument = hasArgument;
       // A measure answering in more than one column, which is an average,
       // names each after what it folds: `avg.sum` and `avg.count`.
-      accumulator.name = columns->size() == 1 ? name.str() : (name + "." + fold->name()).str();
+      accumulator.measure = measure;
+      accumulator.part = columns->size() == 1 ? StringRef() : fold->name();
+      accumulator.name =
+          accumulator.part.empty() ? name.str() : (name + "." + accumulator.part).str();
       accumulator.source = measureOp.getLoc();
 
       // A group keeps its running total in the output column and the flag

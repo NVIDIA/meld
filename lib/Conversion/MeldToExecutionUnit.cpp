@@ -242,6 +242,13 @@ private:
   /// Row `row` of every column of `scanOp`, from a fragment's `table`.
   SmallVector<FieldValue> loadScanned(NamedTableOp scanOp, Value table, Value row);
 
+  /// What to call the `column`th field of `scanOp`, and the `field`th of
+  /// the row the unit writes: the name the plan knows it by, under the
+  /// table it comes from or under `out` for one going the other way. A
+  /// measure answering in more than one column adds the `part` it is.
+  static std::string inputFieldName(NamedTableOp scanOp, int64_t column);
+  std::string outputFieldName(unsigned field, StringRef part = {});
+
   FailureOr<SmallVector<Value>> emitScan(NamedTableOp scanOp, ValueRange carried, RowSink sink);
   FailureOr<SmallVector<Value>> emitCrossJoin(CrossJoinOp joinOp, ValueRange carried, RowSink sink);
 
@@ -335,6 +342,10 @@ private:
   /// Null unless the root aggregates, in which case the loops carry
   /// running totals rather than writing a row per row.
   AggregateOp aggregateOp_;
+
+  /// The root the unit computes, kept for the names it gives the fields
+  /// coming out.
+  RootOp rootOp_;
 };
 
 //===----------------------------------------------------------------------===//
@@ -523,8 +534,13 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitAnswer(ArrayRef<FieldValue> row,
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_))
+    for (auto [column, fieldType] : llvm::enumerate(outputFieldTypes_)) {
+      // A field going out is named by the root rather than by the scan it
+      // may have been read from, and under a different name: `out.cheap` is
+      // written from what `lineitem.l_discount` was read into.
+      EmitSite::Scope scope(context_, outputFieldName(column), rootOp_.getLoc());
       columns_.storeField(outputTable_, column, fieldType, outputRow, row[column]);
+    }
   }
 
   if (context_.onGpu())
@@ -612,11 +628,32 @@ SmallVector<FieldValue> UnitEmitter::loadScanned(NamedTableOp scanOp, Value tabl
   SmallVector<FieldValue> scanned;
   for (auto [column, fieldType] : llvm::enumerate(scanOp.getResult().getType().getFieldTypes())) {
     const ColumnReading &reading = readings[column];
+    // What is read is the field, so the call answering with it takes the
+    // field's name: the payload comes out of `%lineitem.l_discount#0` and
+    // the flag saying whether it is NULL out of `#1`. The function behind
+    // the call serves every column of the type and is named for the type
+    // instead.
+    EmitSite::Scope scope(context_, inputFieldName(scanOp, column), scanOp.getLoc());
     scanned.push_back(reading.scheme ? columns_.loadEncodedField(table, column, reading.firstBuffer,
                                                                  reading.scheme, fieldType, row)
                                      : columns_.loadField(table, column, fieldType, row));
   }
   return scanned;
+}
+
+// The last part of the table's name is enough to tell one column from
+// another; the whole of it is a hop away, at the scan the name hangs off.
+std::string UnitEmitter::inputFieldName(NamedTableOp scanOp, int64_t column) {
+  ArrayAttr table = scanOp.getTable();
+  StringRef tableName = cast<StringAttr>(table[table.size() - 1]).getValue();
+  return (tableName + "." + cast<StringAttr>(scanOp.getColumns()[column]).getValue()).str();
+}
+
+std::string UnitEmitter::outputFieldName(unsigned field, StringRef part) {
+  std::string name = ("out." + cast<StringAttr>(rootOp_.getNames()[field]).getValue()).str();
+  if (!part.empty())
+    name += ("." + part).str();
+  return name;
 }
 
 FailureOr<SmallVector<Value>> UnitEmitter::emitScan(NamedTableOp scanOp, ValueRange carried,
@@ -861,6 +898,8 @@ void UnitEmitter::storeAggregate(ValueRange carried) {
   unsigned position = 0;
   for (auto [column, accumulator] : llvm::enumerate(aggregates_.accumulators())) {
     unsigned width = accumulator.tracksSeen() ? 2 : 1;
+    EmitSite::Scope scope(context_, outputFieldName(accumulator.measure, accumulator.part),
+                          rootOp_.getLoc());
     columns_.storeField(outputTable_, column, outputFieldTypes_[column], row,
                         aggregates_.finishAccumulator(accumulator, carried.slice(position, width)));
     position += width;
@@ -874,6 +913,8 @@ void UnitEmitter::storeAggregate(ValueRange carried) {
 //===----------------------------------------------------------------------===//
 
 LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
+  rootOp_ = rootOp;
+
   // Which input each scan reads is its place among them, and whoever
   // runs the unit binds the tables in that same order; `scansOf` is
   // where the two ends agree on what the order is.

@@ -54,6 +54,11 @@ struct Accumulator {
   /// the code folding it takes, and where the chain under that name leads.
   std::string name;
   LocationAttr source;
+  /// Which of the aggregation's measures this is a column of, and which
+  /// part of it where it answers in more than one: `sum` and `count` for an
+  /// average, and nothing for a measure that is one column.
+  unsigned measure = 0;
+  StringRef part;
 
   bool foldsValue() const { return fold->foldsValue(); }
   bool tracksSeen() const { return fold->tracksSeen(); }

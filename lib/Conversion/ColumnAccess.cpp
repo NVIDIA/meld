@@ -135,10 +135,12 @@ Value ColumnAccess::loadBufferPointer(Value table, Value which) {
 }
 
 Value ColumnAccess::valuesPointer(Value table, Value column) {
+  EmitSite::Scope scope(context_, "values");
   return loadBufferPointer(table, bufferSlot(column, ExecutionUnitABI::valuesPointerOffset));
 }
 
 Value ColumnAccess::validityPointer(Value table, Value column) {
+  EmitSite::Scope scope(context_, "validity");
   return loadBufferPointer(table, bufferSlot(column, ExecutionUnitABI::validityPointerOffset));
 }
 
@@ -232,6 +234,8 @@ Value ColumnAccess::isNullAt(Value table, Value column, Value row) {
   // runtime passes a null pointer in its place. Nothing is NULL then.
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
   Value validity = validityPointer(table, column);
+
+  EmitSite::Scope scope(context_, "isnull");
   Value absent = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::eq, validity,
                                                builder_.create<LLVM::ZeroOp>(loc_, pointer));
 

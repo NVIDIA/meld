@@ -153,12 +153,13 @@ target runs a table in, each over a share of them; neither changes the answer. `
 --meld-to-execution-unit` prints the code a plan compiles to, and
 `--meld-to-execution-unit=target=gpu` the code it compiles to for a GPU.
 
-The code carries the name of the part of the lowering that emitted it, which MLIR prints only when
-asked: `--mlir-use-nameloc-as-prefix` names values after it, so the three folds of a three-measure
-aggregation read as `%sum`, `%count` and `%min` rather than as a run of numbered calls, and
-`--mlir-print-debuginfo` shows the location under each name, which leads back to the operation in
-the plan that asked for the code. Constants are left to name themselves, since `%c1_i64` already
-says more than the name of whatever happens to need it.
+The code carries the name of what it was emitted for, which MLIR prints only when asked:
+`--mlir-use-nameloc-as-prefix` names values after it, so a field read comes out as
+`%lineitem.l_discount` and the folds of a three-measure aggregation as `%sum`, `%count` and `%min`,
+rather than as a run of numbered calls. `--mlir-print-debuginfo` shows the location under each
+name, which leads back to the operation in the plan that asked for the code: the scan a column was
+named on, or the measure a total answers for. Constants are left to name themselves, since `%c1_i64`
+already says more than the name of whatever happens to need it.
 
 A plan with two roots over one table is two queries as far as the fragment caches are concerned,
 and `--print-fragment-cache` shows the second finding what the first left:
