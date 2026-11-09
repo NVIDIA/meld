@@ -31,6 +31,20 @@ public:
     // from, because it does not fit there: values near the top of their
     // type add up past it long before their average leaves it.
     auto sumType = averageSumType(fieldType);
+
+    // An average of decimals answers in a float, as DuckDB's does, and is
+    // added up exactly first: in a decimal of the argument's scale, of as
+    // many digits as a sum of them is given.
+    Type argumentType = measureOp.getArguments().empty()
+                            ? Type()
+                            : valueTypeOf(measureOp.getArguments().front().getType());
+    if (auto decimalType = dyn_cast_if_present<DecimalType>(argumentType);
+        decimalType && isa<FloatType>(valueTypeOf(fieldType)))
+      sumType =
+          NullableType::get(measureOp.getContext(),
+                            DecimalType::get(measureOp.getContext(), DecimalType::maxPrecision,
+                                             decimalType.getScale()));
+
     if (!sumType)
       return measureOp.emitError() << "no lowering for an average of " << fieldType;
 

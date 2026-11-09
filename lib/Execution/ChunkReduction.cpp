@@ -307,7 +307,15 @@ arrow::Result<std::shared_ptr<arrow::Array>> mlir::meld::averageOf(const arrow::
   // quotient. Nothing is lost by the narrowing that the type could have
   // held: an average of values of a type lies between the least and the
   // greatest of them.
-  ARROW_ASSIGN_OR_RAISE(arrow::Datum quotient, compute::Divide(arrow::Datum(sums), divisor));
+  //
+  // The exception is a sum of decimals, whose average is a float: the sum
+  // is exact, and it is only the quotient that rounds, so the sum is made
+  // a float first and the division is a float's.
+  arrow::Datum dividend(sums);
+  if (arrow::is_decimal(sums.type_id())) {
+    ARROW_ASSIGN_OR_RAISE(dividend, compute::Cast(dividend, arrow::float64()));
+  }
+  ARROW_ASSIGN_OR_RAISE(arrow::Datum quotient, compute::Divide(dividend, divisor));
   ARROW_ASSIGN_OR_RAISE(arrow::Datum averaged, compute::Cast(quotient, field.type()));
   return averaged.make_array();
 }

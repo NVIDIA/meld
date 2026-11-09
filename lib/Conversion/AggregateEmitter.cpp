@@ -95,7 +95,11 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       bool widenedSum = name == "sum" && argumentDecimal && fieldDecimal &&
                         argumentDecimal.getScale() == fieldDecimal.getScale() &&
                         argumentDecimal.getPrecision() <= fieldDecimal.getPrecision();
-      if (!widenedSum && context_.payloadType(argumentType) != context_.payloadType(fieldType))
+      // And an average of them answers in a float, as DuckDB's does.
+      bool decimalAverage =
+          name == "avg" && argumentDecimal && isa<FloatType>(valueTypeOf(fieldType));
+      if (!widenedSum && !decimalAverage &&
+          context_.payloadType(argumentType) != context_.payloadType(fieldType))
         return measureOp.emitError()
                << "no lowering for '" << name << "' answering in a type other than its argument's";
 
