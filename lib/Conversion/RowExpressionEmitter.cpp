@@ -348,6 +348,9 @@ FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
     // A date is represented as the count of days from 1970-01-01.
     if (auto dateValue = dyn_cast<DateAttr>(value))
       value = builder_.getI32IntegerAttr(dateValue.getDays());
+    if (auto decimalValue = dyn_cast<DecimalAttr>(value))
+      value = builder_.getIntegerAttr(context_.payloadType(decimalValue.getType()),
+                                      decimalValue.getUnscaled());
     // A string is a code: of the domain it is compared against, and of the
     // dictionary bound to that domain. One the dictionary does not hold
     // gets `notInDictionary`, which no code equals, so a comparison

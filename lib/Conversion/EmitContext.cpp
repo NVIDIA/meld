@@ -29,6 +29,9 @@ Type EmitContext::payloadType(Type fieldType) const {
     return builder_.getI64Type();
   if (isa<DictStringType>(fieldType))
     return builder_.getI32Type();
+  // A decimal is its unscaled value: 1.25 of scale 2 is held as 125.
+  if (auto decimalType = dyn_cast<DecimalType>(fieldType))
+    return builder_.getIntegerType(decimalType.getStorageWidth());
   return fieldType;
 }
 

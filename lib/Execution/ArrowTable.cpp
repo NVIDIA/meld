@@ -8,6 +8,7 @@
 
 #include "meld/Execution/ArrowTable.h"
 
+#include "meld/Execution/ArrowCompute.h"
 #include "meld/Support/Fatal.h"
 
 #include "mlir/IR/BuiltinTypes.h"
@@ -15,12 +16,15 @@
 #include "llvm/ADT/SmallVector.h"
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 #include <arrow/csv/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
 
 using namespace mlir;
 using namespace mlir::meld;
+
+namespace compute = arrow::compute;
 
 namespace {
 
@@ -78,6 +82,13 @@ arrow::Result<std::shared_ptr<arrow::DataType>> mlir::meld::toArrowType(Type fie
   // Dictionary-encoded string columns are represented as integer columns.
   if (isa<DictStringType>(fieldType))
     return arrow::int32();
+  if (auto decimalType = dyn_cast<DecimalType>(fieldType)) {
+    int32_t precision = static_cast<int32_t>(decimalType.getPrecision());
+    int32_t scale = static_cast<int32_t>(decimalType.getScale());
+    if (decimalType.getStorageWidth() == 64)
+      return arrow::decimal64(precision, scale);
+    return arrow::decimal128(precision, scale);
+  }
 
   return arrow::Status::NotImplemented("no Arrow type for ", describe(fieldType));
 }
@@ -138,9 +149,18 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::io::ReadableFile> file,
                         arrow::io::ReadableFile::Open(path));
 
+  // Arrow parses no decimal narrower than 128 bits out of text, so a
+  // decimal64 column is read as a decimal128 of the same precision and
+  // narrowed after, which loses nothing.
   arrow::csv::ConvertOptions convertOptions = arrow::csv::ConvertOptions::Defaults();
-  for (const auto &field : schema->fields())
-    convertOptions.column_types[field->name()] = field->type();
+  for (const auto &field : schema->fields()) {
+    std::shared_ptr<arrow::DataType> parsed = field->type();
+    if (parsed->id() == arrow::Type::DECIMAL64) {
+      const auto &decimal = static_cast<const arrow::Decimal64Type &>(*parsed);
+      parsed = arrow::decimal128(decimal.precision(), decimal.scale());
+    }
+    convertOptions.column_types[field->name()] = std::move(parsed);
+  }
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::csv::TableReader> reader,
                         arrow::csv::TableReader::Make(arrow::io::default_io_context(), file,
@@ -149,6 +169,17 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
                                                       convertOptions));
 
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, reader->Read());
+
+  for (const auto &field : schema->fields()) {
+    int index = table->schema()->GetFieldIndex(field->name());
+    if (field->type()->id() != arrow::Type::DECIMAL64 || index < 0)
+      continue;
+    ARROW_RETURN_NOT_OK(initializeCompute());
+    ARROW_ASSIGN_OR_RAISE(arrow::Datum narrowed,
+                          compute::Cast(table->column(index), field->type()));
+    ARROW_ASSIGN_OR_RAISE(table, table->SetColumn(index, arrow::field(field->name(), field->type()),
+                                                  narrowed.chunked_array()));
+  }
   return selectColumns(*table, schema, path);
 }
 
@@ -196,7 +227,10 @@ std::optional<int32_t> mlir::meld::valueBytesOf(const arrow::DataType &type) {
   case arrow::Type::INT64:
   case arrow::Type::TIMESTAMP:
   case arrow::Type::DOUBLE:
+  case arrow::Type::DECIMAL64:
     return 8;
+  case arrow::Type::DECIMAL128:
+    return 16;
   default:
     return std::nullopt;
   }

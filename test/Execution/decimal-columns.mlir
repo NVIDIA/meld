@@ -1,0 +1,49 @@
+// Decimal columns read and written as their unscaled values: a price of
+// 17954.55 at scale 2 goes through the unit as 1795455 and comes out as the
+// same digits. The literal is wider than 18 digits, so it is held in 128
+// bits, the width a SUM of decimals answers in.
+
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --chunk-rows 3 --jobs 4 | FileCheck %s
+
+// CHECK: price: decimal64(15, 2)
+// CHECK: discount: decimal64(15, 2)
+// CHECK: wide: decimal128(38, 2)
+// CHECK: 17954.55
+// CHECK: 45983.16
+// CHECK: 25284.00
+// CHECK: 6829.05
+// CHECK: 2618.42
+// CHECK: 0.06
+// CHECK: 0.09
+// CHECK: null
+// CHECK: 0.05
+// CHECK: -123456789012345678901234567890.12
+
+meld.plan version "0.99.0" {
+  meld.root names ["price", "discount", "wide"] {
+    %lineitem = meld.named_table ["tpch", "lineitem"]
+        columns ["l_extendedprice", "l_discount"]
+        : !meld.relation<!meld.decimal<15, 2>,
+                         !meld.nullable<!meld.decimal<15, 2>>>
+
+    %projected = meld.project %lineitem {
+    ^bb0(%price: !meld.decimal<15, 2>,
+         %discount: !meld.nullable<!meld.decimal<15, 2>>):
+      %wide = meld.literal
+          #meld.decimal<38, "-123456789012345678901234567890.12">
+      meld.yield %price, %discount, %wide
+          : !meld.decimal<15, 2>, !meld.nullable<!meld.decimal<15, 2>>,
+            !meld.decimal<38, 2>
+    } : !meld.relation<!meld.decimal<15, 2>,
+                       !meld.nullable<!meld.decimal<15, 2>>,
+                       !meld.decimal<38, 2>>
+
+    meld.yield %projected
+        : !meld.relation<!meld.decimal<15, 2>,
+                         !meld.nullable<!meld.decimal<15, 2>>,
+                         !meld.decimal<38, 2>>
+  }
+}
