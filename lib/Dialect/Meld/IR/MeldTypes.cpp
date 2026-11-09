@@ -86,8 +86,8 @@ std::optional<Type> mlir::meld::averageSumType(Type fieldType) {
 // DecimalType
 //===----------------------------------------------------------------------===//
 
-LogicalResult DecimalType::verify(function_ref<InFlightDiagnostic()> emitError,
-                                  unsigned precision, unsigned scale) {
+LogicalResult DecimalType::verify(function_ref<InFlightDiagnostic()> emitError, unsigned precision,
+                                  unsigned scale) {
   if (precision < 1 || precision > maxPrecision)
     return emitError() << "expected a precision from 1 to " << maxPrecision << ", got "
                        << precision;

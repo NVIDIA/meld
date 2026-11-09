@@ -178,15 +178,15 @@ Attribute DecimalAttr::parse(AsmParser &parser, Type) {
   }
 
   auto scale = static_cast<unsigned>(fraction.size());
-  auto type = DecimalType::getChecked([&] { return parser.emitError(loc); },
-                                      parser.getContext(), precision, scale);
+  auto type = DecimalType::getChecked([&] { return parser.emitError(loc); }, parser.getContext(),
+                                      precision, scale);
   if (!type)
     return {};
 
   StringRef significant = whole.drop_while([](char c) { return c == '0'; });
   if (significant.size() > precision - scale) {
-    parser.emitError(textLoc) << "'" << text << "' has more digits than !meld.decimal<"
-                              << precision << ", " << scale << "> holds";
+    parser.emitError(textLoc) << "'" << text << "' has more digits than !meld.decimal<" << precision
+                              << ", " << scale << "> holds";
     return {};
   }
 
