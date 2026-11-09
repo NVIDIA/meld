@@ -11,6 +11,7 @@
 
 #include "meld/Dialect/Meld/IR/MeldDialect.h"
 #include "meld/Dialect/Meld/IR/MeldEnums.h"
+#include "meld/Dialect/Meld/IR/MeldTypes.h"
 
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"

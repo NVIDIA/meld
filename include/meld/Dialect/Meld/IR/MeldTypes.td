@@ -55,6 +55,43 @@ def Meld_TimestampType : Meld_Type<"Timestamp", "timestamp"> {
 }
 
 //===----------------------------------------------------------------------===//
+// Fixed point
+//===----------------------------------------------------------------------===//
+
+def Meld_DecimalType : Meld_Type<"Decimal", "decimal"> {
+  let summary = "a fixed-point number of so many digits, so many after the point";
+  let description = [{
+    Substrait's `decimal<P, S>`: a value of at most `precision` decimal
+    digits, `scale` of them after the point, held as the integer it is
+    times ten to the `scale`. `0.06` of `!meld.decimal<15, 2>` is held as 6.
+
+    The integer is 64 bits wide up to 18 digits and 128 beyond, which is
+    how DuckDB, Arrow and cuDF all hold one, so that a column of them is
+    read where it lies.
+
+    ```mlir
+    !meld.decimal<15, 2>
+    ```
+  }];
+
+  let parameters = (ins "unsigned":$precision, "unsigned":$scale);
+  let assemblyFormat = "`<` $precision `,` $scale `>`";
+  let genVerifyDecl = 1;
+
+  let extraClassDeclaration = [{
+    /// The most digits a 64-bit decimal holds, and so the widest one held in 64 bits.
+    static constexpr unsigned maxPrecisionIn64Bits = 18;
+    /// The most digits a decimal holds at all.
+    static constexpr unsigned maxPrecision = 38;
+
+    /// The width of the integer a value is held as: 64 or 128.
+    unsigned getStorageWidth() const {
+      return getPrecision() <= maxPrecisionIn64Bits ? 64 : 128;
+    }
+  }];
+}
+
+//===----------------------------------------------------------------------===//
 // Dictionary-encoded strings
 //===----------------------------------------------------------------------===//
 

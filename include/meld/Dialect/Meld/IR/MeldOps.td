@@ -381,15 +381,16 @@ def Meld_LiteralOp : Meld_Op<"literal", [
 
     Most values are a builtin attribute, since most of Substrait's types map
     over builtin MLIR ones. A date is not: it is `#meld.date`, which the
-    dialect defines for exactly this. Nor is a string: it is `#meld.string`,
-    which is of no domain until the call comparing it against a column
-    gives it one.
+    dialect defines for exactly this, as is `#meld.decimal` for a decimal.
+    Nor is a string: it is `#meld.string`, which is of no domain until the
+    call comparing it against a column gives it one.
 
     ```mlir
     %three = meld.literal 3 : i64
     %low = meld.literal 5.000000e-02 : f64
     %yes = meld.literal true
     %from = meld.literal #meld.date<"1994-01-01">
+    %discount = meld.literal #meld.decimal<15, "0.06">
     %algeria = meld.literal #meld.string<"ALGERIA">
     ```
   }];

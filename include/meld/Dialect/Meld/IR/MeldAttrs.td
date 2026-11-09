@@ -46,6 +46,37 @@ def Meld_DateAttr : Meld_Attr<"Date", "date", [TypedAttrInterface]> {
 }
 
 //===----------------------------------------------------------------------===//
+// Fixed point
+//===----------------------------------------------------------------------===//
+
+def Meld_DecimalAttr : Meld_Attr<"Decimal", "decimal", [TypedAttrInterface]> {
+  let summary = "a fixed-point constant";
+  let description = [{
+    The value of a `meld.literal` of type `!meld.decimal<P, S>`, held the
+    way the type is: the integer the value is times ten to the scale, as
+    wide as the type keeps it.
+
+    It is written as its precision and then the value, with exactly as
+    many digits after the point as the scale, so that the type is read off
+    the spelling and the value is never rounded to fit it.
+
+    ```mlir
+    %discount = meld.literal #meld.decimal<15, "0.06">
+    %quantity = meld.literal #meld.decimal<15, "24.00">
+    ```
+  }];
+
+  let parameters = (ins "::mlir::meld::DecimalType":$decimalType,
+                        APIntParameter<"the value times ten to the scale">:$unscaled);
+  let hasCustomAssemblyFormat = 1;
+
+  let extraClassDeclaration = [{
+    /// The `!meld.decimal` the value is of.
+    ::mlir::Type getType() const { return getDecimalType(); }
+  }];
+}
+
+//===----------------------------------------------------------------------===//
 // Dictionary-encoded strings
 //===----------------------------------------------------------------------===//
 

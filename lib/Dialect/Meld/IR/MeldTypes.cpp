@@ -45,7 +45,7 @@ bool mlir::meld::isScalarType(Type type) {
   }
   if (isa<Float32Type, Float64Type>(type))
     return true;
-  return isa<DateType, TimestampType, DictStringType>(type);
+  return isa<DateType, TimestampType, DecimalType, DictStringType>(type);
 }
 
 bool mlir::meld::isFieldType(Type type) {
@@ -80,6 +80,22 @@ std::optional<Type> mlir::meld::averageSumType(Type fieldType) {
   if (!nullableType)
     return sumType;
   return NullableType::get(fieldType.getContext(), sumType);
+}
+
+//===----------------------------------------------------------------------===//
+// DecimalType
+//===----------------------------------------------------------------------===//
+
+LogicalResult DecimalType::verify(function_ref<InFlightDiagnostic()> emitError,
+                                  unsigned precision, unsigned scale) {
+  if (precision < 1 || precision > maxPrecision)
+    return emitError() << "expected a precision from 1 to " << maxPrecision << ", got "
+                       << precision;
+  // The digits after the point are among the digits, and cannot outnumber them.
+  if (scale > precision)
+    return emitError() << "expected a scale of at most the precision " << precision << ", got "
+                       << scale;
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

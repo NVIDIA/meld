@@ -62,6 +62,23 @@ module attributes {meld.probe = !meld.timestamp<ps>} {}
 
 // -----
 
+// A decimal of no digits holds nothing, and one of more than 38 is held in no
+// integer a backend has.
+// expected-error @+1 {{expected a precision from 1 to 38, got 0}}
+module attributes {meld.probe = !meld.decimal<0, 0>} {}
+
+// -----
+
+// expected-error @+1 {{expected a precision from 1 to 38, got 39}}
+module attributes {meld.probe = !meld.decimal<39, 2>} {}
+
+// -----
+
+// expected-error @+1 {{expected a scale of at most the precision 4, got 5}}
+module attributes {meld.probe = !meld.decimal<4, 5>} {}
+
+// -----
+
 // A domain with no name names no dictionary.
 // expected-error @+1 {{expected the name of a dictionary domain, got an empty one}}
 module attributes {meld.probe = !meld.dict_string<"">} {}

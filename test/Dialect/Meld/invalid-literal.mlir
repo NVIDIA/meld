@@ -60,6 +60,28 @@
 
 // -----
 
+// A decimal is rounded to fit no type: one with more digits than its
+// precision is no value of it.
+// expected-error @+1 {{'123.45' has more digits than !meld.decimal<4, 2> holds}}
+%a = meld.literal #meld.decimal<4, "123.45">
+
+// -----
+
+// expected-error @+1 {{expected a scale of at most the precision 2, got 3}}
+%a = meld.literal #meld.decimal<2, "0.125">
+
+// -----
+
+// expected-error @+1 {{expected a decimal number such as "-12.34", got '1e5'}}
+%a = meld.literal #meld.decimal<9, "1e5">
+
+// -----
+
+// expected-error @+1 {{expected a decimal number such as "-12.34", got '1.'}}
+%a = meld.literal #meld.decimal<9, "1.">
+
+// -----
+
 // NULL inhabits only a nullable type.
 // expected-error @+1 {{result #0 must be a scalar type extended with NULL, but got 'f64'}}
 %a = meld.null : f64

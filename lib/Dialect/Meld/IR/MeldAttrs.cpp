@@ -152,6 +152,72 @@ void DateAttr::print(AsmPrinter &printer) const {
 }
 
 //===----------------------------------------------------------------------===//
+// DecimalAttr
+//===----------------------------------------------------------------------===//
+
+Attribute DecimalAttr::parse(AsmParser &parser, Type) {
+  unsigned precision = 0;
+  std::string text;
+  SMLoc loc = parser.getCurrentLocation();
+  if (parser.parseLess() || parser.parseInteger(precision) || parser.parseComma())
+    return {};
+  SMLoc textLoc = parser.getCurrentLocation();
+  if (parser.parseString(&text) || parser.parseGreater())
+    return {};
+
+  // An optional minus, digits, and optionally a point and the digits of the scale.
+  StringRef rest = text;
+  bool negative = rest.consume_front("-");
+  auto [whole, fraction] = rest.split('.');
+  bool hasPoint = rest.contains('.');
+  if (whole.empty() || !llvm::all_of(whole, llvm::isDigit) || (hasPoint && fraction.empty()) ||
+      !llvm::all_of(fraction, llvm::isDigit)) {
+    parser.emitError(textLoc) << "expected a decimal number such as \"-12.34\", got '" << text
+                              << "'";
+    return {};
+  }
+
+  auto scale = static_cast<unsigned>(fraction.size());
+  auto type = DecimalType::getChecked([&] { return parser.emitError(loc); },
+                                      parser.getContext(), precision, scale);
+  if (!type)
+    return {};
+
+  StringRef significant = whole.drop_while([](char c) { return c == '0'; });
+  if (significant.size() > precision - scale) {
+    parser.emitError(textLoc) << "'" << text << "' has more digits than !meld.decimal<"
+                              << precision << ", " << scale << "> holds";
+    return {};
+  }
+
+  // At most 38 digits, which fit in 127 bits, so the parse cannot overflow.
+  llvm::APInt unscaled(type.getStorageWidth(), (whole + fraction).str(), /*radix=*/10);
+  if (negative)
+    unscaled.negate();
+  return DecimalAttr::get(parser.getContext(), type, unscaled);
+}
+
+void DecimalAttr::print(AsmPrinter &printer) const {
+  DecimalType type = getDecimalType();
+  llvm::APInt unscaled = getUnscaled();
+  bool negative = unscaled.isNegative();
+  if (negative)
+    unscaled.negate();
+  llvm::SmallString<48> digits;
+  unscaled.toStringUnsigned(digits, /*Radix=*/10);
+
+  // At least one digit before the point, and exactly the scale's after it.
+  unsigned scale = type.getScale();
+  if (digits.size() <= scale)
+    digits.insert(digits.begin(), scale + 1 - digits.size(), '0');
+  std::string text = negative ? "-" : "";
+  text += StringRef(digits).drop_back(scale);
+  if (scale)
+    text += "." + StringRef(digits).take_back(scale).str();
+  printer << "<" << type.getPrecision() << ", \"" << text << "\">";
+}
+
+//===----------------------------------------------------------------------===//
 // StringConstantAttr
 //===----------------------------------------------------------------------===//
 

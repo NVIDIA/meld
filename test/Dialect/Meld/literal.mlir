@@ -51,6 +51,28 @@ module @dates {
   %leap = meld.literal #meld.date<"2000-02-29">
 }
 
+// A decimal is written as its precision and its value, with as many digits
+// after the point as its scale, which is where the scale is read from.
+// CHECK-LABEL: decimals
+module @decimals {
+  // CHECK: meld.literal #meld.decimal<15, "0.06">
+  %discount = meld.literal #meld.decimal<15, "0.06">
+  // CHECK: meld.literal #meld.decimal<15, "24.00">
+  %quantity = meld.literal #meld.decimal<15, "24.00">
+  // CHECK: meld.literal #meld.decimal<4, "-1.25">
+  %negative = meld.literal #meld.decimal<4, "-1.25">
+  // Leading zeros are no digits of the value.
+  // CHECK: meld.literal #meld.decimal<3, "1.5">
+  %padded = meld.literal #meld.decimal<3, "001.5">
+  // CHECK: meld.literal #meld.decimal<5, "0.00005">
+  %small = meld.literal #meld.decimal<5, "0.00005">
+  // CHECK: meld.literal #meld.decimal<1, "7">
+  %whole = meld.literal #meld.decimal<1, "7">
+  // Held in 128 bits, past what 64 do.
+  // CHECK: meld.literal #meld.decimal<38, "-12345678901234567890123456789.012345678">
+  %wide = meld.literal #meld.decimal<38, "-12345678901234567890123456789.012345678">
+}
+
 // A string is written as the string and nothing else. Which domain's codes
 // it will be compared against is not written here, and the code it stands
 // for in that domain depends on the dictionary bound to it.

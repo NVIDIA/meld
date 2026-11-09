@@ -13,6 +13,14 @@ module @temporal attributes {meld.probe = [
   !meld.timestamp<ns>
 ]} {}
 
+// CHECK-LABEL: decimals
+module @decimals attributes {meld.probe = [
+  // CHECK-SAME: !meld.decimal<15, 2>, !meld.decimal<1, 0>, !meld.decimal<38, 38>
+  !meld.decimal<15, 2>, !meld.decimal<1, 0>, !meld.decimal<38, 38>,
+  // CHECK-SAME: !meld.nullable<!meld.decimal<18, 4>>
+  !meld.nullable<!meld.decimal<18, 4>>
+]} {}
+
 // CHECK-LABEL: dictionaries
 module @dictionaries attributes {meld.probe = [
   // CHECK-SAME: !meld.dict_string<"country">, !meld.dict_string<"product">
