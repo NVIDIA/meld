@@ -85,9 +85,14 @@ arrow::Result<std::shared_ptr<arrow::DataType>> mlir::meld::toArrowType(Type fie
   if (auto decimalType = dyn_cast<DecimalType>(fieldType)) {
     int32_t precision = static_cast<int32_t>(decimalType.getPrecision());
     int32_t scale = static_cast<int32_t>(decimalType.getScale());
-    if (decimalType.getStorageWidth() == 64)
+    switch (decimalType.getStorageWidth()) {
+    case 32:
+      return arrow::decimal32(precision, scale);
+    case 64:
       return arrow::decimal64(precision, scale);
-    return arrow::decimal128(precision, scale);
+    default:
+      return arrow::decimal128(precision, scale);
+    }
   }
 
   return arrow::Status::NotImplemented("no Arrow type for ", describe(fieldType));
@@ -150,13 +155,16 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
                         arrow::io::ReadableFile::Open(path));
 
   // Arrow parses no decimal narrower than 128 bits out of text, so a
-  // decimal64 column is read as a decimal128 of the same precision and
-  // narrowed after, which loses nothing.
+  // narrower decimal column is read as a decimal128 of the same precision
+  // and narrowed after, which loses nothing.
+  auto narrower = [](const arrow::DataType &type) {
+    return type.id() == arrow::Type::DECIMAL32 || type.id() == arrow::Type::DECIMAL64;
+  };
   arrow::csv::ConvertOptions convertOptions = arrow::csv::ConvertOptions::Defaults();
   for (const auto &field : schema->fields()) {
     std::shared_ptr<arrow::DataType> parsed = field->type();
-    if (parsed->id() == arrow::Type::DECIMAL64) {
-      const auto &decimal = static_cast<const arrow::Decimal64Type &>(*parsed);
+    if (narrower(*parsed)) {
+      const auto &decimal = static_cast<const arrow::DecimalType &>(*parsed);
       parsed = arrow::decimal128(decimal.precision(), decimal.scale());
     }
     convertOptions.column_types[field->name()] = std::move(parsed);
@@ -172,7 +180,7 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
 
   for (const auto &field : schema->fields()) {
     int index = table->schema()->GetFieldIndex(field->name());
-    if (field->type()->id() != arrow::Type::DECIMAL64 || index < 0)
+    if (!narrower(*field->type()) || index < 0)
       continue;
     ARROW_RETURN_NOT_OK(initializeCompute());
     ARROW_ASSIGN_OR_RAISE(arrow::Datum narrowed,
@@ -223,6 +231,7 @@ std::optional<int32_t> mlir::meld::valueBytesOf(const arrow::DataType &type) {
   case arrow::Type::INT32:
   case arrow::Type::DATE32:
   case arrow::Type::FLOAT:
+  case arrow::Type::DECIMAL32:
     return 4;
   case arrow::Type::INT64:
   case arrow::Type::TIMESTAMP:

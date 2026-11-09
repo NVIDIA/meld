@@ -12,12 +12,14 @@
 // COLUMNS: price: decimal64(15, 2)
 // COLUMNS: discount: decimal64(15, 2)
 // COLUMNS: wide: decimal128(38, 2)
+// COLUMNS: quantity: decimal32(9, 1)
 // COLUMNS-DAG: 17954.55
 // COLUMNS-DAG: 45983.16
 // COLUMNS-DAG: 6829.05
 // COLUMNS-DAG: 2618.42
 // COLUMNS-DAG: null
 // COLUMNS-DAG: -123456789012345678901234567890.12
+// COLUMNS-DAG: 36.0
 
 // ARITHMETIC: revenue: decimal128(30, 4)
 // ARITHMETIC: charge: decimal128(31, 4)

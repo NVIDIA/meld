@@ -65,9 +65,9 @@ def Meld_DecimalType : Meld_Type<"Decimal", "decimal"> {
     digits, `scale` of them after the point, held as the integer it is
     times ten to the `scale`. `0.06` of `!meld.decimal<15, 2>` is held as 6.
 
-    The integer is 64 bits wide up to 18 digits and 128 beyond, which is
-    how DuckDB, Arrow and cuDF all hold one, so that a column of them is
-    read where it lies.
+    The integer is 32 bits wide up to 9 digits, 64 up to 18 and 128
+    beyond, which is how Arrow and cuDF hold one, so that a column of them
+    is read where it lies.
 
     ```mlir
     !meld.decimal<15, 2>
@@ -79,15 +79,21 @@ def Meld_DecimalType : Meld_Type<"Decimal", "decimal"> {
   let genVerifyDecl = 1;
 
   let extraClassDeclaration = [{
-    /// The most digits a 64-bit decimal holds, and so the widest one held in 64 bits.
+    /// The most digits a 32-bit and a 64-bit decimal hold, and so the widest
+    /// ones held in 32 and 64 bits.
+    static constexpr unsigned maxPrecisionIn32Bits = 9;
     static constexpr unsigned maxPrecisionIn64Bits = 18;
     /// The most digits a decimal holds at all.
     static constexpr unsigned maxPrecision = 38;
 
-    /// The width of the integer a value is held as: 64 or 128.
-    unsigned getStorageWidth() const {
-      return getPrecision() <= maxPrecisionIn64Bits ? 64 : 128;
+    /// The width of the integer a value of `precision` digits is held as:
+    /// 32, 64 or 128.
+    static unsigned storageWidthFor(unsigned precision) {
+      if (precision <= maxPrecisionIn32Bits)
+        return 32;
+      return precision <= maxPrecisionIn64Bits ? 64 : 128;
     }
+    unsigned getStorageWidth() const { return storageWidthFor(getPrecision()); }
   }];
 }
 

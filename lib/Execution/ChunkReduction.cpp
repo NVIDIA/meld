@@ -80,6 +80,7 @@ std::optional<KeyCodec> keyCodecOf(const arrow::DataType &type) {
     return codecFor<int16_t>();
   case arrow::Type::INT32:
   case arrow::Type::DATE32:
+  case arrow::Type::DECIMAL32:
     return codecFor<int32_t>();
   case arrow::Type::INT64:
   case arrow::Type::TIMESTAMP:
@@ -264,6 +265,7 @@ combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int colu
     return combineColumn<int16_t>(partials, column, combining, field, groups);
   case arrow::Type::INT32:
   case arrow::Type::DATE32:
+  case arrow::Type::DECIMAL32:
     return combineColumn<int32_t>(partials, column, combining, field, groups);
   case arrow::Type::INT64:
   case arrow::Type::TIMESTAMP:

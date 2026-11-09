@@ -676,10 +676,13 @@ FailureOr<cudf::data_type> cudfType(Operation *op, Type fieldType) {
     return cudf::data_type(cudf::type_id::INT32);
   // cuDF's scale is the power of ten the unscaled value is multiplied by,
   // so two digits after the point is a scale of -2.
-  if (auto decimalType = dyn_cast<DecimalType>(fieldType))
-    return cudf::data_type(decimalType.getStorageWidth() == 64 ? cudf::type_id::DECIMAL64
-                                                               : cudf::type_id::DECIMAL128,
+  if (auto decimalType = dyn_cast<DecimalType>(fieldType)) {
+    unsigned width = decimalType.getStorageWidth();
+    return cudf::data_type(width == 32   ? cudf::type_id::DECIMAL32
+                           : width == 64 ? cudf::type_id::DECIMAL64
+                                         : cudf::type_id::DECIMAL128,
                            -static_cast<int32_t>(decimalType.getScale()));
+  }
   if (auto intType = dyn_cast<IntegerType>(fieldType)) {
     switch (intType.getWidth()) {
     case 1:

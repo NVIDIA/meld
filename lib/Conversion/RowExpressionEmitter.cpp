@@ -247,6 +247,10 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
     if (!result)
       return call.emitError() << "'" << name << "' of decimals answering other than a decimal";
     width = result.getStorageWidth();
+    for (DecimalType type : types)
+      if (type.getStorageWidth() > width)
+        return call.emitError() << "'" << name << "' of " << type << " into the narrower "
+                                << result;
 
     // A product's scale is the sum of its operands', so it is the first
     // operand that is rescaled to leave the product at the result's.
@@ -279,7 +283,7 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
     if (whole + scale > DecimalType::maxPrecision)
       return call.emitError() << "'" << name << "' of decimals needs " << whole + scale
                               << " digits to compare them, more than 128 bits hold";
-    width = whole + scale > DecimalType::maxPrecisionIn64Bits ? 128 : 64;
+    width = DecimalType::storageWidthFor(whole + scale);
     scales.assign(types.size(), scale);
   } else {
     return call.emitError() << "no lowering for '" << name << "' over decimals";
