@@ -78,3 +78,35 @@ meld.plan version "0.99.0" {
     meld.yield %p : !meld.relation<!meld.decimal<15, 2>>
   }
 }
+
+// -----
+
+// A coarser scale rounds, and a cast that rounds is not yet lowered.
+meld.plan version "0.99.0" {
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<!meld.decimal<15, 2>>
+    %p = meld.project %t {
+    ^bb0(%x: !meld.decimal<15, 2>):
+      // expected-error @+1 {{no lowering for a cast from '!meld.decimal<15, 2>' to '!meld.decimal<15, 1>'}}
+      %coarser = meld.cast %x : !meld.decimal<15, 2> to !meld.decimal<15, 1> failure error
+      meld.yield %coarser : !meld.decimal<15, 1>
+    } : !meld.relation<!meld.decimal<15, 1>>
+    meld.yield %p : !meld.relation<!meld.decimal<15, 1>>
+  }
+}
+
+// -----
+
+// An i64 has 19 digits, and 13 whole digits do not hold every one of them.
+meld.plan version "0.99.0" {
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i64>
+    %p = meld.project %t {
+    ^bb0(%x: i64):
+      // expected-error @+1 {{no lowering for a cast from 'i64' to '!meld.decimal<15, 2>'}}
+      %fixed = meld.cast %x : i64 to !meld.decimal<15, 2> failure error
+      meld.yield %fixed : !meld.decimal<15, 2>
+    } : !meld.relation<!meld.decimal<15, 2>>
+    meld.yield %p : !meld.relation<!meld.decimal<15, 2>>
+  }
+}

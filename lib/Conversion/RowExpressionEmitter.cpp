@@ -292,6 +292,50 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
   return success();
 }
 
+// Only the casts that cannot fail, the same as for the other types: one
+// that rounds digits away or might not fit is refused.
+FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, Value payload) {
+  DecimalType from = decimalOf(castOp.getInput().getType());
+  DecimalType to = decimalOf(castOp.getResult().getType());
+  Type toPayload = context_.payloadType(castOp.getResult().getType());
+  auto refuse = [&]() {
+    return castOp.emitError() << "no lowering for a cast from " << castOp.getInput().getType()
+                              << " to " << castOp.getResult().getType();
+  };
+
+  if (from && to) {
+    if (to.getScale() < from.getScale() ||
+        to.getPrecision() - to.getScale() < from.getPrecision() - from.getScale())
+      return refuse();
+    return rescale(payload, from.getScale(), to.getScale(), to.getStorageWidth());
+  }
+
+  // As many whole digits as the widest value of the integer has.
+  if (to) {
+    auto fromInt = dyn_cast<IntegerType>(payload.getType());
+    if (!fromInt || fromInt.getWidth() == 1)
+      return refuse();
+    size_t digits = llvm::toString(APInt::getSignedMaxValue(fromInt.getWidth()), 10, true).size();
+    if (to.getPrecision() - to.getScale() < digits)
+      return refuse();
+    return rescale(payload, 0, to.getScale(), to.getStorageWidth());
+  }
+
+  // Dividing by the power of ten rounds once, so a value of up to 2^53
+  // comes to the float nearest it.
+  auto toFloat = dyn_cast<FloatType>(toPayload);
+  if (!toFloat)
+    return refuse();
+  APFloat factor(toFloat.getFloatSemantics(), 1);
+  for (unsigned digit = 0; digit < from.getScale(); ++digit)
+    factor.multiply(APFloat(toFloat.getFloatSemantics(), 10), APFloat::rmNearestTiesToEven);
+  Value converted = builder_.create<arith::SIToFPOp>(loc_, toFloat, payload);
+  return builder_
+      .create<arith::DivFOp>(loc_, converted,
+                             context_.constantOf(builder_.getFloatAttr(toFloat, factor)))
+      .getResult();
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
   auto functionOp = context_.planSymbols().lookup<FunctionOp>(callOp.getCallee());
   if (!functionOp)
@@ -340,7 +384,12 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCast(CastOp castOp) {
   Type to = context_.payloadType(castOp.getResult().getType());
 
   Value payload = input.payload;
-  if (from != to) {
+  if (decimalOf(castOp.getInput().getType()) || decimalOf(castOp.getResult().getType())) {
+    auto cast = castDecimal(castOp, payload);
+    if (failed(cast))
+      return failure();
+    payload = *cast;
+  } else if (from != to) {
     auto fromInt = dyn_cast<IntegerType>(from);
     auto toInt = dyn_cast<IntegerType>(to);
     auto fromFloat = dyn_cast<FloatType>(from);

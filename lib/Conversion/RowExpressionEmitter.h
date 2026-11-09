@@ -104,6 +104,9 @@ private:
   /// `toScale` held in `width` bits.
   Value rescale(Value value, unsigned fromScale, unsigned toScale, unsigned width);
 
+  /// `payload` cast as `castOp` asks, a decimal on one side or both.
+  FailureOr<Value> castDecimal(CastOp castOp, Value payload);
+
   /// `value` with the NULL flag a strict function gives its result.
   FieldValue withStrictNullFlag(const Call &call, Value value);
 
