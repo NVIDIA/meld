@@ -110,3 +110,21 @@ meld.plan version "0.99.0" {
     meld.yield %p : !meld.relation<!meld.decimal<15, 2>>
   }
 }
+
+// -----
+
+// A group key is handed to the runtime as a word.
+meld.plan version "0.99.0" {
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<!meld.decimal<38, 2>>
+    // expected-error @+1 {{no lowering for a group key of '!meld.decimal<38, 2>', which is wider than 64 bits}}
+    %groups = meld.aggregate %t keys {
+    ^bb0(%x: !meld.decimal<38, 2>):
+      meld.yield %x : !meld.decimal<38, 2>
+    } measures {
+    ^bb0(%x: !meld.decimal<38, 2>):
+      meld.yield
+    } : !meld.relation<!meld.decimal<38, 2>>
+    meld.yield %groups : !meld.relation<!meld.decimal<38, 2>>
+  }
+}

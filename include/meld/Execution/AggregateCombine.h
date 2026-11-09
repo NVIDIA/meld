@@ -33,6 +33,8 @@ public:
   virtual int16_t combine(int16_t running, int16_t value) const = 0;
   virtual int32_t combine(int32_t running, int32_t value) const = 0;
   virtual int64_t combine(int64_t running, int64_t value) const = 0;
+  /// A decimal of more than 18 digits.
+  virtual __int128 combine(__int128 running, __int128 value) const = 0;
   virtual float combine(float running, float value) const = 0;
   virtual double combine(double running, double value) const = 0;
 };
@@ -45,6 +47,7 @@ public:
   int16_t combine(int16_t running, int16_t value) const final { return Fold{}(running, value); }
   int32_t combine(int32_t running, int32_t value) const final { return Fold{}(running, value); }
   int64_t combine(int64_t running, int64_t value) const final { return Fold{}(running, value); }
+  __int128 combine(__int128 running, __int128 value) const final { return Fold{}(running, value); }
   float combine(float running, float value) const final { return Fold{}(running, value); }
   double combine(double running, double value) const final { return Fold{}(running, value); }
 };

@@ -45,6 +45,12 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
   auto fieldTypes = aggregate.getResult().getType().getFieldTypes();
   unitFieldTypes_ = llvm::to_vector(fieldTypes.take_front(groupKeys_));
 
+  // A key is handed over as a word.
+  for (Type keyType : unitFieldTypes_)
+    if (context_.payloadType(keyType).getIntOrFloatBitWidth() > 64)
+      return aggregate.emitError()
+             << "no lowering for a group key of " << keyType << ", which is wider than 64 bits";
+
   auto measuresYield = cast<YieldOp>(aggregate.getMeasures().front().getTerminator());
 
   for (auto [measure, yielded] : llvm::enumerate(measuresYield.getValues())) {
@@ -81,8 +87,15 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       if (!hasArgument)
         return measureOp.emitError() << "'" << name << "' has nothing to aggregate";
 
+      // A sum of decimals answers in a decimal of the same scale and more
+      // digits, 38 of them in DuckDB and Substrait both, and adds up in it.
       Type argumentType = measureOp.getArguments().front().getType();
-      if (context_.payloadType(argumentType) != context_.payloadType(fieldType))
+      auto argumentDecimal = dyn_cast<DecimalType>(valueTypeOf(argumentType));
+      auto fieldDecimal = dyn_cast<DecimalType>(valueTypeOf(fieldType));
+      bool widenedSum = name == "sum" && argumentDecimal && fieldDecimal &&
+                        argumentDecimal.getScale() == fieldDecimal.getScale() &&
+                        argumentDecimal.getPrecision() <= fieldDecimal.getPrecision();
+      if (!widenedSum && context_.payloadType(argumentType) != context_.payloadType(fieldType))
         return measureOp.emitError()
                << "no lowering for '" << name << "' answering in a type other than its argument's";
 
@@ -128,6 +141,10 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() < 32)
         return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
                                      << "' answering in fewer than 32 bits";
+
+      if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() > 64)
+        return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
+                                     << "' answering in more than 64 bits";
 
       if (grouped() && context_.onGpu() && !fold->atomicFold(accumulator.payload))
         return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
@@ -315,9 +332,9 @@ FieldValue AggregateEmitter::widenToColumn(const Accumulator &accumulator, Field
   if (!accumulator.foldsValue() || value.payload.getType() == accumulator.payload)
     return value;
 
-  // Widening and nothing else: an average is the only measure whose
-  // column is not the type it answers in, and it adds up what it answers
-  // in, so the type can only have grown.
+  // Widening and nothing else: an average adds up in a type wider than it
+  // answers in, and a sum of decimals answers in a wider decimal, so the
+  // type can only have grown.
   value.payload =
       isa<FloatType>(accumulator.payload)
           ? builder_.create<arith::ExtFOp>(loc_, accumulator.payload, value.payload).getResult()

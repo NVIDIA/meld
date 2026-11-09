@@ -101,4 +101,29 @@ MELD_RT inline void meldWriteWord(const MeldColumn &column, int64_t slot, uint64
               static_cast<size_t>(column.bytes));
 }
 
+/// How many words a value of the column is handed over in: one, or two
+/// for a 128-bit value, low word first.
+MELD_RT inline int32_t meldWordsOf(const MeldColumn &column) { return column.bytes > 8 ? 2 : 1; }
+
+/// Writes the value `words` holds, which takes `meldWordsOf` of them.
+MELD_RT inline void meldWriteWords(const MeldColumn &column, int64_t slot, const uint64_t *words) {
+  if (column.bytes <= 8) {
+    meldWriteWord(column, slot, words[0]);
+    return;
+  }
+  std::memcpy(static_cast<uint8_t *>(column.values) + slot * column.bytes, words,
+              static_cast<size_t>(column.bytes));
+}
+
+/// Copies the value at slot `from` over the one at slot `to`.
+MELD_RT inline void meldCopyValue(const MeldColumn &column, int64_t to, int64_t from) {
+  auto *values = static_cast<uint8_t *>(column.values);
+  if (column.bytes == 0) {
+    meldSetBitTo(values, to, meldBitAt(values, from));
+    return;
+  }
+  std::memcpy(values + to * column.bytes, values + from * column.bytes,
+              static_cast<size_t>(column.bytes));
+}
+
 #endif // MELD_RUNTIME_COLUMN_H

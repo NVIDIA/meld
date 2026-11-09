@@ -22,3 +22,28 @@ meld.plan version "0.99.0" {
     meld.yield %grouped : !meld.relation<i64, !meld.nullable<i16>>
   }
 }
+
+// -----
+
+// A group's 128-bit total is two words, and the cards Meld targets fold
+// into at most one with a single atomic.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @sum in @arithmetic "sum:dec"
+
+  meld.root names ["key", "total"] {
+    %t = meld.named_table ["t"] columns ["k", "x"]
+        : !meld.relation<i64, !meld.decimal<15, 2>>
+    %total = meld.aggregate %t keys {
+    ^bb0(%k: i64, %x: !meld.decimal<15, 2>):
+      meld.yield %k : i64
+    } measures {
+    ^bb0(%k: i64, %x: !meld.decimal<15, 2>):
+      // expected-error @+1 {{no lowering on a GPU for a grouped 'sum' answering in more than 64 bits}}
+      %sum = meld.measure all @sum(%x)
+          : (!meld.decimal<15, 2>) -> !meld.nullable<!meld.decimal<38, 2>>
+      meld.yield %sum : !meld.nullable<!meld.decimal<38, 2>>
+    } : !meld.relation<i64, !meld.nullable<!meld.decimal<38, 2>>>
+    meld.yield %total : !meld.relation<i64, !meld.nullable<!meld.decimal<38, 2>>>
+  }
+}

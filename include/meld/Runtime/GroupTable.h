@@ -120,7 +120,8 @@ extern "C" {
 /// The slot holding the group `keyWords` names, claiming a free one for it
 /// if the table does not have it yet. A claimed slot has its keys written
 /// and its measures started at `measureWords`, one word per measure column
-/// in the order the columns come in, with their validity bits left clear:
+/// in the order the columns come in and two for a column of 128-bit
+/// values, low word first, with their validity bits left clear:
 /// a measure that goes on to see no value at all is NULL, whatever it was
 /// started at.
 ///

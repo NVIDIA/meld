@@ -83,6 +83,7 @@ std::optional<KeyCodec> keyCodecOf(const arrow::DataType &type) {
     return codecFor<int32_t>();
   case arrow::Type::INT64:
   case arrow::Type::TIMESTAMP:
+  case arrow::Type::DECIMAL64:
     return codecFor<int64_t>();
   case arrow::Type::FLOAT:
     return codecFor<float>();
@@ -209,20 +210,20 @@ arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, uns
 
 /// Folds one column of the running totals the calls left behind into the
 /// value each group answers with.
-template <typename ArrowType>
+/// The values are read as the elements they are stored as, which is the
+/// one thing a decimal and an integer of its width have in common.
+template <typename CType>
 arrow::Result<std::shared_ptr<arrow::Array>>
 combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column,
               const AggregateCombine &combining, const arrow::Field &field, const Groups &groups) {
-  using CType = typename ArrowType::c_type;
-
   std::vector<CType> running(groups.count, CType{});
   // A byte a group rather than a bit, because the flag is read and written
   // a group at a time in no order, which a bitmap pays for in masking and
   // in a read before every write.
   std::vector<char> seen(groups.count, 0);
   for (auto [partial, rows] : llvm::zip_equal(partials, groups.partialGroupRows)) {
-    const auto &values =
-        static_cast<const arrow::NumericArray<ArrowType> &>(*partial->column(column));
+    const arrow::Array &values = *partial->column(column);
+    const CType *elements = values.data()->GetValues<CType>(1);
     for (int64_t row = 0; row < values.length(); ++row) {
       // A call that saw no rows left a NULL behind, and a NULL is not a
       // value: it moves neither the running total nor the flag.
@@ -230,7 +231,7 @@ combineColumn(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int column
         continue;
 
       int64_t group = rows[row];
-      CType value = values.Value(row);
+      CType value = elements[row];
       if (!seen[group]) {
         running[group] = value;
         seen[group] = 1;
@@ -258,21 +259,24 @@ combineColumnOf(ArrayRef<std::shared_ptr<arrow::RecordBatch>> partials, int colu
                 const Groups &groups) {
   switch (field.type()->id()) {
   case arrow::Type::INT8:
-    return combineColumn<arrow::Int8Type>(partials, column, combining, field, groups);
+    return combineColumn<int8_t>(partials, column, combining, field, groups);
   case arrow::Type::INT16:
-    return combineColumn<arrow::Int16Type>(partials, column, combining, field, groups);
+    return combineColumn<int16_t>(partials, column, combining, field, groups);
   case arrow::Type::INT32:
-    return combineColumn<arrow::Int32Type>(partials, column, combining, field, groups);
-  case arrow::Type::INT64:
-    return combineColumn<arrow::Int64Type>(partials, column, combining, field, groups);
-  case arrow::Type::FLOAT:
-    return combineColumn<arrow::FloatType>(partials, column, combining, field, groups);
-  case arrow::Type::DOUBLE:
-    return combineColumn<arrow::DoubleType>(partials, column, combining, field, groups);
   case arrow::Type::DATE32:
-    return combineColumn<arrow::Date32Type>(partials, column, combining, field, groups);
+    return combineColumn<int32_t>(partials, column, combining, field, groups);
+  case arrow::Type::INT64:
   case arrow::Type::TIMESTAMP:
-    return combineColumn<arrow::TimestampType>(partials, column, combining, field, groups);
+  case arrow::Type::DECIMAL64:
+    return combineColumn<int64_t>(partials, column, combining, field, groups);
+  // Arrow's 128-bit decimal is its low word first, as an __int128 is on
+  // every machine Meld targets.
+  case arrow::Type::DECIMAL128:
+    return combineColumn<__int128>(partials, column, combining, field, groups);
+  case arrow::Type::FLOAT:
+    return combineColumn<float>(partials, column, combining, field, groups);
+  case arrow::Type::DOUBLE:
+    return combineColumn<double>(partials, column, combining, field, groups);
   default:
     return arrow::Status::NotImplemented("no combining for ", field.type()->ToString());
   }

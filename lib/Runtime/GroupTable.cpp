@@ -160,8 +160,10 @@ MELD_RT void fillSlot(const MeldGroupTable &table, int64_t slot, const uint64_t 
     if (column.validity != nullptr)
       meldSetBitTo(column.validity, slot, !nullAt(nulls, key));
   }
-  for (int32_t column = table.keyCount; column < table.columnCount; ++column)
-    meldWriteWord(table.columns[column], slot, measures[column - table.keyCount]);
+  for (int32_t column = table.keyCount; column < table.columnCount; ++column) {
+    meldWriteWords(table.columns[column], slot, measures);
+    measures += meldWordsOf(table.columns[column]);
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -232,7 +234,7 @@ int64_t compactGroupTable(const MeldGroupTable &table) {
     if (slot != written)
       for (int32_t index = 0; index < table.columnCount; ++index) {
         const MeldColumn &column = table.columns[index];
-        meldWriteWord(column, written, meldWordAt(column, slot));
+        meldCopyValue(column, written, slot);
         if (column.validity != nullptr)
           meldSetBitTo(column.validity, written, meldBitAt(column.validity, slot));
       }

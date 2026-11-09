@@ -54,11 +54,23 @@ public:
 
     // Where every measure of a new group starts. It is the same at every
     // row, so it is written once here and read at every claim.
-    auto identities = site_.measureIdentities();
-    identities_ = site_.wordBuffer(identities.size());
-    site_.packWords(identities_, llvm::map_to_vector(identities, [](Value identity) {
-                      return FieldValue{identity, Value()};
-                    }));
+    // A 128-bit identity goes over as two words, low first.
+    SmallVector<FieldValue> words;
+    Type i64 = builder.getI64Type();
+    Location loc = site_.loc();
+    for (Value identity : site_.measureIdentities()) {
+      auto intType = dyn_cast<IntegerType>(identity.getType());
+      if (!intType || intType.getWidth() <= 64) {
+        words.push_back(FieldValue{identity, Value()});
+        continue;
+      }
+      Value high = builder.create<arith::ShRUIOp>(
+          loc, identity, site_.constantOf(builder.getIntegerAttr(intType, 64)));
+      words.push_back(FieldValue{builder.create<arith::TruncIOp>(loc, i64, identity), Value()});
+      words.push_back(FieldValue{builder.create<arith::TruncIOp>(loc, i64, high), Value()});
+    }
+    identities_ = site_.wordBuffer(words.size());
+    site_.packWords(identities_, words);
 
     Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
     find_ = site_.runtimeFunction("meld_group_slot", builder.getI64Type(),
