@@ -167,9 +167,12 @@ func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulato
         // running total as it was, which is what a NULL is to do to it.
         Value folded = builder_.create<arith::SelectOp>(loc_, counts, contribution,
                                                         aggregates_.identityOf(accumulator));
-        builder_.create<LLVM::AtomicRMWOp>(loc_, operation,
-                                           columns_.payloadPointer(table, column, payload, slot),
-                                           folded, LLVM::AtomicOrdering::monotonic);
+        Value at = columns_.payloadPointer(table, column, payload, slot);
+        if (payload.getIntOrFloatBitWidth() > 64)
+          addInTwoWords(at, folded);
+        else
+          builder_.create<LLVM::AtomicRMWOp>(loc_, operation, at, folded,
+                                             LLVM::AtomicOrdering::monotonic);
 
         // Whether the group has an answer is the measure's own validity bit,
         // and a bit is only ever set into: a row that gives it one says so, a
@@ -179,4 +182,29 @@ func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulato
 
         builder_.create<func::ReturnOp>(loc_);
       });
+}
+
+// No card Meld targets has a 128-bit atomic add, so the low words are
+// added with one and the high words with another, carrying in the one the
+// low add carried out. Each lane's carry is exact for its own add, so the
+// carries add up to the whole sum's. Nothing reads a total until the
+// launch is over, so no one sees it between a lane's two adds.
+void GroupEmitter::addInTwoWords(Value at, Value value) {
+  Type i64 = builder_.getI64Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value low = builder_.create<arith::TruncIOp>(loc_, i64, value);
+  Value high = builder_.create<arith::TruncIOp>(
+      loc_, i64,
+      builder_.create<arith::ShRUIOp>(
+          loc_, value, context_.constantOf(builder_.getIntegerAttr(value.getType(), 64))));
+
+  Value before = builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, at, low,
+                                                    LLVM::AtomicOrdering::monotonic);
+  Value after = builder_.create<arith::AddIOp>(loc_, before, low);
+  Value carried = builder_.create<arith::ExtUIOp>(
+      loc_, i64, builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ult, after, before));
+  Value highAt = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, at, ArrayRef<LLVM::GEPArg>{1});
+  builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, highAt,
+                                     builder_.create<arith::AddIOp>(loc_, high, carried),
+                                     LLVM::AtomicOrdering::monotonic);
 }

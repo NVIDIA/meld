@@ -142,7 +142,9 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
         return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
                                      << "' answering in fewer than 32 bits";
 
-      if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() > 64)
+      // A sum is the one that splits into an atomic a word.
+      if (grouped() && context_.onGpu() && accumulator.payload.getIntOrFloatBitWidth() > 64 &&
+          fold->atomicFold(accumulator.payload) != LLVM::AtomicBinOp::add)
         return measureOp.emitError() << "no lowering on a GPU for a grouped '" << name
                                      << "' answering in more than 64 bits";
 

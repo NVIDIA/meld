@@ -88,6 +88,10 @@ private:
                            FieldValue value);
   func::FuncOp foldGroupAtomicallyFunc(const Accumulator &accumulator, bool nullable);
 
+  /// Adds the 128-bit `value` into the one at `at`, which every lane may be
+  /// adding into at once.
+  void addInTwoWords(Value at, Value value);
+
   EmitContext &context_;
   ColumnAccess &columns_;
   RowExpressionEmitter &expressions_;
