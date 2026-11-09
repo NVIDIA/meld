@@ -207,6 +207,91 @@ static LogicalResult checkDictStringCall(CallOp callOp, StringRef name) {
                             << "' over dictionary codes: only equality within one domain";
 }
 
+//===----------------------------------------------------------------------===//
+// Decimals
+//===----------------------------------------------------------------------===//
+
+static DecimalType decimalOf(Type type) { return dyn_cast<DecimalType>(valueTypeOf(type)); }
+
+Value RowExpressionEmitter::rescale(Value value, unsigned fromScale, unsigned toScale,
+                                    unsigned width) {
+  auto type = builder_.getIntegerType(width);
+  if (value.getType() != type)
+    value = builder_.create<arith::ExtSIOp>(loc_, type, value);
+  if (toScale == fromScale)
+    return value;
+  APInt factor(width, 1);
+  for (unsigned digit = fromScale; digit < toScale; ++digit)
+    factor *= 10;
+  return builder_.create<arith::MulIOp>(loc_, value,
+                                        context_.constantOf(builder_.getIntegerAttr(type, factor)));
+}
+
+// The plan types a result wide enough for every value its operands can
+// hold, as Substrait and DuckDB both do, so nothing here checks for an
+// overflow the result type already rules out.
+LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
+  auto types = llvm::map_to_vector(call.op.getArguments(),
+                                   [](Value argument) { return decimalOf(argument.getType()); });
+  if (llvm::none_of(types, [](DecimalType type) { return bool(type); }))
+    return success();
+  if (!llvm::all_of(types, [](DecimalType type) { return bool(type); }))
+    return call.emitError() << "'" << call.name
+                            << "' of a decimal and something else: the plan casts one of them";
+
+  StringRef name = call.name;
+  SmallVector<unsigned> scales;
+  unsigned width;
+  if (name == "add" || name == "subtract" || name == "multiply") {
+    DecimalType result = decimalOf(call.op.getResult().getType());
+    if (!result)
+      return call.emitError() << "'" << name << "' of decimals answering other than a decimal";
+    width = result.getStorageWidth();
+
+    // A product's scale is the sum of its operands', so it is the first
+    // operand that is rescaled to leave the product at the result's.
+    unsigned scale = result.getScale();
+    if (name == "multiply") {
+      if (types.size() != 2)
+        return wrongArity(call, 2);
+      unsigned productScale = types[0].getScale() + types[1].getScale();
+      if (productScale > scale)
+        return call.emitError() << "'multiply' of decimals to a scale of " << scale
+                                << " drops digits of the product's scale of " << productScale;
+      scales = {scale - types[1].getScale(), types[1].getScale()};
+    } else {
+      for (DecimalType type : types) {
+        if (type.getScale() > scale)
+          return call.emitError() << "'" << name << "' of a decimal of scale " << type.getScale()
+                                  << " to a scale of " << scale << " drops digits";
+        scales.push_back(scale);
+      }
+    }
+  } else if (name == "equal" || name == "not_equal" || name == "lt" || name == "lte" ||
+             name == "gt" || name == "gte" || name == "between") {
+    // Compared at the finest of their scales, in as many bits as the
+    // widest of their whole parts takes at that scale.
+    unsigned scale = 0, whole = 0;
+    for (DecimalType type : types) {
+      scale = std::max(scale, type.getScale());
+      whole = std::max(whole, type.getPrecision() - type.getScale());
+    }
+    if (whole + scale > DecimalType::maxPrecision)
+      return call.emitError() << "'" << name << "' of decimals needs " << whole + scale
+                              << " digits to compare them, more than 128 bits hold";
+    width = whole + scale > DecimalType::maxPrecisionIn64Bits ? 128 : 64;
+    scales.assign(types.size(), scale);
+  } else {
+    return call.emitError() << "no lowering for '" << name << "' over decimals";
+  }
+
+  for (auto [operand, type, scale] : llvm::zip_equal(call.operands, types, scales))
+    operand = rescale(operand, type.getScale(), scale, width);
+  for (auto [argument, operand] : llvm::zip_equal(call.arguments, call.operands))
+    argument.payload = operand;
+  return success();
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
   auto functionOp = context_.planSymbols().lookup<FunctionOp>(callOp.getCallee());
   if (!functionOp)
@@ -228,7 +313,7 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
             !operands.empty() && isa<FloatType>(operands.front().getType())};
 
   StringRef name = call.name;
-  if (failed(checkDictStringCall(callOp, name)))
+  if (failed(checkDictStringCall(callOp, name)) || failed(alignDecimalOperands(call)))
     return failure();
 
   if (name == "add" || name == "subtract" || name == "multiply" || name == "divide")

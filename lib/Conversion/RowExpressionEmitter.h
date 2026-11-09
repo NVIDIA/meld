@@ -95,6 +95,15 @@ private:
 
   FailureOr<FieldValue> emitCall(CallOp callOp);
 
+  /// Brings the decimal operands of `call` to the one scale and width the
+  /// call computes in, after which they are integers like any other. A
+  /// call of no decimals is left as it is.
+  LogicalResult alignDecimalOperands(Call &call);
+
+  /// `value`, an unscaled decimal of scale `fromScale`, as one of scale
+  /// `toScale` held in `width` bits.
+  Value rescale(Value value, unsigned fromScale, unsigned toScale, unsigned width);
+
   /// `value` with the NULL flag a strict function gives its result.
   FieldValue withStrictNullFlag(const Call &call, Value value);
 

@@ -1,0 +1,80 @@
+// RUN: meld-opt %s --meld-to-execution-unit --split-input-file --verify-diagnostics
+
+// A decimal meets another decimal only. Which way a decimal and a float
+// meet is a choice the plan makes with a cast.
+meld.plan version "0.99.0" {
+  meld.extension_urn @comparison "urn:comparison"
+  meld.function @lt in @comparison "lt:any_any"
+
+  meld.root names ["x", "y"] {
+    %t = meld.named_table ["t"] columns ["x", "y"] : !meld.relation<!meld.decimal<15, 2>, f64>
+    %f = meld.filter %t {
+    ^bb0(%x: !meld.decimal<15, 2>, %y: f64):
+      // expected-error @+1 {{'lt' of a decimal and something else: the plan casts one of them}}
+      %less = meld.call @lt(%x, %y) : (!meld.decimal<15, 2>, f64) -> i1
+      meld.yield %less : i1
+    }
+    meld.yield %f : !meld.relation<!meld.decimal<15, 2>, f64>
+  }
+}
+
+// -----
+
+// A product of scales 2 and 2 has four digits after the point, and a
+// result of scale 2 would have to round two of them away.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @multiply in @arithmetic "multiply:dec_dec"
+
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<!meld.decimal<15, 2>>
+    %p = meld.project %t {
+    ^bb0(%x: !meld.decimal<15, 2>):
+      // expected-error @+1 {{'multiply' of decimals to a scale of 2 drops digits of the product's scale of 4}}
+      %square = meld.call @multiply(%x, %x)
+          : (!meld.decimal<15, 2>, !meld.decimal<15, 2>) -> !meld.decimal<30, 2>
+      meld.yield %square : !meld.decimal<30, 2>
+    } : !meld.relation<!meld.decimal<30, 2>>
+    meld.yield %p : !meld.relation<!meld.decimal<30, 2>>
+  }
+}
+
+// -----
+
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @add in @arithmetic "add:dec_dec"
+
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<!meld.decimal<15, 2>>
+    %p = meld.project %t {
+    ^bb0(%x: !meld.decimal<15, 2>):
+      // expected-error @+1 {{'add' of a decimal of scale 2 to a scale of 1 drops digits}}
+      %twice = meld.call @add(%x, %x)
+          : (!meld.decimal<15, 2>, !meld.decimal<15, 2>) -> !meld.decimal<16, 1>
+      meld.yield %twice : !meld.decimal<16, 1>
+    } : !meld.relation<!meld.decimal<16, 1>>
+    meld.yield %p : !meld.relation<!meld.decimal<16, 1>>
+  }
+}
+
+// -----
+
+// A quotient of decimals has as many digits as the plan asks for, and
+// rounding them is not yet lowered. DuckDB divides decimals as doubles.
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @divide in @arithmetic "divide:dec_dec"
+
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<!meld.decimal<15, 2>>
+    %p = meld.project %t {
+    ^bb0(%x: !meld.decimal<15, 2>):
+      // expected-error @+1 {{no lowering for 'divide' over decimals}}
+      %one = meld.call @divide(%x, %x)
+          : (!meld.decimal<15, 2>, !meld.decimal<15, 2>) -> !meld.decimal<15, 2>
+      meld.yield %one : !meld.decimal<15, 2>
+    } : !meld.relation<!meld.decimal<15, 2>>
+    meld.yield %p : !meld.relation<!meld.decimal<15, 2>>
+  }
+}
