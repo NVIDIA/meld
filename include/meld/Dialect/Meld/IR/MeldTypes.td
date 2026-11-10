@@ -145,15 +145,16 @@ def Meld_DictStringType : Meld_Type<"DictString", "dict_string"> {
 def Meld_StringType : Meld_Type<"String", "string"> {
   let summary = "a string constant, of a domain not yet decided";
   let description = [{
-    The only string the dialect has: the text, and nothing else. A query's
+    A string as a query writes one: the text, and nothing else. A query's
     `'A'` says nothing about which strings it is one of, so there is
     nothing more to hold.
 
     What gives it a domain is the call comparing it against a
-    `!meld.dict_string`, which is the one place it may be used; a lowering
-    reads the domain off that call and the dictionary bound to it gives
-    the code. A column holds codes and never this, so `!meld.string` is
-    not a field type.
+    `!meld.dict_string`; a lowering reads the domain off that call and the
+    dictionary bound to it gives the code. Compared against a
+    `!meld.varchar` instead, it is its bytes. Those are the places it may
+    be used. A column holds codes or bytes and never this, so
+    `!meld.string` is not a field type.
 
     ```mlir
     !meld.string

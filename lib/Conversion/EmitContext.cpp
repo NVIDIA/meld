@@ -111,13 +111,30 @@ Value EmitContext::getLiteral(Operation *literalOp, TypedAttr value) {
   OpBuilder::InsertionGuard guard(builder_);
   builder_.setInsertionPointToStart(literalsEntry_);
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
-  Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, builder_.getI8Type(), literalsPointer_,
-                                          ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(slot.offset)},
-                                          LLVM::GEPNoWrapFlags::inbounds);
-  loaded = builder_.create<LLVM::LoadOp>(loc_, value.getType(), at,
-                                         /*alignment=*/static_cast<unsigned>(slot.bytes),
+  Type i8 = builder_.getI8Type();
+  auto load = [&](Type type, int64_t offset, int64_t alignment) -> Value {
+    Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, i8, literalsPointer_,
+                                            ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(offset)},
+                                            LLVM::GEPNoWrapFlags::inbounds);
+    return builder_.create<LLVM::LoadOp>(loc_, type, at,
+                                         /*alignment=*/static_cast<unsigned>(alignment),
                                          /*isVolatile=*/false, /*isNonTemporal=*/false,
                                          /*isInvariant=*/true);
+  };
+
+  // A string is where its bytes are in the buffer and how many there are.
+  if (isa<StringType>(value.getType())) {
+    Type i32 = builder_.getI32Type();
+    Value offset = load(i32, slot.offset, 4);
+    Value length = load(i32, slot.offset + 4, 4);
+    Value bytes = builder_.create<LLVM::GEPOp>(
+        loc_, pointer, i8, literalsPointer_,
+        ValueRange{builder_.create<arith::ExtUIOp>(loc_, builder_.getI64Type(), offset)});
+    loaded = stringView(bytes, length);
+    return loaded;
+  }
+
+  loaded = load(value.getType(), slot.offset, slot.bytes);
   return loaded;
 }
 

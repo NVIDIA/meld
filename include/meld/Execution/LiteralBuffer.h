@@ -23,6 +23,8 @@
 #ifndef MELD_EXECUTION_LITERALBUFFER_H
 #define MELD_EXECUTION_LITERALBUFFER_H
 
+#include "meld/Dialect/Meld/IR/MeldTypes.h"
+
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Types.h"
@@ -50,8 +52,14 @@ struct LiteralSlot {
 /// long. A value is as wide as it is and sits at a multiple of its own
 /// width, so that a load of it is aligned; the gap that leaves is padding
 /// nothing reads. A boolean takes a byte, there being no narrower load.
+///
+/// A string takes eight: the 32-bit offset of its bytes from the start of
+/// the buffer and their 32-bit count. The bytes follow every slot, so that
+/// where a slot sits does not depend on how long any string is.
 inline LiteralSlot literalSlotAfter(Type payloadType, int64_t filled) {
-  int64_t bytes = std::max<int64_t>(payloadType.getIntOrFloatBitWidth() / 8, 1);
+  int64_t bytes = isa<StringType>(payloadType)
+                      ? 8
+                      : std::max<int64_t>(payloadType.getIntOrFloatBitWidth() / 8, 1);
   return {(filled + bytes - 1) / bytes * bytes, bytes};
 }
 

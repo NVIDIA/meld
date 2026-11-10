@@ -484,6 +484,17 @@ FailureOr<FieldValue> RowExpressionEmitter::emitIfThen(IfThenOp ifThenOp) {
 // Operations and regions
 //===----------------------------------------------------------------------===//
 
+/// Whether a call `value` is an argument of has a `!meld.varchar` among its
+/// arguments.
+static bool comparedWithVarchar(Value value) {
+  return llvm::any_of(value.getUsers(), [](Operation *user) {
+    auto callOp = dyn_cast<CallOp>(user);
+    return callOp && llvm::any_of(callOp.getArguments(), [](Value argument) {
+             return isa<VarcharType>(valueTypeOf(argument.getType()));
+           });
+  });
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
   if (auto literalOp = dyn_cast<LiteralOp>(op)) {
     auto value = cast<TypedAttr>(literalOp.getValue());
@@ -499,6 +510,10 @@ FailureOr<FieldValue> RowExpressionEmitter::emitOp(Operation *op) {
     // against it finds nothing.
     if (auto text = dyn_cast<StringConstantAttr>(value)) {
       StringRef domain = domainOfStringConstant(literalOp.getResult());
+      // One compared against strings held as they are is a view of its
+      // own bytes, which the literal buffer carries.
+      if (domain.empty() && comparedWithVarchar(literalOp.getResult()))
+        return FieldValue{context_.getLiteral(literalOp, value), Value()};
       if (domain.empty())
         return literalOp.emitError()
                << "a string compared against nothing stored as codes, so it is of no domain";
