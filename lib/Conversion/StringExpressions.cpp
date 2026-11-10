@@ -64,14 +64,77 @@ Value RowExpressionEmitter::equalStrings(Value lhs, Value rhs) {
   return builder_.create<func::CallOp>(loc_, equalStringsFunc(), ValueRange{lhs, rhs}).getResult(0);
 }
 
+Value RowExpressionEmitter::matchStrings(StringRef runtimeName, Value text, Value pattern) {
+  return builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne,
+                                        callStringRuntime(runtimeName, text, pattern),
+                                        context_.zeroOf(builder_.getI32Type()));
+}
+
+// Resulting function signature, and the same of @meld_ends_with:
+//   @meld_starts_with(%arg0: !llvm.struct<(ptr, i32)>, %arg1: !llvm.struct<(ptr, i32)>) -> i1
+func::FuncOp RowExpressionEmitter::endsAsFunc(bool atStart) {
+  Type i1 = builder_.getI1Type();
+  Type i8 = builder_.getI8Type();
+  Type view = context_.stringViewType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  return context_.emitOrLookupFunc(
+      atStart ? "meld_starts_with" : "meld_ends_with", builder_.getFunctionType({view, view}, {i1}),
+      [&](Block *entry) {
+        Value text = entry->getArgument(0), end = entry->getArgument(1);
+        auto [textBytes, textLength] = context_.bytesAndLength(text);
+        Value endLength = context_.bytesAndLength(end).second;
+        Value longEnough =
+            builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge, textLength, endLength);
+        auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, longEnough,
+                                               /*withElseRegion=*/true);
+        {
+          OpBuilder::InsertionGuard guard(builder_);
+          builder_.setInsertionPointToStart(ifOp.thenBlock());
+          Value first = textBytes;
+          if (!atStart) {
+            Value skipped = builder_.create<arith::SubIOp>(loc_, textLength, endLength);
+            first = builder_.create<LLVM::GEPOp>(
+                loc_, pointer, i8, textBytes,
+                ValueRange{builder_.create<arith::ExtSIOp>(loc_, builder_.getI64Type(), skipped)});
+          }
+          // As long as `end` by construction, so only the bytes are compared.
+          Value compared = compareStrings(context_.stringView(first, endLength), end);
+          builder_.create<scf::YieldOp>(loc_, ValueRange{builder_.create<arith::CmpIOp>(
+                                                  loc_, arith::CmpIPredicate::eq, compared,
+                                                  context_.zeroOf(builder_.getI32Type()))});
+          builder_.setInsertionPointToStart(ifOp.elseBlock());
+          builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
+        }
+        builder_.create<func::ReturnOp>(loc_, ifOp.getResult(0));
+      });
+}
+
+Value RowExpressionEmitter::endsAs(Value text, Value end, bool atStart) {
+  return builder_.create<func::CallOp>(loc_, endsAsFunc(atStart), ValueRange{text, end})
+      .getResult(0);
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitStringCall(const Call &call) {
   StringRef name = call.name;
   bool ordering = name == "lt" || name == "lte" || name == "gt" || name == "gte";
-  if (name != "equal" && name != "not_equal" && !ordering && name != "between")
+  bool matching =
+      name == "like" || name == "starts_with" || name == "ends_with" || name == "contains";
+  if (name != "equal" && name != "not_equal" && !ordering && name != "between" && !matching)
     return call.emitError() << "no lowering for '" << name << "' over strings";
   Type view = context_.stringViewType();
   if (!llvm::all_of(call.operands, [&](Value operand) { return operand.getType() == view; }))
     return call.emitError() << "'" << name << "' of a string and something else";
+
+  if (matching) {
+    if (call.operands.size() != 2)
+      return wrongArity(call, 2);
+    Value text = call.operands[0], pattern = call.operands[1];
+    if (name == "like")
+      return withStrictNullFlag(call, matchStrings("meld_like", text, pattern));
+    if (name == "contains")
+      return withStrictNullFlag(call, matchStrings("meld_contains", text, pattern));
+    return withStrictNullFlag(call, endsAs(text, pattern, /*atStart=*/name == "starts_with"));
+  }
 
   if (name == "between") {
     if (call.operands.size() != 3)

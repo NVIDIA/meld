@@ -2,7 +2,8 @@
 //
 // Strings on the GPU: their offsets and bytes copied to the card and
 // compared there, a fragment's offsets starting at its first row, and
-// string literals read out of the buffer the card is handed.
+// string literals read out of the buffer the card is handed, and matched
+// by the runtime's device half.
 //
 // RUN: meld-run %S/varchar-filter.mlir --target gpu \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-shipmodes.csv | FileCheck %s --check-prefix=FILTER
@@ -10,6 +11,8 @@
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-shipmodes.csv | FileCheck %s --check-prefix=FILTER
 // RUN: meld-run %S/varchar-literal.mlir --target gpu --chunk-rows 3 \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-shipmodes.csv | FileCheck %s --check-prefix=LITERAL
+// RUN: meld-run %S/varchar-like.mlir --target gpu --chunk-rows 3 \
+// RUN:   --table tpch.orders=%S/Inputs/orders-comments.csv | FileCheck %s --check-prefix=LIKE
 
 // FILTER: ----
 // FILTER: keys:
@@ -22,3 +25,16 @@
 // LITERAL: 11
 // LITERAL: in_range:
 // LITERAL: 10
+
+// LIKE: special_requests:
+// LIKE: 1027
+// LIKE: promo:
+// LIKE: 40
+// LIKE: brass:
+// LIKE: 520
+// LIKE: green:
+// LIKE: 64
+// LIKE: one_between:
+// LIKE: 128
+// LIKE: any_between:
+// LIKE: 384

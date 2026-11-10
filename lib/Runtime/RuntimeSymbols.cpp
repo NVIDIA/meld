@@ -27,6 +27,8 @@ std::vector<RuntimeSymbol> &registry() {
       {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
       {"meld_join_rows", reinterpret_cast<void *>(&meld_join_rows)},
       {"meld_compare_strings", reinterpret_cast<void *>(&meld_compare_strings)},
+      {"meld_like", reinterpret_cast<void *>(&meld_like)},
+      {"meld_contains", reinterpret_cast<void *>(&meld_contains)},
   };
   return *symbols;
 }

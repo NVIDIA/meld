@@ -141,6 +141,16 @@ private:
   Value equalStrings(Value lhs, Value rhs);
   func::FuncOp equalStringsFunc();
 
+  /// Whether `text` matches `pattern` as the runtime's `runtimeName` has
+  /// it, which is one of Runtime/Strings.h.
+  Value matchStrings(StringRef runtimeName, Value text, Value pattern);
+
+  /// Whether `text` starts with `end`, or ends with it, through a function
+  /// of the unit's own that LLVM may inline, so that a text shorter than
+  /// `end` costs no call into the runtime.
+  Value endsAs(Value text, Value end, bool atStart);
+  func::FuncOp endsAsFunc(bool atStart);
+
   FailureOr<FieldValue> emitCast(CastOp castOp);
   FailureOr<FieldValue> emitIfThen(IfThenOp ifThenOp);
 

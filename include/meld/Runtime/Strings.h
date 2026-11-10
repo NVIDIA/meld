@@ -29,6 +29,23 @@ extern "C" {
 MELD_RT int32_t meld_compare_strings(const uint8_t *lhs, int32_t lhsLength, const uint8_t *rhs,
                                      int32_t rhsLength);
 
+/// Whether the `length` bytes at `text` match the `patternLength` bytes at
+/// `pattern` as SQL's LIKE matches them: `%` standing for any run of bytes,
+/// `_` for any one byte, and every other byte for itself. There is no
+/// escape, as there is none in DuckDB unless a query asks for one.
+///
+/// One byte and not one character, as DuckDB matches, so `_` matches one
+/// byte of a character UTF-8 writes in several. The pattern is an argument
+/// rather than compiled in, so that queries differing only in it share
+/// their code.
+MELD_RT int32_t meld_like(const uint8_t *text, int32_t length, const uint8_t *pattern,
+                          int32_t patternLength);
+
+/// Whether the `length` bytes at `text` hold the `neededLength` bytes at
+/// `needed` somewhere among them.
+MELD_RT int32_t meld_contains(const uint8_t *text, int32_t length, const uint8_t *needed,
+                              int32_t neededLength);
+
 } // extern "C"
 
 #endif // MELD_RUNTIME_STRINGS_H
