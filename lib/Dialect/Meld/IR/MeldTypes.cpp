@@ -45,7 +45,7 @@ bool mlir::meld::isScalarType(Type type) {
   }
   if (isa<Float32Type, Float64Type>(type))
     return true;
-  return isa<DateType, TimestampType, DecimalType, DictStringType>(type);
+  return isa<DateType, TimestampType, DecimalType, VarcharType, DictStringType>(type);
 }
 
 bool mlir::meld::isFieldType(Type type) {

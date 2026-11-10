@@ -21,6 +21,14 @@ module @decimals attributes {meld.probe = [
   !meld.nullable<!meld.decimal<18, 4>>
 ]} {}
 
+// CHECK-LABEL: strings
+module @strings attributes {meld.probe = [
+  // CHECK-SAME: !meld.varchar, !meld.nullable<!meld.varchar>
+  !meld.varchar, !meld.nullable<!meld.varchar>,
+  // CHECK-SAME: !meld.relation<!meld.varchar, i64>
+  !meld.relation<!meld.varchar, i64>
+]} {}
+
 // CHECK-LABEL: dictionaries
 module @dictionaries attributes {meld.probe = [
   // CHECK-SAME: !meld.dict_string<"country">, !meld.dict_string<"product">

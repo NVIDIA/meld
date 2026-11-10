@@ -98,8 +98,26 @@ def Meld_DecimalType : Meld_Type<"Decimal", "decimal"> {
 }
 
 //===----------------------------------------------------------------------===//
-// Dictionary-encoded strings
+// Strings
 //===----------------------------------------------------------------------===//
+
+def Meld_VarcharType : Meld_Type<"Varchar", "varchar"> {
+  let summary = "a string of UTF-8 bytes, held as they are";
+  let description = [{
+    Substrait's `string`, and DuckDB's VARCHAR: a string of any length,
+    stored as Arrow and cuDF store one. A column of them is its rows' bytes
+    one after another, the 32-bit offset each row's bytes start at with one
+    more after the last row's end, and the validity bitmap.
+
+    A row's value is where its bytes are and how many there are, so that a
+    substring is a narrower view of the same bytes and nothing is copied
+    to read one.
+
+    ```mlir
+    !meld.varchar
+    ```
+  }];
+}
 
 def Meld_DictStringType : Meld_Type<"DictString", "dict_string"> {
   let summary = "a string stored as its code in a named dictionary";
