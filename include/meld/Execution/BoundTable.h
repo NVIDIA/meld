@@ -74,14 +74,16 @@ struct ColumnChunk {
   /// Arrow's offset is. Zero for an encoded chunk, which starts a chunk of
   /// its scheme.
   int64_t offset = 0;
-  /// Absent for an encoded chunk.
+  /// Absent for an encoded chunk. A string column's offsets, of which there
+  /// is one more than there are rows.
   DataBuffer values;
   /// Absent when no row is NULL.
   DataBuffer validity;
   /// Negative where unknown. A device chunk with validity bound to a run
   /// has to say; an answer a run leaves on the GPU does not.
   int64_t nullCount = -1;
-  /// An encoded chunk's channels, and nothing for a plain one.
+  /// An encoded chunk's channels; a string chunk's bytes, as one channel
+  /// read through its offsets; and nothing for any other.
   std::vector<EncodedChannel> channels;
 };
 

@@ -1,0 +1,10 @@
+l_orderkey,l_shipmode,l_receiptmode
+1,AIR,AIR
+2,MAIL,AIR
+3,AIR,MAIL
+4,RAIL,RAIL
+5,,TRUCK
+6,TRUCK,TRUCKS
+7,REG AIR,REG AIR
+8,é,e
+9,SHIP,SHIP 

@@ -333,6 +333,62 @@ func::FuncOp ColumnAccess::loadEncodedNullableFunc(codec::SchemeOp scheme) {
       });
 }
 
+//===----------------------------------------------------------------------===//
+// Strings
+//===----------------------------------------------------------------------===//
+
+FieldValue ColumnAccess::loadStringField(Value table, int64_t column, int64_t bytesBuffer,
+                                         Type fieldType, Value row) {
+  bool nullable = isa<NullableType>(fieldType);
+  auto callOp = builder_.create<func::CallOp>(
+      loc_, loadStringFunc(nullable),
+      ValueRange{table, context_.constantIndex(column), context_.constantIndex(bytesBuffer), row});
+  return FieldValue{callOp.getResult(0), nullable ? callOp.getResult(1) : Value()};
+}
+
+// Resulting function signature, the flag only for a column admitting NULL:
+//   @meld_load_string(%arg0: !llvm.ptr, %arg1: index, %arg2: index, %arg3: index)
+//       -> (!llvm.struct<(ptr, i32)>, i1)
+func::FuncOp ColumnAccess::loadStringFunc(bool nullable) {
+  std::string name = nullable ? "meld_load_string_nullable" : "meld_load_string";
+
+  Type i32 = builder_.getI32Type();
+  Type i8 = builder_.getI8Type();
+  Type indexType = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  SmallVector<Type> results{context_.stringViewType()};
+  if (nullable)
+    results.push_back(builder_.getI1Type());
+  return context_.emitOrLookupFunc(
+      name, builder_.getFunctionType({pointer, indexType, indexType, indexType}, results),
+      [&](Block *entry) {
+        Value table = entry->getArgument(0);
+        Value column = entry->getArgument(1);
+        Value bytesBuffer = entry->getArgument(2);
+        Value row = entry->getArgument(3);
+
+        // Row `row` runs from its offset to the next one's.
+        Value offsets = valuesPointer(table, column);
+        auto offsetAt = [&](Value at) -> Value {
+          Value element = builder_.create<LLVM::GEPOp>(loc_, pointer, i32, offsets,
+                                                       ValueRange{context_.asOffset(at)});
+          return builder_.create<LLVM::LoadOp>(loc_, i32, element);
+        };
+        Value start = offsetAt(row);
+        Value end = offsetAt(builder_.create<arith::AddIOp>(loc_, row, context_.constantIndex(1)));
+
+        Value bytes = loadBufferPointer(table, bytesBuffer);
+        Value first = builder_.create<LLVM::GEPOp>(
+            loc_, pointer, i8, bytes,
+            ValueRange{builder_.create<arith::ExtSIOp>(loc_, builder_.getI64Type(), start)});
+        SmallVector<Value> answer{
+            context_.stringView(first, builder_.create<arith::SubIOp>(loc_, end, start))};
+        if (nullable)
+          answer.push_back(isNullAt(table, column, row));
+        builder_.create<func::ReturnOp>(loc_, answer);
+      });
+}
+
 void ColumnAccess::storeField(Value table, int64_t column, Type fieldType, Value row,
                               FieldValue value) {
   SmallVector<Value> arguments{table, context_.constantIndex(column), row, value.payload};

@@ -9,6 +9,7 @@ add_mlir_library(MLIRMeldConversion
   MeldToExecutionUnit.cpp
   RowExpressionEmitter.cpp
   RowKeys.cpp
+  StringExpressions.cpp
 
   LINK_LIBS PUBLIC
   MLIRMeldDialect

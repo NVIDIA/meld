@@ -7,6 +7,7 @@ add_mlir_library(MeldRuntime
   GroupTable.cpp
   JoinTable.cpp
   RuntimeSymbols.cpp
+  Strings.cpp
   )
 
 if(MELD_ENABLE_DEVICE_RUNTIME)
@@ -27,7 +28,7 @@ if(MELD_ENABLE_DEVICE_RUNTIME)
     ${MELD_SOURCE_DIR}/include/meld/Runtime/Status.h)
 
   set(device_literals)
-  foreach(device_source GroupTable JoinTable)
+  foreach(device_source GroupTable JoinTable Strings)
     set(device_ptx ${CMAKE_CURRENT_BINARY_DIR}/${device_source}.ptx)
     set(device_literal ${MELD_BINARY_DIR}/include/meld/Runtime/${device_source}Ptx.inc)
 

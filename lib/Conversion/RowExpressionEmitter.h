@@ -123,6 +123,24 @@ private:
   FailureOr<FieldValue> emitNot(const Call &call);
   FailureOr<FieldValue> emitAndOr(const Call &call);
 
+  /// A call over strings, from StringExpressions.cpp.
+  FailureOr<FieldValue> emitStringCall(const Call &call);
+
+  /// The `i32` the runtime's `name`, one of Runtime/Strings.h, answers for
+  /// two strings.
+  Value callStringRuntime(StringRef name, Value lhs, Value rhs);
+
+  /// Whether `lhs` sorts before, with or after `rhs`, as an `i32` below,
+  /// at or above zero, as `meld_compare_strings` orders them.
+  Value compareStrings(Value lhs, Value rhs);
+
+  /// Whether `lhs` and `rhs` hold the same bytes, looking at none of them
+  /// when their lengths differ. The lengths are compared in a function of
+  /// the unit's own, which LLVM may inline, so that strings of different
+  /// lengths do not cost a call into the runtime.
+  Value equalStrings(Value lhs, Value rhs);
+  func::FuncOp equalStringsFunc();
+
   FailureOr<FieldValue> emitCast(CastOp castOp);
   FailureOr<FieldValue> emitIfThen(IfThenOp ifThenOp);
 

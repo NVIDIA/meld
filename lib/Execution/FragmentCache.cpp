@@ -195,9 +195,28 @@ arrow::Result<FragmentColumn> plainAt(const BoundColumn &column, const ColumnChu
   return heldBy(entry);
 }
 
+/// `rows` bits of `chunk`'s validity from bit `row`, from a byte of their
+/// own: the cache's copy where a host bitmap does not start one there.
+arrow::Result<DataBuffer> validityAt(const ColumnChunk &chunk, int64_t row, int64_t rows,
+                                     DeviceAllocator *deviceMemory) {
+  if (row % 8 == 0 || !chunk.validity.present() || chunk.validity.onDevice())
+    return bitsFrom(chunk.validity, row, rows, deviceMemory);
+
+  ARROW_ASSIGN_OR_RAISE(
+      std::shared_ptr<FragmentColumn> entry,
+      resident->columns.lookupOrMake(keyOf(chunk, arrow::Type::NA, row, rows),
+                                     [&]() -> arrow::Result<CacheEntry<FragmentColumn>> {
+                                       auto copied = std::make_shared<FragmentColumn>();
+                                       ARROW_ASSIGN_OR_RAISE(copied->validity,
+                                                             copyOfBits(chunk.validity, row, rows));
+                                       return CacheEntry<FragmentColumn>{copied, bytesOf(*copied)};
+                                     }));
+  return heldBy(entry).validity;
+}
+
 /// The rows `rows` from `row` of `chunk`'s encoded column, which start a
 /// chunk of its scheme: its channels from that chunk on, and its validity
-/// from that row, which is the cache's copy where it does not start a byte.
+/// from that row.
 arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnChunk &chunk,
                                         int64_t row, int64_t rows, DeviceAllocator *deviceMemory) {
   int64_t chunkRows = column.encoding->chunkRows;
@@ -212,22 +231,20 @@ arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnC
       return arrow::Status::Invalid("an encoded column's channel ends before row ", row);
     sliced.channels.push_back(channel.buffer.from(from));
   }
+  ARROW_ASSIGN_OR_RAISE(sliced.validity, validityAt(chunk, row, rows, deviceMemory));
+  return sliced;
+}
 
-  if (row % 8 == 0 || !chunk.validity.present() || chunk.validity.onDevice()) {
-    ARROW_ASSIGN_OR_RAISE(sliced.validity, bitsFrom(chunk.validity, row, rows, deviceMemory));
-    return sliced;
-  }
-
-  ARROW_ASSIGN_OR_RAISE(
-      std::shared_ptr<FragmentColumn> entry,
-      resident->columns.lookupOrMake(keyOf(chunk, arrow::Type::NA, row, rows),
-                                     [&]() -> arrow::Result<CacheEntry<FragmentColumn>> {
-                                       auto copied = std::make_shared<FragmentColumn>();
-                                       ARROW_ASSIGN_OR_RAISE(copied->validity,
-                                                             copyOfBits(chunk.validity, row, rows));
-                                       return CacheEntry<FragmentColumn>{copied, bytesOf(*copied)};
-                                     }));
-  sliced.validity = heldBy(entry).validity;
+/// The rows `rows` from `row` of `chunk`'s string column: its offsets and
+/// validity from that row, and all of its bytes, which the offsets reach
+/// from the start.
+arrow::Result<FragmentColumn> stringsAt(const ColumnChunk &chunk, int64_t row, int64_t rows,
+                                        DeviceAllocator *deviceMemory) {
+  int64_t start = chunk.offset + row;
+  FragmentColumn sliced;
+  sliced.values = chunk.values.from(start * static_cast<int64_t>(sizeof(int32_t)));
+  sliced.channels.push_back(chunk.channels.front().buffer);
+  ARROW_ASSIGN_OR_RAISE(sliced.validity, validityAt(chunk, start, rows, deviceMemory));
   return sliced;
 }
 
@@ -275,7 +292,9 @@ arrow::Result<std::vector<Fragment>> HostFragmentCache::fragmentsOf(const BoundT
         int64_t row = start - chunkStart[index];
         ARROW_ASSIGN_OR_RAISE(FragmentColumn read,
                               column.encoded() ? encodedAt(column, chunk, row, rows, deviceMemory)
-                                               : plainAt(column, chunk, row, rows, deviceMemory));
+                              : column.field->type()->id() == arrow::Type::STRING
+                                  ? stringsAt(chunk, row, rows, deviceMemory)
+                                  : plainAt(column, chunk, row, rows, deviceMemory));
         fragment.columns.push_back(std::move(read));
       }
       fragments.push_back(std::move(fragment));

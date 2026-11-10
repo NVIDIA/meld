@@ -64,6 +64,11 @@ public:
   FieldValue loadEncodedField(Value table, int64_t column, int64_t firstBuffer,
                               codec::SchemeOp scheme, Type fieldType, Value row);
 
+  /// Reads string column `column`, whose bytes are pointer `bytesBuffer` of
+  /// `table`, as a view of those bytes.
+  FieldValue loadStringField(Value table, int64_t column, int64_t bytesBuffer, Type fieldType,
+                             Value row);
+
   /// Writes `value` into column `column` of `table` at `row`, named after the
   /// type the same way the loader is.
   void storeField(Value table, int64_t column, Type fieldType, Value row, FieldValue value);
@@ -88,6 +93,7 @@ private:
   func::FuncOp loadFieldFunc(Type fieldType);
   func::FuncOp loadEncodedFunc(codec::SchemeOp scheme);
   func::FuncOp loadEncodedNullableFunc(codec::SchemeOp scheme);
+  func::FuncOp loadStringFunc(bool nullable);
   func::FuncOp storeFieldFunc(Type fieldType);
 
   EmitContext &context_;

@@ -361,6 +361,10 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
             !operands.empty() && isa<FloatType>(operands.front().getType())};
 
   StringRef name = call.name;
+  if (llvm::any_of(callOp.getArguments(), [](Value argument) {
+        return isa<VarcharType>(valueTypeOf(argument.getType()));
+      }))
+    return emitStringCall(call);
   if (failed(checkDictStringCall(callOp, name)) || failed(alignDecimalOperands(call)))
     return failure();
 

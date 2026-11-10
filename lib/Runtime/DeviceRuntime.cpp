@@ -28,7 +28,11 @@ const char joinTablePtx[] =
 #include "meld/Runtime/JoinTablePtx.inc"
     ;
 
-const char *const modules[] = {groupTablePtx, joinTablePtx};
+const char stringsPtx[] =
+#include "meld/Runtime/StringsPtx.inc"
+    ;
+
+const char *const modules[] = {groupTablePtx, joinTablePtx, stringsPtx};
 
 } // namespace
 #endif

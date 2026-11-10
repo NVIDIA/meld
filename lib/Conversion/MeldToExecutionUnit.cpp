@@ -231,8 +231,8 @@ private:
   /// and answers with the state the loops it wrote carry out.
   FailureOr<SmallVector<Value>> emitRelation(Value relation, ValueRange carried, RowSink sink);
 
-  /// An encoded column's scheme and first channel buffer; no scheme for a
-  /// plain column.
+  /// An encoded column's scheme and first channel buffer, a string column's
+  /// buffer of bytes, and no scheme for any column not encoded.
   struct ColumnReading {
     codec::SchemeOp scheme;
     int64_t firstBuffer = 0;
@@ -582,11 +582,8 @@ FailureOr<SmallVector<UnitEmitter::ColumnReading>> UnitEmitter::readingOf(NamedT
   auto fieldTypes = scanOp.getResult().getType().getFieldTypes();
   SmallVector<ColumnReading> readings(fieldTypes.size());
   auto schemes = scanOp->getAttrOfType<DictionaryAttr>(codec::CodecDialect::getSchemesAttrName());
-  if (!schemes)
-    return readings;
-
   auto names = llvm::to_vector(scanOp.getColumns().getAsValueRange<StringAttr>());
-  for (NamedAttribute named : schemes) {
+  for (NamedAttribute named : schemes ? schemes.getValue() : ArrayRef<NamedAttribute>()) {
     StringRef name = named.getName().getValue();
     const auto *found = llvm::find(names, name);
     if (found == names.end())
@@ -612,13 +609,16 @@ FailureOr<SmallVector<UnitEmitter::ColumnReading>> UnitEmitter::readingOf(NamedT
     readings[column].scheme = scheme;
   }
 
-  // After every column's pair.
+  // After every column's pair, a string's bytes the same as an encoded
+  // column's channels.
   int64_t next = fieldTypes.size() * ExecutionUnitABI::pointersPerColumn;
-  for (ColumnReading &reading : readings) {
-    if (!reading.scheme)
-      continue;
-    reading.firstBuffer = next;
-    next += codec::channelBuffersOf(reading.scheme).size();
+  for (auto [reading, fieldType] : llvm::zip_equal(readings, fieldTypes)) {
+    if (reading.scheme) {
+      reading.firstBuffer = next;
+      next += codec::channelBuffersOf(reading.scheme).size();
+    } else if (isa<VarcharType>(valueTypeOf(fieldType))) {
+      reading.firstBuffer = next++;
+    }
   }
   return readings;
 }
@@ -634,9 +634,14 @@ SmallVector<FieldValue> UnitEmitter::loadScanned(NamedTableOp scanOp, Value tabl
     // the call serves every column of the type and is named for the type
     // instead.
     EmitSite::Scope scope(context_, inputFieldName(scanOp, column), scanOp.getLoc());
-    scanned.push_back(reading.scheme ? columns_.loadEncodedField(table, column, reading.firstBuffer,
-                                                                 reading.scheme, fieldType, row)
-                                     : columns_.loadField(table, column, fieldType, row));
+    if (reading.scheme)
+      scanned.push_back(columns_.loadEncodedField(table, column, reading.firstBuffer,
+                                                  reading.scheme, fieldType, row));
+    else if (isa<VarcharType>(valueTypeOf(fieldType)))
+      scanned.push_back(
+          columns_.loadStringField(table, column, reading.firstBuffer, fieldType, row));
+    else
+      scanned.push_back(columns_.loadField(table, column, fieldType, row));
   }
   return scanned;
 }
@@ -934,6 +939,12 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   auto pipeline = pipelineOf(rootOp);
   if (failed(pipeline))
     return failure();
+
+  RelationType answered =
+      aggregateOp_ ? aggregateOp_.getResult().getType() : rootOp.getRelationType();
+  if (llvm::any_of(answered.getFieldTypes(),
+                   [](Type type) { return isa<VarcharType>(valueTypeOf(type)); }))
+    return rootOp.emitError() << "no lowering for a unit answering strings yet";
 
   if (aggregateOp_ && failed(aggregates_.collectAccumulators(aggregateOp_)))
     return failure();

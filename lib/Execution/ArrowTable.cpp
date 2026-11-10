@@ -79,6 +79,8 @@ arrow::Result<std::shared_ptr<arrow::DataType>> mlir::meld::toArrowType(Type fie
     return arrow::date32();
   if (auto timestampType = dyn_cast<TimestampType>(fieldType))
     return arrow::timestamp(toArrowTimeUnit(timestampType.getUnit()));
+  if (isa<VarcharType>(fieldType))
+    return arrow::utf8();
   // Dictionary-encoded string columns are represented as integer columns.
   if (isa<DictStringType>(fieldType))
     return arrow::int32();
@@ -161,6 +163,8 @@ readCsvTable(const std::string &path, const std::shared_ptr<arrow::Schema> &sche
     return type.id() == arrow::Type::DECIMAL32 || type.id() == arrow::Type::DECIMAL64;
   };
   arrow::csv::ConvertOptions convertOptions = arrow::csv::ConvertOptions::Defaults();
+  // An empty field is a NULL of a string column too, as it is of any other.
+  convertOptions.strings_can_be_null = true;
   for (const auto &field : schema->fields()) {
     std::shared_ptr<arrow::DataType> parsed = field->type();
     if (narrower(*parsed)) {

@@ -127,6 +127,8 @@ arrow::Result<BoundTable> BoundTable::fromArrow(const arrow::Table &table) {
       chunk.offset = data.offset;
       if (data.buffers.size() > 1)
         chunk.values = DataBuffer::host(data.buffers[1]);
+      if (data.type->id() == arrow::Type::STRING)
+        chunk.channels.push_back(EncodedChannel{DataBuffer::host(data.buffers[2])});
       // Arrow leaves the bitmap out when nothing is NULL, and so does a
       // chunk.
       if (!data.buffers.empty() && data.buffers[0] && array->null_count() != 0)
@@ -159,9 +161,12 @@ arrow::Result<std::shared_ptr<arrow::Table>> BoundTable::toArrow() const {
         };
         return std::make_shared<ArrowBufferOwner>(buffer);
       };
-      chunks.push_back(arrow::MakeArray(arrow::ArrayData::Make(
-          column.field->type(), chunk.rows, {wrap(chunk.validity), wrap(chunk.values)},
-          chunk.validity.present() ? chunk.nullCount : 0, chunk.offset)));
+      arrow::BufferVector buffers{wrap(chunk.validity), wrap(chunk.values)};
+      for (const EncodedChannel &channel : chunk.channels)
+        buffers.push_back(wrap(channel.buffer));
+      chunks.push_back(arrow::MakeArray(
+          arrow::ArrayData::Make(column.field->type(), chunk.rows, std::move(buffers),
+                                 chunk.validity.present() ? chunk.nullCount : 0, chunk.offset)));
     }
     if (chunks.empty()) {
       ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> empty,
@@ -201,6 +206,15 @@ arrow::Status mlir::meld::checkBound(const BoundTable &table) {
       if (chunk.validity.present() && chunk.validity.bytes < arrow::bit_util::BytesForBits(end))
         return arrow::Status::Invalid("column '", name, "' has ", chunk.validity.bytes,
                                       " bytes of validity, fewer than its rows need");
+      if (column.field->type()->id() == arrow::Type::STRING) {
+        int64_t needed = (end + 1) * static_cast<int64_t>(sizeof(int32_t));
+        if (chunk.rows > 0 && chunk.values.bytes < needed)
+          return arrow::Status::Invalid("column '", name, "' has ", chunk.values.bytes,
+                                        " bytes of offsets, not the ", needed, " its rows need");
+        if (chunk.channels.size() != 1)
+          return arrow::Status::Invalid("string column '", name, "' has no buffer of bytes");
+        continue;
+      }
       if (column.encoded() || !bits)
         continue;
       if (!chunk.values.present() && chunk.rows > 0)

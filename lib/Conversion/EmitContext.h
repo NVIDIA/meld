@@ -65,8 +65,15 @@ public:
   const Dictionary *dictionaryFor(StringRef domain) const;
 
   /// The type a field is held in, which is also how Arrow stores it: a date
-  /// is a day count, a timestamp a tick count, everything else itself.
+  /// is a day count, a timestamp a tick count, a string a view of its bytes,
+  /// everything else itself.
   Type payloadType(Type fieldType) const;
+
+  /// A string as a unit holds one: where its bytes start, and how many of
+  /// them there are.
+  Type stringViewType() const;
+  Value stringView(Value bytes, Value length);
+  std::pair<Value, Value> bytesAndLength(Value view);
 
   /// Whether a field's values buffer is a bitmap rather than an array of
   /// elements, which is how Arrow stores booleans.

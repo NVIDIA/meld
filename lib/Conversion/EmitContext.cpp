@@ -32,7 +32,26 @@ Type EmitContext::payloadType(Type fieldType) const {
   // A decimal is its unscaled value: 1.25 of scale 2 is held as 125.
   if (auto decimalType = dyn_cast<DecimalType>(fieldType))
     return builder_.getIntegerType(decimalType.getStorageWidth());
+  if (isa<VarcharType>(fieldType))
+    return stringViewType();
   return fieldType;
+}
+
+Type EmitContext::stringViewType() const {
+  MLIRContext *context = builder_.getContext();
+  return LLVM::LLVMStructType::getLiteral(
+      context, {LLVM::LLVMPointerType::get(context), builder_.getI32Type()});
+}
+
+Value EmitContext::stringView(Value bytes, Value length) {
+  Value view = builder_.create<LLVM::UndefOp>(loc_, stringViewType());
+  view = builder_.create<LLVM::InsertValueOp>(loc_, view, bytes, ArrayRef<int64_t>{0});
+  return builder_.create<LLVM::InsertValueOp>(loc_, view, length, ArrayRef<int64_t>{1});
+}
+
+std::pair<Value, Value> EmitContext::bytesAndLength(Value view) {
+  return {builder_.create<LLVM::ExtractValueOp>(loc_, view, ArrayRef<int64_t>{0}),
+          builder_.create<LLVM::ExtractValueOp>(loc_, view, ArrayRef<int64_t>{1})};
 }
 
 const Dictionary *EmitContext::dictionaryFor(StringRef domain) const {
@@ -113,6 +132,9 @@ Value EmitContext::constantTrue() { return constantOf(builder_.getBoolAttr(true)
 Value EmitContext::constantFalse() { return constantOf(builder_.getBoolAttr(false)); }
 
 Value EmitContext::zeroOf(Type type) {
+  // An empty string, at no address.
+  if (isa<LLVM::LLVMStructType>(type))
+    return builder_.create<LLVM::ZeroOp>(loc_, type);
   if (auto floatType = dyn_cast<FloatType>(type))
     return constantOf(
         builder_.getFloatAttr(floatType, APFloat::getZero(floatType.getFloatSemantics())));
