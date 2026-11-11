@@ -409,7 +409,10 @@ func::FuncOp ColumnAccess::storeFieldFunc(Type fieldType) {
   std::string name = storeFieldPrefix.str();
   if (nullable)
     name += "nullable_";
-  llvm::raw_string_ostream(name) << payload;
+  if (isa<LLVM::LLVMStructType>(payload))
+    name += "view";
+  else
+    llvm::raw_string_ostream(name) << payload;
 
   Type i1 = builder_.getI1Type();
   Type indexType = builder_.getIndexType();

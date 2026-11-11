@@ -1,11 +1,22 @@
 // RUN: meld-opt %s --meld-to-execution-unit --split-input-file --verify-diagnostics
 
-// A unit answers strings only as a group's key, not yet as a row.
+// A unit answers strings as rows and group keys, but not yet as measures.
 meld.plan version "0.99.0" {
-  // expected-error @+1 {{no lowering for a unit answering strings yet}}
+  meld.extension_urn @arithmetic "urn:arithmetic"
+  meld.function @max in @arithmetic "max:str"
+
+  // expected-error @+1 {{no lowering for a measure of strings}}
   meld.root names ["s"] {
     %t = meld.named_table ["t"] columns ["s"] : !meld.relation<!meld.varchar>
-    meld.yield %t : !meld.relation<!meld.varchar>
+    %most = meld.aggregate %t keys {
+    ^bb0(%s: !meld.varchar):
+      meld.yield
+    } measures {
+    ^bb0(%s: !meld.varchar):
+      %m = meld.measure all @max(%s) : (!meld.varchar) -> !meld.nullable<!meld.varchar>
+      meld.yield %m : !meld.nullable<!meld.varchar>
+    } : !meld.relation<!meld.nullable<!meld.varchar>>
+    meld.yield %most : !meld.relation<!meld.nullable<!meld.varchar>>
   }
 }
 
