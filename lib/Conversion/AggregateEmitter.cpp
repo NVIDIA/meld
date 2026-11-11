@@ -34,8 +34,8 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
   auto keysYield = cast<YieldOp>(aggregate.getKeys().front().getTerminator());
   groupKeys_ = keysYield.getValues().size();
 
-  // A row's keys are handed to the runtime as a word each, with the NULLs
-  // among them in a word of bits, which is what sets the ceiling.
+  // A row's keys are handed to the runtime with the NULLs among them in a
+  // word of bits, a bit per key, which is what sets the ceiling.
   if (groupKeys_ > static_cast<unsigned>(meldMaxGroupKeys))
     return aggregate.emitError() << "no lowering for a grouped aggregation of more than "
                                  << meldMaxGroupKeys << " keys";

@@ -10,6 +10,7 @@
 
 #include "meld/Execution/ArrowCompute.h"
 #include "meld/Execution/ArrowTable.h"
+#include "meld/Runtime/Hash.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -19,11 +20,10 @@
 
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
+#include <unordered_map>
 #include <vector>
 
 using namespace mlir;
@@ -46,8 +46,16 @@ struct GroupKey {
   std::vector<uint64_t> words;
   std::vector<std::string> strings;
 
-  bool operator<(const GroupKey &other) const {
-    return std::tie(words, strings) < std::tie(other.words, other.strings);
+  bool operator==(const GroupKey &other) const = default;
+};
+
+struct GroupKeyHash {
+  size_t operator()(const GroupKey &key) const {
+    uint64_t hash = meldHashKeys(key.words.data(), static_cast<int32_t>(key.words.size()));
+    for (const std::string &bytes : key.strings)
+      hash = meldMixWord(hash ^ meldHashBytes(reinterpret_cast<const uint8_t *>(bytes.data()),
+                                              static_cast<int32_t>(bytes.size())));
+    return static_cast<size_t>(hash);
   }
 };
 
@@ -165,16 +173,13 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
     codecs.push_back(*codec);
   }
 
-  // Ordered by the keys themselves, which is not an order anything asked
-  // for but is the same one however the input was split. Held the other
-  // way, by the order the calls happened to meet the groups in, the
-  // answer would come out in a different order for a different number of
-  // calls, and be the same answer only if nobody read the rows in order.
+  // The groups are numbered in the order they are met, which is the order
+  // they are answered in.
   //
   // TODO(asuhan): replace this implementation with in-place reduction on
   //               the group buffers, it's too slow for high-cardinality.
   unsigned maskWords = (keyColumns + 63) / 64;
-  std::map<GroupKey, int64_t> byKey;
+  std::unordered_map<GroupKey, int64_t, GroupKeyHash> byKey;
   for (const auto &partial : partials) {
     std::vector<int64_t> rows(partial->num_rows());
     for (int64_t row = 0; row < partial->num_rows(); ++row) {
@@ -195,24 +200,13 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
         else if (!isNull)
           key.words[column] = codecs[column]->read(keys, row);
       }
-      rows[row] = byKey.try_emplace(key, static_cast<int64_t>(byKey.size())).first->second;
+      auto [found, met] = byKey.try_emplace(key, static_cast<int64_t>(groups.keys.size()));
+      if (met)
+        groups.keys.push_back(std::move(key));
+      rows[row] = found->second;
     }
     groups.partialGroupRows.push_back(std::move(rows));
   }
-
-  // The numbers handed out above are in the order the groups turned up,
-  // which is not the order they are answered in, so they are renumbered
-  // once the last of them is known.
-  std::vector<int64_t> answerOf(byKey.size());
-  groups.keys.resize(byKey.size());
-  int64_t next = 0;
-  for (const auto &[key, met] : byKey) {
-    answerOf[met] = next;
-    groups.keys[next++] = key;
-  }
-  for (auto &rows : groups.partialGroupRows)
-    for (int64_t &group : rows)
-      group = answerOf[group];
 
   groups.keyColumns = keyColumns;
   groups.count = static_cast<int64_t>(byKey.size());
