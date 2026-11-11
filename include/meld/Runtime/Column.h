@@ -47,7 +47,7 @@ struct MeldColumn {
 
   /// How many bytes one value takes in `values`, or zero when the column
   /// is the bitmap a boolean is held in. It is the width and not the type,
-  /// because moving a value is all that is done with one here.
+  /// because values are only copied and compared by their bits.
   int32_t bytes;
 
   /// Whether the values are `MeldStringKey`s. Other values are compared by
