@@ -18,6 +18,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <utility>
 
@@ -210,6 +211,41 @@ arrow::Result<CompactedSlots> mlir::meld::compactSlotsOnDevice(const void *claim
   }
   ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "compact a group table"));
   return compacted;
+}
+
+arrow::Result<StringsOnDevice>
+mlir::meld::gatherStringKeysOnDevice(const SlotColumn &keys, int64_t rows, const DeviceWork &work) {
+  int64_t offsetBytes = (rows + 1) * static_cast<int64_t>(sizeof(int32_t));
+  ARROW_ASSIGN_OR_RAISE(DataBuffer lengths, zeroedOnDevice(work, offsetBytes));
+  ARROW_RETURN_NOT_OK(launch(work, "meld_string_key_lengths", gridFor(rows), address(keys.values),
+                             address(keys.validity), rows, address(lengths)));
+
+  // TODO(asuhan): scan on the card once there are groups enough to matter.
+  std::vector<int32_t> offsets(rows + 1);
+  ARROW_RETURN_NOT_OK(
+      check(cuMemcpyDtoHAsync(offsets.data(), address(lengths), offsetBytes, streamOf(work)),
+            "measure string keys"));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "measure string keys"));
+  int64_t total = 0;
+  for (int64_t row = 0; row <= rows; ++row) {
+    int64_t length = row < rows ? offsets[row] : 0;
+    offsets[row] = static_cast<int32_t>(total);
+    total += length;
+    if (total > std::numeric_limits<int32_t>::max())
+      return arrow::Status::CapacityError("string keys over 2 GiB");
+  }
+
+  StringsOnDevice gathered;
+  ARROW_ASSIGN_OR_RAISE(
+      gathered.offsets,
+      copyToDeviceMemory(DataBuffer{offsets.data(), offsetBytes, Residence::Host, nullptr}, work));
+  ARROW_ASSIGN_OR_RAISE(
+      gathered.chars, allocateOnDevice(*work.allocator, std::max<int64_t>(total, 1), work.stream));
+  gathered.chars.bytes = total;
+  ARROW_RETURN_NOT_OK(launch(work, "meld_copy_string_keys", gridFor(rows), address(keys.values),
+                             address(gathered.offsets), rows, address(gathered.chars)));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "gather string keys"));
+  return gathered;
 }
 
 #endif // MELD_ENABLE_CUDA

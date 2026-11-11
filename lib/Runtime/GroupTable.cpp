@@ -113,18 +113,61 @@ MELD_RT void publishSlot(const MeldGroupTable &, int64_t) {}
 // Keys
 //===----------------------------------------------------------------------===//
 
+/// The words a key takes: one, or a string's pointer and length.
+MELD_RT int32_t keyWordsOf(const MeldColumn &column) { return column.strings ? 2 : 1; }
+
+/// A row's keys as a slot holds them. Beside a NULL is whatever the row
+/// happened to hold, which is not the same thing beside every NULL, so the
+/// words are dropped and the flag alone tells the group. A string's length
+/// is joined by its hash, as in `MeldStringKey`.
+MELD_RT void writeCanonicalKeys(const MeldGroupTable &table, const uint64_t *keyWords,
+                                uint64_t nulls, uint64_t *keys) {
+  int32_t word = 0;
+  for (int32_t key = 0; key < table.keyCount; ++key) {
+    const MeldColumn &column = table.columns[key];
+    int32_t words = keyWordsOf(column);
+    if (nullAt(nulls, key)) {
+      for (int32_t at = 0; at < words; ++at)
+        keys[word + at] = 0;
+    } else if (column.strings) {
+      auto length = static_cast<uint32_t>(keyWords[word + 1]);
+      auto hash = static_cast<uint32_t>(
+          meldHashBytes(reinterpret_cast<const uint8_t *>(keyWords[word]), length));
+      keys[word] = keyWords[word];
+      keys[word + 1] = length | uint64_t{hash} << 32;
+    } else {
+      keys[word] = keyWords[word];
+    }
+    word += words;
+  }
+}
+
 /// Where in the table `keys` wants to be, before any probing. The
 /// capacity is a power of two, so the slot a hash lands in is its low
-/// bits and no division is needed to find it.
+/// bits and no division is needed to find it. A string is hashed by its
+/// length and hash, never by where its bytes are.
 MELD_RT int64_t hashSlot(const MeldGroupTable &table, const uint64_t *keys) {
-  uint64_t hash = meldHashKeys(keys, table.keyCount);
+  uint64_t hash = 0;
+  for (int32_t key = 0; key < table.keyCount; ++key) {
+    const MeldColumn &column = table.columns[key];
+    if (column.strings)
+      ++keys;
+    hash = meldMixWord(hash ^ *keys++);
+  }
   return static_cast<int64_t>(hash & static_cast<uint64_t>(table.slots - 1));
+}
+
+MELD_RT bool sameBytes(const uint8_t *left, const uint8_t *right, int32_t length) {
+  for (int32_t at = 0; at < length; ++at)
+    if (left[at] != right[at])
+      return false;
+  return true;
 }
 
 /// Whether the group in `slot` is the one `keys` names.
 MELD_RT bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t *keys,
                        uint64_t nulls) {
-  for (int32_t key = 0; key < table.keyCount; ++key) {
+  for (int32_t key = 0; key < table.keyCount; ++key, ++keys) {
     const MeldColumn &column = table.columns[key];
 
     // NULL is a group like any other, which is what grouping asks and not
@@ -134,10 +177,20 @@ MELD_RT bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t
     bool storedNull = !meldIsValid(column, slot);
     if (storedNull != nullAt(nulls, key))
       return false;
-    if (storedNull)
+    if (column.strings) {
+      ++keys;
+      if (storedNull)
+        continue;
+      MeldStringKey stored;
+      std::memcpy(&stored, static_cast<const uint8_t *>(column.values) + slot * sizeof(stored),
+                  sizeof(stored));
+      uint64_t lengthAndHash = static_cast<uint32_t>(stored.length) | uint64_t{stored.hash} << 32;
+      if (lengthAndHash != *keys ||
+          !sameBytes(stored.bytes, reinterpret_cast<const uint8_t *>(keys[-1]), stored.length))
+        return false;
       continue;
-
-    if (meldWordAt(column, slot) != keys[key])
+    }
+    if (!storedNull && meldWordAt(column, slot) != *keys)
       return false;
   }
   return true;
@@ -156,7 +209,11 @@ MELD_RT void fillSlot(const MeldGroupTable &table, int64_t slot, const uint64_t 
                       uint64_t nulls, const uint64_t *measures) {
   for (int32_t key = 0; key < table.keyCount; ++key) {
     const MeldColumn &column = table.columns[key];
-    meldWriteWord(column, slot, keys[key]);
+    if (column.strings)
+      meldWriteWords(column, slot, keys);
+    else
+      meldWriteWord(column, slot, *keys);
+    keys += keyWordsOf(column);
     if (column.validity != nullptr)
       meldSetBitTo(column.validity, slot, !nullAt(nulls, key));
   }
@@ -266,14 +323,8 @@ void setGroupClaimsAfterLaunch(uint8_t *bits, const MeldSlotClaim *claims, int64
 MELD_RT int64_t meld_group_slot(const MeldGroupTable *table, MeldStatus *status,
                                 const uint64_t *keyWords, uint64_t keyNulls,
                                 const uint64_t *measureWords) {
-  // Beside a NULL is whatever the row happened to hold, which is not the
-  // same thing beside every NULL, so the word is dropped and the flag
-  // alone tells the group. It shares a word with a zero key, which costs a
-  // probe and not an answer.
-  uint64_t keys[meldMaxGroupKeys];
-  for (int32_t key = 0; key < table->keyCount; ++key)
-    keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
-
+  uint64_t keys[meldMaxGroupKeyWords];
+  writeCanonicalKeys(*table, keyWords, keyNulls, keys);
   return slotFor(*table, status, keys, keyNulls, measureWords);
 }
 
@@ -290,10 +341,8 @@ MELD_RT int64_t meld_group_claim(const MeldGroupTable *table, MeldStatus *status
   // hash, because a slot a key was counted into is that key's and no
   // other's.
   if (takeSlot(*table, slot)) {
-    uint64_t keys[meldMaxGroupKeys];
-    for (int32_t key = 0; key < table->keyCount; ++key)
-      keys[key] = nullAt(keyNulls, key) ? 0 : keyWords[key];
-
+    uint64_t keys[meldMaxGroupKeyWords];
+    writeCanonicalKeys(*table, keyWords, keyNulls, keys);
     fillSlot(*table, slot, keys, keyNulls, measureWords);
     publishSlot(*table, slot);
   }

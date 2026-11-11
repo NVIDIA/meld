@@ -111,6 +111,9 @@ void setGroupClaimsAfterLaunch(uint8_t *bits, const MeldSlotClaim *claims, int64
 /// handed over as a word of bits, and this is how many fit.
 inline constexpr int32_t meldMaxGroupKeys = 64;
 
+/// The most words they take, every one of them a string.
+inline constexpr int32_t meldMaxGroupKeyWords = 2 * meldMaxGroupKeys;
+
 /// What `meld_group_slot` answers when the table had no room. Negative, so
 /// that generated code tells it from a slot by the sign.
 inline constexpr int64_t meldNoGroupSlot = -1;
@@ -133,8 +136,9 @@ extern "C" {
 /// at is the unit's to say: it is the identity of the aggregate, which is
 /// a value of a type, and only the unit knows the type.
 ///
-/// A key arrives as the low bits of its value and nothing else, and
-/// `keyNulls` says which of them are NULL, one bit each, low bit first. The
+/// A key arrives as the low bits of its value and nothing else, or as a
+/// string's pointer and length in two words, and `keyNulls` says which of
+/// them are NULL, one bit each, low bit first. The
 /// word beside a NULL is not read, and the words are compared as they
 /// arrive, so two keys that are to count as one value have to arrive
 /// spelled the same way — which is what the unit canonicalising a float

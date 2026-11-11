@@ -490,7 +490,8 @@ arrow::Result<DataBuffer> zeroedOnCard(int64_t bytes, DeviceAllocator &allocator
 arrow::Result<LaunchOutputs> allocateOutputs(const arrow::Schema &schema, int64_t capacity,
                                              DeviceAllocator &allocator) {
   LaunchOutputs outputs;
-  for (const auto &field : schema.fields()) {
+  for (const auto &answered : schema.fields()) {
+    std::shared_ptr<arrow::Field> field = slotFieldOf(answered);
     std::shared_ptr<arrow::Buffer> values;
     if (field->type()->id() == arrow::Type::BOOL) {
       ARROW_ASSIGN_OR_RAISE(values, arrow::AllocateEmptyBitmap(capacity));
@@ -1159,12 +1160,12 @@ CudaLaunchExecutor::runForDeviceResult(StringRef kernel, GpuLaunchShape shape,
   int64_t rows = std::get<int64_t>(rowsWritten);
 
   const arrow::Schema &schema = *state->outputSchema;
+  DeviceWork work{state->device->state->allocator, /*stream=*/nullptr};
   std::vector<SlotColumn> columns;
-  for (auto [field, column] : llvm::zip_equal(schema.fields(), state->outputs.device.columns)) {
-    int32_t bytes =
-        field->type()->id() == arrow::Type::BOOL
-            ? 0
-            : static_cast<const arrow::FixedWidthType &>(*field->type()).bit_width() / 8;
+  for (auto [data, column] : llvm::zip_equal(state->outputs.host, state->outputs.device.columns)) {
+    int32_t bytes = data->type->id() == arrow::Type::BOOL
+                        ? 0
+                        : static_cast<const arrow::FixedWidthType &>(*data->type).bit_width() / 8;
     columns.push_back({column.values, column.validity, bytes});
   }
 
@@ -1173,7 +1174,6 @@ CudaLaunchExecutor::runForDeviceResult(StringRef kernel, GpuLaunchShape shape,
     if (!claims)
       return arrow::Status::NotImplemented("a group table of kind '", state->groups.tableKind.str(),
                                            "' is not packed on the card");
-    DeviceWork work{state->device->state->allocator, /*stream=*/nullptr};
     ARROW_ASSIGN_OR_RAISE(CompactedSlots compacted,
                           compactSlotsOnDevice(claims->claims, claims->slots, columns, work));
     rows = compacted.rows;
@@ -1185,8 +1185,14 @@ CudaLaunchExecutor::runForDeviceResult(StringRef kernel, GpuLaunchShape shape,
   for (auto [field, column] : llvm::zip_equal(schema.fields(), columns)) {
     ColumnChunk chunk;
     chunk.rows = rows;
-    chunk.values = column.values;
-    chunk.values.bytes = valuesBytesFor(*field->type(), rows);
+    if (field->type()->id() == arrow::Type::STRING) {
+      ARROW_ASSIGN_OR_RAISE(StringsOnDevice strings, gatherStringKeysOnDevice(column, rows, work));
+      chunk.values = std::move(strings.offsets);
+      chunk.channels.push_back(EncodedChannel{std::move(strings.chars)});
+    } else {
+      chunk.values = column.values;
+      chunk.values.bytes = valuesBytesFor(*field->type(), rows);
+    }
     chunk.nullCount = 0;
     if (column.validity.present()) {
       chunk.validity = column.validity;
@@ -1204,6 +1210,18 @@ CudaLaunchExecutor::runForDeviceResult(StringRef kernel, GpuLaunchShape shape,
 arrow::Result<LaunchAnswer> CudaLaunchExecutor::runForHostResult(StringRef kernel,
                                                                  GpuLaunchShape shape,
                                                                  ArrayRef<uint8_t> literals) {
+  // String keys point at bytes on the card, so they are gathered there.
+  if (llvm::any_of(state->outputs.host,
+                   [](const auto &data) { return holdsStringKeys(*data->type); })) {
+    ARROW_ASSIGN_OR_RAISE(DeviceLaunchAnswer onCard, runForDeviceResult(kernel, shape, literals));
+    if (auto *stopped = std::get_if<LaunchIncomplete>(&onCard))
+      return LaunchAnswer{*stopped};
+    ARROW_ASSIGN_OR_RAISE(BoundTable onHost, tableToHost(std::get<BoundTable>(onCard)));
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> table, onHost.toArrow());
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::RecordBatch> batch, table->CombineChunksToBatch());
+    return LaunchAnswer{std::move(batch)};
+  }
+
   ARROW_ASSIGN_OR_RAISE(auto rowsWritten, runKernel(kernel, shape, literals));
   if (auto *stopped = std::get_if<LaunchIncomplete>(&rowsWritten))
     return LaunchAnswer{*stopped};

@@ -144,8 +144,9 @@ arrow::Result<CpuLaunchExecutor> CpuLaunchExecutor::prepareInputAndOutput(
     // Where this launch writes, which comes before anything a cache is
     // keeping for a later query, so it takes that room if there is no
     // other.
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
-                          makingRoom([&] { return allocateColumn(*field, outputCapacity); }));
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data, makingRoom([&] {
+                            return allocateColumn(*slotFieldOf(field), outputCapacity);
+                          }));
     outputs.push_back(outputBuffers(*data));
     prepared->outputData.push_back(std::move(data));
   }
@@ -198,7 +199,11 @@ arrow::Result<LaunchAnswer> CpuLaunchExecutor::run(ExecutionUnitFn code,
   }
 
   arrow::ArrayVector arrays;
-  for (auto &data : state->outputData) {
+  for (auto [field, slots] : llvm::zip_equal(state->outputSchema->fields(), state->outputData)) {
+    std::shared_ptr<arrow::ArrayData> data = slots;
+    if (holdsStringKeys(*data->type)) {
+      ARROW_ASSIGN_OR_RAISE(data, gatherStringKeys(*data, written, field->type()));
+    }
     data->length = written;
     data->null_count = arrow::kUnknownNullCount;
     arrays.push_back(arrow::MakeArray(data));

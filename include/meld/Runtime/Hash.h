@@ -47,4 +47,21 @@ MELD_RT inline uint64_t meldHashKeys(const uint64_t *keys, int32_t count) {
   return hash;
 }
 
+/// The hash of `length` bytes, a word at a time.
+MELD_RT inline uint64_t meldHashBytes(const uint8_t *bytes, int32_t length) {
+  uint64_t hash = meldMixWord(static_cast<uint64_t>(length));
+  int32_t at = 0;
+  for (; at + 8 <= length; at += 8) {
+    uint64_t word;
+    std::memcpy(&word, bytes + at, 8);
+    hash = meldMixWord(hash ^ word);
+  }
+  if (at < length) {
+    uint64_t word = 0;
+    std::memcpy(&word, bytes + at, static_cast<size_t>(length - at));
+    hash = meldMixWord(hash ^ word);
+  }
+  return hash;
+}
+
 #endif // MELD_RUNTIME_HASH_H

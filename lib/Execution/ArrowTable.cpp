@@ -244,6 +244,8 @@ std::optional<int32_t> mlir::meld::valueBytesOf(const arrow::DataType &type) {
     return 8;
   case arrow::Type::DECIMAL128:
     return 16;
+  case arrow::Type::FIXED_SIZE_BINARY:
+    return static_cast<const arrow::FixedSizeBinaryType &>(type).byte_width();
   default:
     return std::nullopt;
   }

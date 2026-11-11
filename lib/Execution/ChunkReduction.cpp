@@ -22,6 +22,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
+#include <tuple>
 #include <vector>
 
 using namespace mlir;
@@ -37,8 +39,19 @@ namespace {
 /// nothing is lost, and what the merge does with a key — tell it from
 /// another and keep it until it is written back out — needs nothing more
 /// than the bits. What the bits cannot say is NULL, which is a group of
-/// its own and none of the values a column can hold.
-using GroupKey = std::vector<uint64_t>;
+/// its own and none of the values a column can hold. A string key is its
+/// bytes in `strings`, in the order of the string columns, and leaves its
+/// word zero.
+struct GroupKey {
+  std::vector<uint64_t> words;
+  std::vector<std::string> strings;
+
+  bool operator<(const GroupKey &other) const {
+    return std::tie(words, strings) < std::tie(other.words, other.strings);
+  }
+};
+
+bool isStringKey(const arrow::DataType &type) { return type.id() == arrow::Type::STRING; }
 
 /// How one key column is read and written that way. Which it is depends
 /// on the column's type and not on the row, so it is settled once for a
@@ -109,11 +122,14 @@ struct Groups {
   /// How many of them are keys rather than the NULL flags after them.
   unsigned keyColumns = 0;
 
+  /// Which key columns are strings.
+  SmallVector<bool> stringKeys;
+
   int64_t count = 1;
 
   /// Whether the group's key in `column` is NULL.
   bool isNull(int64_t group, unsigned column) const {
-    return (keys[group][keyColumns + column / 64] >> (column % 64)) & 1;
+    return (keys[group].words[keyColumns + column / 64] >> (column % 64)) & 1;
   }
 };
 
@@ -134,9 +150,14 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
     return groups;
   }
 
-  SmallVector<KeyCodec> codecs;
+  SmallVector<std::optional<KeyCodec>> codecs;
   for (unsigned column = 0; column < keyColumns; ++column) {
     const arrow::Field &field = *schema.field(column);
+    groups.stringKeys.push_back(isStringKey(*field.type()));
+    if (groups.stringKeys.back()) {
+      codecs.push_back(std::nullopt);
+      continue;
+    }
     auto codec = keyCodecOf(*field.type());
     if (!codec)
       return arrow::Status::NotImplemented("no combining for a group key of type ",
@@ -157,15 +178,22 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
   for (const auto &partial : partials) {
     std::vector<int64_t> rows(partial->num_rows());
     for (int64_t row = 0; row < partial->num_rows(); ++row) {
-      GroupKey key(keyColumns + maskWords);
+      GroupKey key;
+      key.words.resize(keyColumns + maskWords);
       for (unsigned column = 0; column < keyColumns; ++column) {
+        const arrow::Array &keys = *partial->column(column);
         // Beside a NULL is whatever the partial's key column happened to
         // hold, which is not the same thing in every one of them, so the
         // group is told by the flag alone and the payload is put aside.
-        if (partial->column(column)->IsNull(row))
-          key[keyColumns + column / 64] |= uint64_t{1} << (column % 64);
-        else
-          key[column] = codecs[column].read(*partial->column(column), row);
+        bool isNull = keys.IsNull(row);
+        if (isNull)
+          key.words[keyColumns + column / 64] |= uint64_t{1} << (column % 64);
+        if (!codecs[column])
+          key.strings.emplace_back(
+              isNull ? std::string_view()
+                     : static_cast<const arrow::StringArray &>(keys).GetView(row));
+        else if (!isNull)
+          key.words[column] = codecs[column]->read(keys, row);
       }
       rows[row] = byKey.try_emplace(key, static_cast<int64_t>(byKey.size())).first->second;
     }
@@ -195,6 +223,20 @@ arrow::Result<Groups> reducePartialGroups(ArrayRef<std::shared_ptr<arrow::Record
 /// it: the key of every group, in order.
 arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, unsigned column,
                                                        const arrow::Field &field) {
+  if (isStringKey(*field.type())) {
+    auto strings =
+        static_cast<size_t>(llvm::count(ArrayRef(groups.stringKeys).take_front(column), true));
+    arrow::StringBuilder builder;
+    ARROW_RETURN_NOT_OK(builder.Reserve(groups.count));
+    for (int64_t row = 0; row < groups.count; ++row) {
+      if (groups.isNull(row, column))
+        ARROW_RETURN_NOT_OK(builder.AppendNull());
+      else
+        ARROW_RETURN_NOT_OK(builder.Append(groups.keys[row].strings[strings]));
+    }
+    return builder.Finish();
+  }
+
   // Whatever read the keys can write them, and it has already been asked
   // for once, so this is a type the codec knows.
   KeyCodec codec = *keyCodecOf(*field.type());
@@ -202,7 +244,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> keyColumn(const Groups &groups, uns
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::ArrayData> data,
                         allocateColumn(field, groups.count));
   for (int64_t row = 0; row < groups.count; ++row) {
-    codec.write(*data, row, groups.keys[row][column]);
+    codec.write(*data, row, groups.keys[row].words[column]);
     if (field.nullable() && !groups.isNull(row, column))
       arrow::bit_util::SetBit(data->buffers[0]->mutable_data(), row);
   }

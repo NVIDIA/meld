@@ -128,6 +128,28 @@ __global__ void meld_gather_values(const uint8_t *from, const int64_t *rows, int
 }
 
 /// Each taken slot's bit, set at its row of `to`, which arrives cleared.
+/// As `MeldStringKey`.
+struct StringKey {
+  const uint8_t *bytes;
+  int32_t length;
+  uint32_t hash;
+};
+
+__global__ void meld_string_key_lengths(const StringKey *keys, const uint8_t *validity,
+                                        int64_t rows, int32_t *lengths) {
+  for (int64_t row = globalIndex(); row < rows; row += globalStride())
+    lengths[row] = validity == nullptr || bitAt(validity, row) ? keys[row].length : 0;
+}
+
+__global__ void meld_copy_string_keys(const StringKey *keys, const int32_t *offsets, int64_t rows,
+                                      uint8_t *chars) {
+  for (int64_t row = globalIndex(); row < rows; row += globalStride()) {
+    int32_t length = offsets[row + 1] - offsets[row];
+    for (int32_t byte = 0; byte < length; ++byte)
+      chars[offsets[row] + byte] = keys[row].bytes[byte];
+  }
+}
+
 __global__ void meld_gather_bits(const uint8_t *from, const int64_t *rows, int64_t slots,
                                  uint32_t *to) {
   for (int64_t slot = globalIndex(); slot < slots; slot += globalStride()) {

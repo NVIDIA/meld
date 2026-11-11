@@ -49,7 +49,21 @@ struct MeldColumn {
   /// is the bitmap a boolean is held in. It is the width and not the type,
   /// because moving a value is all that is done with one here.
   int32_t bytes;
+
+  /// Whether the values are `MeldStringKey`s. Other values are compared by
+  /// their bits; a string key by the bytes it points to.
+  bool strings;
 };
+
+/// A string key as a group table holds it: the bytes of the first row of
+/// the group, which outlive the launch, and their hash.
+struct MeldStringKey {
+  const uint8_t *bytes;
+  int32_t length;
+  uint32_t hash;
+};
+
+static_assert(sizeof(MeldStringKey) == 16, "a string key is handed over as two words");
 
 /// A bit of an Arrow bitmap: bit `index` of the buffer is bit `index % 8`
 /// of byte `index / 8`.

@@ -71,6 +71,17 @@ arrow::Result<CompactedSlots> compactSlotsOnDevice(const void *claims, int64_t s
                                                    ArrayRef<SlotColumn> columns,
                                                    const DeviceWork &work);
 
+/// A string column on the card, as Arrow lays one out.
+struct StringsOnDevice {
+  DataBuffer offsets;
+  DataBuffer chars;
+};
+
+/// The first `rows` `MeldStringKey`s of `keys`, gathered into offsets and
+/// bytes without leaving the card.
+arrow::Result<StringsOnDevice> gatherStringKeysOnDevice(const SlotColumn &keys, int64_t rows,
+                                                        const DeviceWork &work);
+
 } // namespace mlir::meld
 
 #endif // MELD_ENABLE_CUDA

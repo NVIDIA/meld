@@ -174,6 +174,19 @@ const GroupTableAllocator *groupTableAllocatorFor(Target target, StringRef name)
 arrow::Result<SmallVector<MeldColumn>>
 answerColumns(ArrayRef<std::shared_ptr<arrow::ArrayData>> answer);
 
+/// How a table holds a column of `field` while it is filled in: a string
+/// key as a `MeldStringKey` per slot, anything else as itself.
+std::shared_ptr<arrow::Field> slotFieldOf(const std::shared_ptr<arrow::Field> &field);
+
+/// Whether `type` is the one string keys are held as.
+bool holdsStringKeys(const arrow::DataType &type);
+
+/// The first `rows` string keys of `keys`, gathered into a column of
+/// `type`, which is UTF-8.
+arrow::Result<std::shared_ptr<arrow::ArrayData>>
+gatherStringKeys(const arrow::ArrayData &keys, int64_t rows,
+                 const std::shared_ptr<arrow::DataType> &type);
+
 } // namespace mlir::meld
 
 #endif // MELD_EXECUTION_GROUPTABLESTORAGE_H
