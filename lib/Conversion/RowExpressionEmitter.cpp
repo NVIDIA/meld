@@ -335,7 +335,20 @@ FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, Value payload)
   APFloat factor(toFloat.getFloatSemantics(), 1);
   for (unsigned digit = 0; digit < from.getScale(); ++digit)
     factor.multiply(APFloat(toFloat.getFloatSemantics(), 10), APFloat::rmNearestTiesToEven);
-  Value converted = builder_.create<arith::SIToFPOp>(loc_, toFloat, payload);
+  Value converted;
+  if (payload.getType().getIntOrFloatBitWidth() > 64) {
+    Type i64 = builder_.getI64Type();
+    Value low = builder_.create<arith::TruncIOp>(loc_, i64, payload);
+    Value high = builder_.create<arith::TruncIOp>(
+        loc_, i64,
+        builder_.create<arith::ShRSIOp>(
+            loc_, payload, context_.constantOf(builder_.getIntegerAttr(payload.getType(), 64))));
+    LLVM::LLVMFuncOp callee = context_.runtimeFunction(
+        toFloat.isF64() ? "meld_int128_to_double" : "meld_int128_to_float", toFloat, {i64, i64});
+    converted = builder_.create<LLVM::CallOp>(loc_, callee, ValueRange{low, high}).getResult();
+  } else {
+    converted = builder_.create<arith::SIToFPOp>(loc_, toFloat, payload);
+  }
   return builder_
       .create<arith::DivFOp>(loc_, converted,
                              context_.constantOf(builder_.getFloatAttr(toFloat, factor)))

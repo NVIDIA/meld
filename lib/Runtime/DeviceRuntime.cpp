@@ -24,6 +24,10 @@ const char datesPtx[] =
 #include "meld/Runtime/DatesPtx.inc"
     ;
 
+const char decimalsPtx[] =
+#include "meld/Runtime/DecimalsPtx.inc"
+    ;
+
 const char groupTablePtx[] =
 #include "meld/Runtime/GroupTablePtx.inc"
     ;
@@ -36,7 +40,7 @@ const char stringsPtx[] =
 #include "meld/Runtime/StringsPtx.inc"
     ;
 
-const char *const modules[] = {datesPtx, groupTablePtx, joinTablePtx, stringsPtx};
+const char *const modules[] = {datesPtx, decimalsPtx, groupTablePtx, joinTablePtx, stringsPtx};
 
 } // namespace
 #endif

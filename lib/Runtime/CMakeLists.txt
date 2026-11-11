@@ -4,6 +4,7 @@
 # be inlined, or for a device — there is nothing to untangle first.
 add_mlir_library(MeldRuntime
   Dates.cpp
+  Decimals.cpp
   DeviceRuntime.cpp
   GroupTable.cpp
   JoinTable.cpp
@@ -29,7 +30,7 @@ if(MELD_ENABLE_DEVICE_RUNTIME)
     ${MELD_SOURCE_DIR}/include/meld/Runtime/Status.h)
 
   set(device_literals)
-  foreach(device_source Dates GroupTable JoinTable Strings)
+  foreach(device_source Dates Decimals GroupTable JoinTable Strings)
     set(device_ptx ${CMAKE_CURRENT_BINARY_DIR}/${device_source}.ptx)
     set(device_literal ${MELD_BINARY_DIR}/include/meld/Runtime/${device_source}Ptx.inc)
 
