@@ -140,3 +140,58 @@ meld.plan version "0.99.0" {
     meld.yield %p : !meld.relation<i32>
   }
 }
+
+// -----
+
+// An enum argument is a keyword; a string literal is not one.
+meld.plan version "0.99.0" {
+  meld.extension_urn @datetime "extension:io.substrait:functions_datetime"
+  meld.function @extract in @datetime "extract:req_date"
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["d"] : !meld.relation<!meld.date>
+    %p = meld.project %t {
+    ^bb0(%d: !meld.date):
+      // expected-error @+1 {{expected a value, or a keyword as an enum argument}}
+      %r = meld.call @extract("YEAR", %d) : (!meld.date) -> i64
+      meld.yield %r : i64
+    } : !meld.relation<i64>
+    meld.yield %p : !meld.relation<i64>
+  }
+}
+
+// -----
+
+// Where an enum stands is one of the call's arguments.
+meld.plan version "0.99.0" {
+  meld.extension_urn @datetime "extension:io.substrait:functions_datetime"
+  meld.function @extract in @datetime "extract:req_date"
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["d"] : !meld.relation<!meld.date>
+    %p = meld.project %t {
+    ^bb0(%d: !meld.date):
+      // expected-error @+1 {{'meld.call' op expected enum argument positions in order and among the 2 arguments, got array<i32: 2>}}
+      %r = "meld.call"(%d) <{callee = @extract, enumPositions = array<i32: 2>,
+                             enumValues = ["YEAR"]}> : (!meld.date) -> i64
+      meld.yield %r : i64
+    } : !meld.relation<i64>
+    meld.yield %p : !meld.relation<i64>
+  }
+}
+
+// -----
+
+meld.plan version "0.99.0" {
+  meld.extension_urn @datetime "extension:io.substrait:functions_datetime"
+  meld.function @extract in @datetime "extract:req_date"
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["d"] : !meld.relation<!meld.date>
+    %p = meld.project %t {
+    ^bb0(%d: !meld.date):
+      // expected-error @+1 {{'meld.call' op expected a value for each enum argument's position}}
+      %r = "meld.call"(%d) <{callee = @extract, enumPositions = array<i32: 0>}>
+          : (!meld.date) -> i64
+      meld.yield %r : i64
+    } : !meld.relation<i64>
+    meld.yield %p : !meld.relation<i64>
+  }
+}

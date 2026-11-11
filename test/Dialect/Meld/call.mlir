@@ -82,6 +82,37 @@ meld.plan version "1.0.0" {
   }
 }
 
+// An enum argument stands where the function's definition puts it, and has
+// no type: the functional type is of the values alone.
+// CHECK-LABEL: meld.plan version "1.1.0"
+meld.plan version "1.1.0" {
+  meld.extension_urn @datetime "extension:io.substrait:functions_datetime"
+  meld.function @extract in @datetime "extract:req_date"
+  meld.function @extract_tz in @datetime "extract:req_req_ts_str"
+  meld.function @round in @datetime "round_temporal:ts_req_i64_req_ts"
+
+  meld.root names ["year", "week", "rounded"] {
+    %t = meld.named_table ["t"] columns ["d", "ts", "zone"]
+        : !meld.relation<!meld.date, !meld.timestamp<us>, !meld.varchar>
+    %projected = meld.project %t {
+    ^bb0(%d: !meld.date, %ts: !meld.timestamp<us>, %zone: !meld.varchar):
+      // CHECK: meld.call @extract(YEAR, %{{[[:alnum:]_]+}}) : (!meld.date) -> i64
+      %year = meld.call @extract(YEAR, %d) : (!meld.date) -> i64
+      // CHECK: meld.call @extract_tz(WEEK, ISO, %{{[[:alnum:]_]+}}, %{{[[:alnum:]_]+}})
+      // CHECK-SAME: : (!meld.timestamp<us>, !meld.varchar) -> i64
+      %week = meld.call @extract_tz(WEEK, ISO, %ts, %zone)
+          : (!meld.timestamp<us>, !meld.varchar) -> i64
+      %hour = meld.literal 1 : i64
+      // CHECK: meld.call @round(%{{[[:alnum:]_]+}}, FLOOR, %{{[[:alnum:]_]+}}, HOUR, %{{[[:alnum:]_]+}})
+      // CHECK-SAME: : (!meld.timestamp<us>, i64, !meld.timestamp<us>) -> !meld.timestamp<us>
+      %rounded = meld.call @round(%ts, FLOOR, %hour, HOUR, %ts)
+          : (!meld.timestamp<us>, i64, !meld.timestamp<us>) -> !meld.timestamp<us>
+      meld.yield %year, %week, %rounded : i64, i64, !meld.timestamp<us>
+    } : !meld.relation<i64, i64, !meld.timestamp<us>>
+    meld.yield %projected : !meld.relation<i64, i64, !meld.timestamp<us>>
+  }
+}
+
 // A call with no arguments is still a call; Substrait's `now` is one.
 // CHECK-LABEL: meld.plan version "2.0.0"
 meld.plan version "2.0.0" {

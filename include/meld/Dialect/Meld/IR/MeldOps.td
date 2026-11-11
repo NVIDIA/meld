@@ -457,20 +457,36 @@ def Meld_CallOp : Meld_Op<"call", [
         -> !meld.nullable<i64>
     ```
 
-    Substrait's type and enum function arguments are not in the dialect yet;
-    only value arguments are.
+    An enum argument, one of the choices the function's definition lists,
+    is written as a bare keyword where it stands among the arguments. It is
+    not a value and has no type, so the operands and the functional type
+    are of the value arguments alone:
+
+    ```mlir
+    %year = meld.call @extract(YEAR, %date) : (!meld.date) -> i64
+    ```
+
+    Substrait's type arguments are not in the dialect yet.
   }];
 
   let arguments = (ins
     FlatSymbolRefAttr:$callee,
     Variadic<Meld_ArgumentType>:$arguments,
+    OptionalAttr<DenseI32ArrayAttr>:$enumPositions,
+    OptionalAttr<StrArrayAttr>:$enumValues,
     OptionalAttr<DictionaryAttr>:$options);
 
   let results = (outs Meld_FieldType:$result);
 
   let assemblyFormat = [{
-    $callee `(` $arguments `)` (`options` $options^)? attr-dict
-    `:` functional-type($arguments, $result)
+    $callee `` custom<CallArguments>($arguments, $enumPositions, $enumValues)
+    (`options` $options^)? attr-dict `:` functional-type($arguments, $result)
+  }];
+
+  let extraClassDeclaration = [{
+    /// The enum argument at `position` among all of the call's arguments,
+    /// or nothing when the argument there is a value.
+    std::optional<StringRef> getEnumArgument(unsigned position);
   }];
 
   let hasVerifier = 1;

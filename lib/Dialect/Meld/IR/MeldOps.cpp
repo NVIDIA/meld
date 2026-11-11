@@ -648,7 +648,80 @@ static LogicalResult verifyOptions(Operation *op, DictionaryAttr options) {
   return success();
 }
 
-LogicalResult CallOp::verify() { return verifyOptions(*this, getOptionsAttr()); }
+/// Parses a call's arguments, values and enums in the order they stand, and
+/// keeps where each enum stood among them.
+static ParseResult parseCallArguments(OpAsmParser &parser,
+                                      SmallVectorImpl<OpAsmParser::UnresolvedOperand> &values,
+                                      DenseI32ArrayAttr &enumPositions, ArrayAttr &enumValues) {
+  SmallVector<int32_t> positions;
+  SmallVector<Attribute> enums;
+  auto parseArgument = [&]() -> ParseResult {
+    OpAsmParser::UnresolvedOperand value;
+    OptionalParseResult parsedValue = parser.parseOptionalOperand(value);
+    if (parsedValue.has_value()) {
+      values.push_back(value);
+      return *parsedValue;
+    }
+    StringRef keyword;
+    if (parser.parseOptionalKeyword(&keyword))
+      return parser.emitError(parser.getCurrentLocation(),
+                              "expected a value, or a keyword as an enum argument");
+    positions.push_back(values.size() + enums.size());
+    enums.push_back(parser.getBuilder().getStringAttr(keyword));
+    return success();
+  };
+  if (parser.parseCommaSeparatedList(AsmParser::Delimiter::Paren, parseArgument))
+    return failure();
+  if (!enums.empty()) {
+    enumPositions = parser.getBuilder().getDenseI32ArrayAttr(positions);
+    enumValues = parser.getBuilder().getArrayAttr(enums);
+  }
+  return success();
+}
+
+static void printCallArguments(OpAsmPrinter &printer, Operation *, OperandRange values,
+                               DenseI32ArrayAttr enumPositions, ArrayAttr enumValues) {
+  ArrayRef<int32_t> positions = enumPositions ? enumPositions.asArrayRef() : ArrayRef<int32_t>();
+  printer << '(';
+  unsigned value = 0, enumAt = 0;
+  for (unsigned position = 0; position < values.size() + positions.size(); ++position) {
+    if (position)
+      printer << ", ";
+    if (enumAt < positions.size() && positions[enumAt] == static_cast<int32_t>(position))
+      printer << cast<StringAttr>(enumValues[enumAt++]).getValue();
+    else
+      printer << values[value++];
+  }
+  printer << ')';
+}
+
+std::optional<StringRef> CallOp::getEnumArgument(unsigned position) {
+  if (!getEnumPositionsAttr())
+    return std::nullopt;
+  for (auto [at, value] : llvm::zip_equal(*getEnumPositions(), getEnumValuesAttr()))
+    if (at == static_cast<int32_t>(position))
+      return cast<StringAttr>(value).getValue();
+  return std::nullopt;
+}
+
+LogicalResult CallOp::verify() {
+  DenseI32ArrayAttr positions = getEnumPositionsAttr();
+  ArrayAttr values = getEnumValuesAttr();
+  if (bool(positions) != bool(values) ||
+      (positions && positions.size() != static_cast<int64_t>(values.size())))
+    return emitOpError() << "expected a value for each enum argument's position";
+  if (positions) {
+    int64_t arguments = getArguments().size() + positions.size();
+    int32_t previous = -1;
+    for (int32_t position : positions.asArrayRef()) {
+      if (position <= previous || position >= arguments)
+        return emitOpError() << "expected enum argument positions in order and among the "
+                             << arguments << " arguments, got " << positions;
+      previous = position;
+    }
+  }
+  return verifyOptions(*this, getOptionsAttr());
+}
 
 LogicalResult CallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   if (!symbolTable.lookupNearestSymbolFrom<FunctionOp>(*this, getCalleeAttr()))

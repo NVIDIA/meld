@@ -177,9 +177,17 @@ private:
   Expected<Value> importCast(const json::Object &cast, const Scope &scope);
   Expected<Value> importIfThen(const json::Object &ifThen, const Scope &scope);
 
-  /// The arguments of a call, which Substrait allows to be types and
-  /// enumerations as well as values, and the dialect does not.
-  Expected<SmallVector<Value>> importArguments(const json::Object &call, const Scope &scope);
+  /// A call's enum arguments, as `meld.call` holds them.
+  struct CallEnums {
+    SmallVector<int32_t> positions;
+    SmallVector<Attribute> values;
+  };
+
+  /// The value arguments of a call, and in `enums` the enumerations among
+  /// them with where each stands. Substrait allows types too, which the
+  /// dialect does not, and a caller passing no `enums` takes values alone.
+  Expected<SmallVector<Value>> importArguments(const json::Object &call, const Scope &scope,
+                                               CallEnums *enums = nullptr);
 
   /// Substrait's function options, as the dictionary `meld.call` and
   /// `meld.measure` carry.
@@ -409,8 +417,8 @@ Expected<Value> Importer::importLiteralExpression(const json::Object &literal) {
   return builder_.create<LiteralOp>(loc_, *value).getResult();
 }
 
-Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call,
-                                                       const Scope &scope) {
+Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call, const Scope &scope,
+                                                       CallEnums *enums) {
   SmallVector<Value> values;
 
   const json::Array *arguments = call.getArray("arguments");
@@ -419,10 +427,16 @@ Expected<SmallVector<Value>> Importer::importArguments(const json::Object &call,
       const json::Object *argument = entry.getAsObject();
       if (!argument)
         return meldsql::fail("a function argument that is not an object");
+      if (auto choice = argument->getString("enum"); choice && enums) {
+        enums->positions.push_back(values.size() + enums->values.size());
+        enums->values.push_back(builder_.getStringAttr(*choice));
+        continue;
+      }
       const json::Object *value = argument->getObject("value");
       if (!value)
-        return meldsql::fail("a function argument that is a type or an enumeration rather "
-                             "than a value");
+        return meldsql::fail(enums ? "a function argument that is a type rather than a value"
+                                   : "a function argument that is a type or an enumeration "
+                                     "rather than a value");
       auto imported = importExpression(*value, scope, /*stringAllowed=*/true);
       if (!imported)
         return imported.takeError();
@@ -484,7 +498,8 @@ Expected<Value> Importer::importScalarFunction(const json::Object &call, const S
   if (!resultType)
     return resultType.takeError();
 
-  auto arguments = importArguments(call, scope);
+  CallEnums enums;
+  auto arguments = importArguments(call, scope, &enums);
   if (!arguments)
     return arguments.takeError();
 
@@ -492,7 +507,15 @@ Expected<Value> Importer::importScalarFunction(const json::Object &call, const S
   if (!options)
     return options.takeError();
 
-  return builder_.create<CallOp>(loc_, *resultType, callee, *arguments, *options).getResult();
+  DenseI32ArrayAttr enumPositions;
+  ArrayAttr enumValues;
+  if (!enums.values.empty()) {
+    enumPositions = builder_.getDenseI32ArrayAttr(enums.positions);
+    enumValues = builder_.getArrayAttr(enums.values);
+  }
+  return builder_
+      .create<CallOp>(loc_, *resultType, callee, *arguments, enumPositions, enumValues, *options)
+      .getResult();
 }
 
 Expected<Value> Importer::importCast(const json::Object &cast, const Scope &scope) {
