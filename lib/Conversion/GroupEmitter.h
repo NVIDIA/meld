@@ -71,6 +71,11 @@ private:
   }
   ArrayRef<Type> fieldTypes() override { return outputFieldTypes_; }
   int32_t keyColumns() override { return static_cast<int32_t>(aggregates_.groupKeys()); }
+  int64_t keyWords() override {
+    return keyColumns() +
+           llvm::count_if(ArrayRef(outputFieldTypes_).take_front(keyColumns()),
+                          [](Type type) { return isa<VarcharType>(valueTypeOf(type)); });
+  }
   Value status() override { return status_; }
   ArrayRef<Value> measureIdentities() override { return measureIdentities_; }
   Value wordBuffer(int64_t words) override { return keys_.buffer(words); }

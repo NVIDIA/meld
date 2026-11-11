@@ -940,10 +940,11 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   if (failed(pipeline))
     return failure();
 
-  RelationType answered =
-      aggregateOp_ ? aggregateOp_.getResult().getType() : rootOp.getRelationType();
-  if (llvm::any_of(answered.getFieldTypes(),
-                   [](Type type) { return isa<VarcharType>(valueTypeOf(type)); }))
+  ArrayRef<Type> answered = rootOp.getRelationType().getFieldTypes();
+  if (aggregateOp_)
+    answered = aggregateOp_.getResult().getType().getFieldTypes().drop_front(
+        cast<YieldOp>(aggregateOp_.getKeys().front().getTerminator()).getValues().size());
+  if (llvm::any_of(answered, [](Type type) { return isa<VarcharType>(valueTypeOf(type)); }))
     return rootOp.emitError() << "no lowering for a unit answering strings yet";
 
   if (aggregateOp_ && failed(aggregates_.collectAccumulators(aggregateOp_)))

@@ -50,7 +50,7 @@ public:
     // the columns: one pointer, which the unit hands over unread.
     table_ = site_.bufferPointerAt(site_.fieldTypes().size() * ExecutionUnitABI::pointersPerColumn +
                                    descriptorPointerOffset);
-    keyWords_ = site_.wordBuffer(site_.keyColumns());
+    keyWords_ = site_.wordBuffer(site_.keyWords());
 
     // Where every measure of a new group starts. It is the same at every
     // row, so it is written once here and read at every claim.

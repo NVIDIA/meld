@@ -65,6 +65,10 @@ public:
   /// whatever the storage hands it.
   virtual int32_t keyColumns() = 0;
 
+  /// How many words the keys are packed into: one each, and two for a
+  /// string.
+  virtual int64_t keyWords() = 0;
+
   /// The word the unit reports through, which is how a table says it is
   /// full.
   virtual Value status() = 0;
@@ -78,8 +82,8 @@ public:
   /// array serves every row, so this belongs above the loops.
   virtual Value wordBuffer(int64_t words) = 0;
 
-  /// Writes `values` into `buffer`, a word each, and answers the mask of
-  /// which of them are NULL.
+  /// Writes `values` into `buffer`, a word each and a string's view as its
+  /// pointer and length, and answers the mask of which of them are NULL.
   virtual Value packWords(Value buffer, ArrayRef<FieldValue> values) = 0;
 
   /// A declaration of one of the runtime's functions, added to the module

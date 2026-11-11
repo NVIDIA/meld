@@ -96,7 +96,10 @@ func::FuncOp RowKeys::packFunc(ArrayRef<FieldValue> values) {
     nameStream << "_";
     if (value.nullable())
       nameStream << "nullable_";
-    nameStream << value.payload.getType();
+    if (isa<LLVM::LLVMStructType>(value.payload.getType()))
+      nameStream << "view";
+    else
+      nameStream << value.payload.getType();
 
     argumentTypes.push_back(value.payload.getType());
     if (value.nullable())
@@ -109,11 +112,28 @@ func::FuncOp RowKeys::packFunc(ArrayRef<FieldValue> values) {
         unsigned argument = 1;
 
         Value nulls = context_.constantI64(0);
+        int64_t word = 0;
+        auto store = [&](function_ref<Value()> bits) {
+          Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer,
+                                                  ValueRange{context_.constantI64(word++)});
+          builder_.create<LLVM::StoreOp>(loc_, bits(), at);
+        };
         for (auto [position, value] : llvm::enumerate(values)) {
           Value payload = entry->getArgument(argument++);
-          Value at = builder_.create<LLVM::GEPOp>(loc_, pointer, i64, buffer,
-                                                  ValueRange{context_.constantI64(position)});
-          builder_.create<LLVM::StoreOp>(loc_, valueBits(payload), at);
+          if (isa<LLVM::LLVMStructType>(payload.getType())) {
+            store([&]() -> Value {
+              Value bytes =
+                  builder_.create<LLVM::ExtractValueOp>(loc_, payload, ArrayRef<int64_t>{0});
+              return builder_.create<LLVM::PtrToIntOp>(loc_, i64, bytes);
+            });
+            store([&]() -> Value {
+              Value length =
+                  builder_.create<LLVM::ExtractValueOp>(loc_, payload, ArrayRef<int64_t>{1});
+              return builder_.create<arith::ExtUIOp>(loc_, i64, length);
+            });
+          } else {
+            store([&] { return valueBits(payload); });
+          }
 
           if (!value.nullable())
             continue;

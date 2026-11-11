@@ -45,9 +45,10 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
   auto fieldTypes = aggregate.getResult().getType().getFieldTypes();
   unitFieldTypes_ = llvm::to_vector(fieldTypes.take_front(groupKeys_));
 
-  // A key is handed over as a word.
+  // A key is handed over as a word, or a string as its view.
   for (Type keyType : unitFieldTypes_)
-    if (context_.payloadType(keyType).getIntOrFloatBitWidth() > 64)
+    if (!isa<VarcharType>(valueTypeOf(keyType)) &&
+        context_.payloadType(keyType).getIntOrFloatBitWidth() > 64)
       return aggregate.emitError()
              << "no lowering for a group key of " << keyType << ", which is wider than 64 bits";
 

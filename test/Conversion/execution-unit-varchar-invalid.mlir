@@ -1,29 +1,11 @@
 // RUN: meld-opt %s --meld-to-execution-unit --split-input-file --verify-diagnostics
 
-// A unit reads strings and does not yet write them, so none answers one,
-// as a row or as a group's key.
+// A unit answers strings only as a group's key, not yet as a row.
 meld.plan version "0.99.0" {
   // expected-error @+1 {{no lowering for a unit answering strings yet}}
   meld.root names ["s"] {
     %t = meld.named_table ["t"] columns ["s"] : !meld.relation<!meld.varchar>
     meld.yield %t : !meld.relation<!meld.varchar>
-  }
-}
-
-// -----
-
-meld.plan version "0.99.0" {
-  // expected-error @+1 {{no lowering for a unit answering strings yet}}
-  meld.root names ["s"] {
-    %t = meld.named_table ["t"] columns ["s"] : !meld.relation<!meld.varchar>
-    %groups = meld.aggregate %t keys {
-    ^bb0(%s: !meld.varchar):
-      meld.yield %s : !meld.varchar
-    } measures {
-    ^bb0(%s: !meld.varchar):
-      meld.yield
-    } : !meld.relation<!meld.varchar>
-    meld.yield %groups : !meld.relation<!meld.varchar>
   }
 }
 
