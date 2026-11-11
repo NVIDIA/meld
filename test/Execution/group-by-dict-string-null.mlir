@@ -12,13 +12,13 @@
 
 // CHECK:      flag:
 // CHECK:      "A",
-// CHECK-NEXT: null,
-// CHECK-NEXT: "N"
+// CHECK-NEXT: "N",
+// CHECK-NEXT: null
 
 // CHECK:      quantity:
 // CHECK:      12,
-// CHECK-NEXT: 8,
-// CHECK-NEXT: 11
+// CHECK-NEXT: 11,
+// CHECK-NEXT: 8
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
@@ -38,7 +38,12 @@ meld.plan version "0.99.0" {
       meld.yield %total : !meld.nullable<f64>
     } : !meld.relation<!meld.nullable<!meld.dict_string<"returnflag">>, !meld.nullable<f64>>
 
-    meld.yield %grouped
+    %ordered = meld.sort %grouped {
+    ^bb0(%flag: !meld.nullable<!meld.dict_string<"returnflag">>, %quantity: !meld.nullable<f64>):
+      meld.yield %quantity : !meld.nullable<f64>
+    } directions [desc_nulls_last]
+
+    meld.yield %ordered
         : !meld.relation<!meld.nullable<!meld.dict_string<"returnflag">>, !meld.nullable<f64>>
   }
 }

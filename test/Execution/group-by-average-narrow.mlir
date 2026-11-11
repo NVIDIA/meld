@@ -65,6 +65,11 @@ meld.plan version "0.99.0" {
           : !meld.nullable<i32>, !meld.nullable<f32>
     } : !meld.relation<i8, !meld.nullable<i32>, !meld.nullable<f32>>
 
-    meld.yield %grouped : !meld.relation<i8, !meld.nullable<i32>, !meld.nullable<f32>>
+    %ordered = meld.sort %grouped {
+    ^bb0(%flag: i8, %mean_partkey: !meld.nullable<i32>, %mean_discount: !meld.nullable<f32>):
+      meld.yield %flag : i8
+    } directions [asc_nulls_last]
+
+    meld.yield %ordered : !meld.relation<i8, !meld.nullable<i32>, !meld.nullable<f32>>
   }
 }

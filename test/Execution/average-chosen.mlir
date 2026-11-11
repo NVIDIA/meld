@@ -31,8 +31,8 @@
 // CHECK: flag: int8 not null
 
 // CHECK:      mean:
-// CHECK:      10.333333333333334,
-// CHECK-NEXT: 5.5,
+// CHECK:      5.5,
+// CHECK-NEXT: 10.333333333333334,
 // CHECK-NEXT: 3.5,
 // CHECK-NEXT: 4.5
 
@@ -71,6 +71,11 @@ meld.plan version "0.99.0" {
       meld.yield %mean, %flag : !meld.nullable<f64>, i8
     } : !meld.relation<!meld.nullable<f64>, i8>
 
-    meld.yield %chosen : !meld.relation<!meld.nullable<f64>, i8>
+    %ordered = meld.sort %chosen {
+    ^bb0(%mean: !meld.nullable<f64>, %flag: i8):
+      meld.yield %flag, %mean : i8, !meld.nullable<f64>
+    } directions [asc_nulls_last, asc_nulls_last]
+
+    meld.yield %ordered : !meld.relation<!meld.nullable<f64>, i8>
   }
 }

@@ -4,8 +4,7 @@
 // table — the output buffers, one slot per row — but it is in the card's
 // memory and every lane of the launch is reaching into it at once: a slot
 // is claimed with one atomic and a measure folded with another. The
-// answers are the same either way, and in the same order, because the same
-// keys hash to the same slots.
+// answers are the same either way.
 //
 // RUN: meld-run %S/group-by.mlir --target gpu \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv | FileCheck %s
@@ -60,34 +59,10 @@
 //
 // RUN: meld-run %S/group-by-chosen.mlir --target gpu \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
-// RUN:   | FileCheck %s --check-prefix=CHOSEN
+// RUN:   | FileCheck %S/group-by-chosen.mlir
 // RUN: meld-run %S/group-by-chosen.mlir --target gpu --gpu-block-size 1 \
 // RUN:   --gpu-grid-size 1 --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
-// RUN:   | FileCheck %s --check-prefix=CHOSEN
-
-// CHOSEN:      quantity:
-// CHOSEN:      31,
-// CHOSEN-NEXT: 11,
-// CHOSEN-NEXT: 7,
-// CHOSEN-NEXT: 9
-
-// CHOSEN:      flag:
-// CHOSEN:      0,
-// CHOSEN-NEXT: 0,
-// CHOSEN-NEXT: 1,
-// CHOSEN-NEXT: 1
-
-// CHOSEN:      lines:
-// CHOSEN:      3,
-// CHOSEN-NEXT: 2,
-// CHOSEN-NEXT: 2,
-// CHOSEN-NEXT: 2
-
-// CHOSEN:      flag_again:
-// CHOSEN:      0,
-// CHOSEN-NEXT: 0,
-// CHOSEN-NEXT: 1,
-// CHOSEN-NEXT: 1
+// RUN:   | FileCheck %S/group-by-chosen.mlir
 
 // An average per group is two of the table's columns and two atomics a
 // row, neither of which is an average: a lane adds the value into the
@@ -246,14 +221,14 @@
 
 // NULLKEY:      flag:
 // NULLKEY:      0,
-// NULLKEY-NEXT: null,
-// NULLKEY-NEXT: 1
+// NULLKEY-NEXT: 1,
+// NULLKEY-NEXT: null
 // NULLKEY-NEXT: ]
 
 // NULLKEY:      quantity:
 // NULLKEY:      12,
-// NULLKEY-NEXT: 8,
-// NULLKEY-NEXT: 11
+// NULLKEY-NEXT: 11,
+// NULLKEY-NEXT: 8
 
 // A dictionary code is a key the card compares like any other integer, and
 // the strings it stands for are read off afterwards on this machine, where

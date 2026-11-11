@@ -159,31 +159,10 @@
 //
 // RUN: meld-run %S/group-by-chosen.mlir --target cudf \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
-// RUN:   | FileCheck %s --check-prefix=CHOSEN
+// RUN:   | FileCheck %S/group-by-chosen.mlir
 // RUN: meld-run %S/group-by-sort.mlir --target cudf \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-returns.csv \
 // RUN:   | FileCheck %s --check-prefix=SORT
-
-// CHOSEN:      quantity:
-// CHOSEN:      31,
-// CHOSEN-NEXT: 11,
-// CHOSEN-NEXT: 7,
-// CHOSEN-NEXT: 9
-// CHOSEN:      flag:
-// CHOSEN:      0,
-// CHOSEN-NEXT: 0,
-// CHOSEN-NEXT: 1,
-// CHOSEN-NEXT: 1
-// CHOSEN:      lines:
-// CHOSEN:      3,
-// CHOSEN-NEXT: 2,
-// CHOSEN-NEXT: 2,
-// CHOSEN-NEXT: 2
-// CHOSEN:      flag_again:
-// CHOSEN:      0,
-// CHOSEN-NEXT: 0,
-// CHOSEN-NEXT: 1,
-// CHOSEN-NEXT: 1
 
 // SORT:      flag:
 // SORT:      1,

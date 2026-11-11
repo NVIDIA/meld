@@ -39,10 +39,10 @@ public:
   FieldValue canonical(FieldValue key);
 
   /// Writes `values` into `buffer`, a word each and a string's view as its
-  /// pointer and length, and answers with the
-  /// mask of which of them are NULL. One function serves every row of a
-  /// shape, so the name carries the types packed and which of them admit
-  /// NULL, that being all the packing depends on.
+  /// pointer and length, and answers with the mask of which of them are
+  /// NULL. One function serves every row of a shape, so the name carries the
+  /// types packed and which of them admit NULL, that being all the packing
+  /// depends on.
   Value pack(Value buffer, ArrayRef<FieldValue> values);
 
 private:

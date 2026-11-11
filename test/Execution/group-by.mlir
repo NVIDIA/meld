@@ -96,7 +96,13 @@ meld.plan version "0.99.0" {
           : !meld.nullable<f64>, !meld.nullable<f64>, i64
     } : !meld.relation<i8, i8, !meld.nullable<f64>, !meld.nullable<f64>, i64>
 
-    meld.yield %grouped
+    %ordered = meld.sort %grouped {
+    ^bb0(%flag: i8, %status: i8, %measure1: !meld.nullable<f64>, %measure2: !meld.nullable<f64>,
+         %measure3: i64):
+      meld.yield %flag, %status : i8, i8
+    } directions [asc_nulls_last, asc_nulls_last]
+
+    meld.yield %ordered
         : !meld.relation<i8, i8, !meld.nullable<f64>, !meld.nullable<f64>, i64>
   }
 }

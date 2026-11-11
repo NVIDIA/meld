@@ -56,7 +56,13 @@ meld.plan version "0.99.0" {
     } : !meld.relation<i8, i8, !meld.nullable<!meld.decimal<38, 2>>,
                        !meld.nullable<!meld.decimal<38, 2>>>
 
-    meld.yield %grouped
+    %ordered = meld.sort %grouped {
+    ^bb0(%flag: i8, %status: i8, %revenue: !meld.nullable<!meld.decimal<38, 2>>,
+         %scaled: !meld.nullable<!meld.decimal<38, 2>>):
+      meld.yield %flag, %status : i8, i8
+    } directions [asc_nulls_last, asc_nulls_last]
+
+    meld.yield %ordered
         : !meld.relation<i8, i8, !meld.nullable<!meld.decimal<38, 2>>,
                          !meld.nullable<!meld.decimal<38, 2>>>
   }

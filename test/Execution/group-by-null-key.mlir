@@ -17,14 +17,14 @@
 
 // CHECK:      flag:
 // CHECK:      0,
-// CHECK-NEXT: null,
-// CHECK-NEXT: 1
+// CHECK-NEXT: 1,
+// CHECK-NEXT: null
 // CHECK-NEXT: ]
 
 // CHECK:      quantity:
 // CHECK:      12,
-// CHECK-NEXT: 8,
-// CHECK-NEXT: 11
+// CHECK-NEXT: 11,
+// CHECK-NEXT: 8
 
 // CHECK:      lines:
 // CHECK:      2,
@@ -52,7 +52,12 @@ meld.plan version "0.99.0" {
       meld.yield %total, %lines : !meld.nullable<f64>, i64
     } : !meld.relation<!meld.nullable<i8>, !meld.nullable<f64>, i64>
 
-    meld.yield %grouped
+    %ordered = meld.sort %grouped {
+    ^bb0(%flag: !meld.nullable<i8>, %quantity: !meld.nullable<f64>, %lines: i64):
+      meld.yield %flag : !meld.nullable<i8>
+    } directions [asc_nulls_last]
+
+    meld.yield %ordered
         : !meld.relation<!meld.nullable<i8>, !meld.nullable<f64>, i64>
   }
 }

@@ -31,8 +31,8 @@
 // CHECK: flag_again: int8 not null
 
 // CHECK:      quantity:
-// CHECK:      31,
-// CHECK-NEXT: 11,
+// CHECK:      11,
+// CHECK-NEXT: 31,
 // CHECK-NEXT: 7,
 // CHECK-NEXT: 9
 
@@ -45,8 +45,8 @@
 // A NULL quantity is in no total but is in its group, so the group of
 // flag 1 and status 0 counts two lines over three rows.
 // CHECK:      lines:
-// CHECK:      3,
-// CHECK-NEXT: 2,
+// CHECK:      2,
+// CHECK-NEXT: 3,
 // CHECK-NEXT: 2,
 // CHECK-NEXT: 2
 
@@ -87,6 +87,11 @@ meld.plan version "0.99.0" {
           : !meld.nullable<f64>, i8, i64, i8
     } : !meld.relation<!meld.nullable<f64>, i8, i64, i8>
 
-    meld.yield %chosen : !meld.relation<!meld.nullable<f64>, i8, i64, i8>
+    %ordered = meld.sort %chosen {
+    ^bb0(%total: !meld.nullable<f64>, %flag: i8, %lines: i64, %flag_again: i8):
+      meld.yield %flag, %total : i8, !meld.nullable<f64>
+    } directions [asc_nulls_last, asc_nulls_last]
+
+    meld.yield %ordered : !meld.relation<!meld.nullable<f64>, i8, i64, i8>
   }
 }
