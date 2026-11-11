@@ -123,6 +123,10 @@ private:
   FailureOr<FieldValue> emitNot(const Call &call);
   FailureOr<FieldValue> emitAndOr(const Call &call);
 
+  /// Substrait's `extract` of a part of a date, through the runtime's
+  /// Dates.h.
+  FailureOr<FieldValue> emitExtract(const Call &call);
+
   /// A call over strings, from StringExpressions.cpp.
   FailureOr<FieldValue> emitStringCall(const Call &call);
 

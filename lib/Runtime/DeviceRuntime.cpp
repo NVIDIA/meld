@@ -20,6 +20,10 @@
 #if MELD_ENABLE_DEVICE_RUNTIME
 namespace {
 
+const char datesPtx[] =
+#include "meld/Runtime/DatesPtx.inc"
+    ;
+
 const char groupTablePtx[] =
 #include "meld/Runtime/GroupTablePtx.inc"
     ;
@@ -32,7 +36,7 @@ const char stringsPtx[] =
 #include "meld/Runtime/StringsPtx.inc"
     ;
 
-const char *const modules[] = {groupTablePtx, joinTablePtx, stringsPtx};
+const char *const modules[] = {datesPtx, groupTablePtx, joinTablePtx, stringsPtx};
 
 } // namespace
 #endif

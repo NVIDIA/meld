@@ -8,6 +8,8 @@
 
 #include "RowExpressionEmitter.h"
 
+#include "meld/Support/Fatal.h"
+
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -340,6 +342,26 @@ FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, Value payload)
       .getResult();
 }
 
+//===----------------------------------------------------------------------===//
+// Dates
+//===----------------------------------------------------------------------===//
+
+// Substrait's `extract` names the part of the date it takes first.
+FailureOr<FieldValue> RowExpressionEmitter::emitExtract(const Call &call) {
+  std::optional<StringRef> component = CallOp(call.op).getEnumArgument(0);
+  if (!component)
+    fatal("'extract' names the part of the date it takes first");
+  if (*component != "YEAR")
+    return call.emitError() << "no lowering for 'extract' of " << *component;
+
+  Type i64 = builder_.getI64Type();
+  LLVM::LLVMFuncOp callee =
+      context_.runtimeFunction("meld_year_of_date", i64, {builder_.getI32Type()});
+  Value year =
+      builder_.create<LLVM::CallOp>(loc_, callee, ValueRange{call.operands[0]}).getResult();
+  return withStrictNullFlag(call, year);
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
   auto functionOp = context_.planSymbols().lookup<FunctionOp>(callOp.getCallee());
   if (!functionOp)
@@ -379,6 +401,8 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
     return emitNot(call);
   if (name == "and" || name == "or")
     return emitAndOr(call);
+  if (name == "extract")
+    return emitExtract(call);
   return callOp.emitError() << "no lowering for the function '" << key << "'";
 }
 

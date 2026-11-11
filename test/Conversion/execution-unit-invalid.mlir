@@ -20,6 +20,25 @@ meld.plan version "0.99.0" {
 
 // -----
 
+// The year is the only part of a date `extract` takes so far.
+meld.plan version "0.99.0" {
+  meld.extension_urn @datetime "urn:datetime"
+  meld.function @extract in @datetime "extract:req_date"
+
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["d"] : !meld.relation<!meld.date>
+    %p = meld.project %t {
+    ^bb0(%d: !meld.date):
+      // expected-error @+1 {{no lowering for 'extract' of MONTH}}
+      %month = meld.call @extract(MONTH, %d) : (!meld.date) -> i64
+      meld.yield %month : i64
+    } : !meld.relation<i64>
+    meld.yield %p : !meld.relation<i64>
+  }
+}
+
+// -----
+
 // A grouped measure keeps its running total in its output column and the
 // flag saying it has seen a row in that column's validity bit, so a column
 // admitting no NULL has nowhere to keep the flag. Nor could it answer for

@@ -8,6 +8,7 @@
 
 #include "meld/Runtime/RuntimeSymbols.h"
 
+#include "meld/Runtime/Dates.h"
 #include "meld/Runtime/GroupTable.h"
 #include "meld/Runtime/JoinTable.h"
 #include "meld/Runtime/Strings.h"
@@ -30,6 +31,7 @@ std::vector<RuntimeSymbol> &registry() {
       {"meld_like", reinterpret_cast<void *>(&meld_like)},
       {"meld_contains", reinterpret_cast<void *>(&meld_contains)},
       {"meld_substring", reinterpret_cast<void *>(&meld_substring)},
+      {"meld_year_of_date", reinterpret_cast<void *>(&meld_year_of_date)},
   };
   return *symbols;
 }
