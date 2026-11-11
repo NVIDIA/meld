@@ -46,6 +46,15 @@ MELD_RT int32_t meld_like(const uint8_t *text, int32_t length, const uint8_t *pa
 MELD_RT int32_t meld_contains(const uint8_t *text, int32_t length, const uint8_t *needed,
                               int32_t neededLength);
 
+/// The bytes of the `length` at `text` that DuckDB's `substring(text,
+/// offset, count)` picks, counting characters as UTF-8 writes them: the
+/// first of them in the low 32 bits of the answer, and how many there are
+/// in the high 32. `offset` counts from 1, or back from the end when it is
+/// negative, and 0 is the place before the first character; a negative
+/// `count` takes the characters before `offset` rather than from it. What
+/// falls outside the text is not picked.
+MELD_RT uint64_t meld_substring(const uint8_t *text, int32_t length, int64_t offset, int64_t count);
+
 } // extern "C"
 
 #endif // MELD_RUNTIME_STRINGS_H

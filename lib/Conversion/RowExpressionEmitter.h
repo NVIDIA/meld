@@ -151,6 +151,9 @@ private:
   Value endsAs(Value text, Value end, bool atStart);
   func::FuncOp endsAsFunc(bool atStart);
 
+  /// DuckDB's `substring`, as a view of the bytes the string already has.
+  FieldValue emitSubstring(const Call &call);
+
   FailureOr<FieldValue> emitCast(CastOp castOp);
   FailureOr<FieldValue> emitIfThen(IfThenOp ifThenOp);
 

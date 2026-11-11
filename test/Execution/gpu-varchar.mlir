@@ -13,6 +13,8 @@
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-shipmodes.csv | FileCheck %s --check-prefix=LITERAL
 // RUN: meld-run %S/varchar-like.mlir --target gpu --chunk-rows 3 \
 // RUN:   --table tpch.orders=%S/Inputs/orders-comments.csv | FileCheck %s --check-prefix=LIKE
+// RUN: meld-run %S/varchar-substring.mlir --target gpu --chunk-rows 3 \
+// RUN:   --table tpch.customer=%S/Inputs/customer-phones.csv | FileCheck %s --check-prefix=SUBSTRING
 
 // FILTER: ----
 // FILTER: keys:
@@ -38,3 +40,18 @@
 // LIKE: 128
 // LIKE: any_between:
 // LIKE: 384
+
+// SUBSTRING: country:
+// SUBSTRING: 135
+// SUBSTRING: by_character:
+// SUBSTRING: 64
+// SUBSTRING: from_end:
+// SUBSTRING: 1
+// SUBSTRING: at_zero:
+// SUBSTRING: 161
+// SUBSTRING: backwards:
+// SUBSTRING: 129
+// SUBSTRING: rest:
+// SUBSTRING: 4
+// SUBSTRING: past_end:
+// SUBSTRING: 160

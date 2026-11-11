@@ -114,8 +114,42 @@ Value RowExpressionEmitter::endsAs(Value text, Value end, bool atStart) {
       .getResult(0);
 }
 
+// DuckDB's `substring` without a count takes as many characters as it can
+// hold a count of, which is every one there is.
+FieldValue RowExpressionEmitter::emitSubstring(const Call &call) {
+  Type i32 = builder_.getI32Type(), i64 = builder_.getI64Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  auto widened = [&](Value position) -> Value {
+    if (position.getType() == i64)
+      return position;
+    return builder_.create<arith::ExtSIOp>(loc_, i64, position);
+  };
+  auto [bytes, length] = context_.bytesAndLength(call.operands[0]);
+  Value offset = widened(call.operands[1]);
+  Value count = call.operands.size() == 3
+                    ? widened(call.operands[2])
+                    : context_.constantOf(builder_.getI64IntegerAttr(UINT32_MAX));
+
+  LLVM::LLVMFuncOp callee =
+      context_.runtimeFunction("meld_substring", i64, {pointer, i32, i64, i64});
+  Value picked =
+      builder_.create<LLVM::CallOp>(loc_, callee, ValueRange{bytes, length, offset, count})
+          .getResult();
+  Value first = builder_.create<arith::TruncIOp>(loc_, i32, picked);
+  Value taken = builder_.create<arith::TruncIOp>(
+      loc_, i32,
+      builder_.create<arith::ShRUIOp>(loc_, picked,
+                                      context_.constantOf(builder_.getI64IntegerAttr(32))));
+  Value start =
+      builder_.create<LLVM::GEPOp>(loc_, pointer, builder_.getI8Type(), bytes,
+                                   ValueRange{builder_.create<arith::ExtSIOp>(loc_, i64, first)});
+  return withStrictNullFlag(call, context_.stringView(start, taken));
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitStringCall(const Call &call) {
   StringRef name = call.name;
+  if (name == "substring")
+    return emitSubstring(call);
   bool ordering = name == "lt" || name == "lte" || name == "gt" || name == "gte";
   bool matching =
       name == "like" || name == "starts_with" || name == "ends_with" || name == "contains";

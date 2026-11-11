@@ -58,3 +58,44 @@ MELD_RT int32_t meld_contains(const uint8_t *text, int32_t length, const uint8_t
   }
   return 0;
 }
+
+/// Whether `byte` starts a character rather than continuing one.
+MELD_RT static bool startsCharacter(uint8_t byte) { return (byte & 0xC0) != 0x80; }
+
+/// The byte character `character` of the `length` at `text` starts at, or
+/// `length` when there are not that many.
+MELD_RT static int32_t byteOfCharacter(const uint8_t *text, int32_t length, int64_t character) {
+  for (int32_t at = 0; at < length; ++at)
+    if (startsCharacter(text[at]) && character-- == 0)
+      return at;
+  return length;
+}
+
+// The characters picked are first found as a range [start, end) of them,
+// and only then as bytes, which takes one pass from the front, and one more
+// to count them when `offset` counts from the end.
+MELD_RT uint64_t meld_substring(const uint8_t *text, int32_t length, int64_t offset,
+                                int64_t count) {
+  int64_t start = offset > 0 ? offset - 1 : offset;
+  if (offset == 0)
+    --count;
+  if (count == 0 || (offset == 0 && count < 0))
+    return 0;
+  int64_t end = count > 0 ? start + count : start;
+  if (count < 0)
+    start += count;
+  if (offset < 0) {
+    int64_t characters = 0;
+    for (int32_t at = 0; at < length; ++at)
+      characters += startsCharacter(text[at]);
+    start += characters;
+    end += characters;
+  }
+  start = start < 0 ? 0 : start;
+  if (end <= start)
+    return 0;
+
+  int32_t first = byteOfCharacter(text, length, start);
+  int32_t taken = byteOfCharacter(text + first, length - first, end - start);
+  return static_cast<uint64_t>(static_cast<uint32_t>(taken)) << 32 | static_cast<uint32_t>(first);
+}

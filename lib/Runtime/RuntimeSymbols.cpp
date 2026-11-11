@@ -29,6 +29,7 @@ std::vector<RuntimeSymbol> &registry() {
       {"meld_compare_strings", reinterpret_cast<void *>(&meld_compare_strings)},
       {"meld_like", reinterpret_cast<void *>(&meld_like)},
       {"meld_contains", reinterpret_cast<void *>(&meld_contains)},
+      {"meld_substring", reinterpret_cast<void *>(&meld_substring)},
   };
   return *symbols;
 }
