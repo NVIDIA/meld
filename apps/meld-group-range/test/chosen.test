@@ -21,10 +21,12 @@
 # MIXED-NEXT: 160,
 # MIXED-NEXT: 75
 # MIXED:      quarter: int32 not null
-# MIXED-DAG:  1,
-# MIXED-DAG:  4
-# MIXED-DAG:  435,
-# MIXED-DAG:  75
+# MIXED:      quarter:
+# MIXED:      1,
+# MIXED-NEXT: 4
+# MIXED:      total:
+# MIXED:      435,
+# MIXED-NEXT: 75
 
 # The month still goes through range: a range too small for it stops the plan.
 # RUN: not meld-group-range-run %S/Inputs/two-ranges.mlir \
@@ -41,6 +43,7 @@
 # RUN:   --range o_month=1:12 | FileCheck %s --check-prefix=HASH
 
 # HASH:      month: int32 not null
-# HASH-DAG:  1,
-# HASH-DAG:  3,
-# HASH-DAG:  12
+# HASH:      month:
+# HASH:      1,
+# HASH-NEXT: 3,
+# HASH-NEXT: 12

@@ -22,7 +22,12 @@ meld.plan version "0.99.0" {
       meld.yield %sum : !meld.nullable<f64>
     } : !meld.relation<i32, !meld.nullable<f64>>
 
-    meld.yield %grouped : !meld.relation<i32, !meld.nullable<f64>>
+    %ordered = meld.sort %grouped {
+    ^bb0(%month: i32, %total: !meld.nullable<f64>):
+      meld.yield %month : i32
+    } directions [asc_nulls_last]
+
+    meld.yield %ordered : !meld.relation<i32, !meld.nullable<f64>>
   }
 
   meld.root names ["quarter", "total"] {
@@ -40,6 +45,11 @@ meld.plan version "0.99.0" {
       meld.yield %sum : !meld.nullable<f64>
     } : !meld.relation<i32, !meld.nullable<f64>>
 
-    meld.yield %grouped : !meld.relation<i32, !meld.nullable<f64>>
+    %ordered = meld.sort %grouped {
+    ^bb0(%quarter: i32, %total: !meld.nullable<f64>):
+      meld.yield %quarter : i32
+    } directions [asc_nulls_last]
+
+    meld.yield %ordered : !meld.relation<i32, !meld.nullable<f64>>
   }
 }

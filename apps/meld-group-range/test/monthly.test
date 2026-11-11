@@ -25,9 +25,7 @@
 # CHECK: total: double
 # CHECK: orders: int64 not null
 
-# A slot is its key, so the groups come out in the order the keys run in
-# rather than the order the rows arrived in: January before March before
-# December, though the first row read was a March one.
+# Sorted by month.
 # CHECK:      month:
 # CHECK:      1,
 # CHECK-NEXT: 3,

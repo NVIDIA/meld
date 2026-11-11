@@ -25,6 +25,11 @@ meld.plan version "0.99.0" {
       meld.yield %month, %orders : i32, i64
     } : !meld.relation<i32, i64>
 
-    meld.yield %chosen : !meld.relation<i32, i64>
+    %ordered = meld.sort %chosen {
+    ^bb0(%month: i32, %orders: i64):
+      meld.yield %month : i32
+    } directions [asc_nulls_last]
+
+    meld.yield %ordered : !meld.relation<i32, i64>
   }
 }

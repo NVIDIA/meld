@@ -49,11 +49,12 @@ struct Arguments {
   int repeat = 1;
   bool checkOnly = false;
   bool renameColumns = false;
+  bool byRow = false;
 };
 
 const char *usage = "usage: meld-velox-run <plan> --library <path> --table <path>\n"
                     "         [--batch-rows <n>] [--jobs <n>] [--target cpu|gpu|cudf]\n"
-                    "         [--repeat <n>] [--check] [--rename-columns]\n";
+                    "         [--repeat <n>] [--check] [--rename-columns] [--rows]\n";
 
 bool parse(int argc, char **argv, Arguments &arguments) {
   for (int index = 1; index < argc; ++index) {
@@ -84,6 +85,8 @@ bool parse(int argc, char **argv, Arguments &arguments) {
       arguments.checkOnly = true;
     else if (argument == "--rename-columns")
       arguments.renameColumns = true;
+    else if (argument == "--rows")
+      arguments.byRow = true;
     else if (!argument.starts_with("--") && arguments.plan.empty())
       arguments.plan = argument;
     else
@@ -168,6 +171,20 @@ arrow::Result<std::shared_ptr<arrow::Table>> readCsv(const std::string &path,
   if (schema->num_fields() == 0)
     return table->SelectColumns({});
   return table->RenameColumns(schema->field_names());
+}
+
+/// One line per row, its values separated by commas, so that a test can
+/// check the rows as a set.
+arrow::Status printRows(const arrow::RecordBatch &batch) {
+  for (int64_t row = 0; row < batch.num_rows(); ++row) {
+    for (int column = 0; column < batch.num_columns(); ++column) {
+      ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Scalar> value,
+                            batch.column(column)->GetScalar(row));
+      std::cout << (column ? ", " : "") << value->ToString();
+    }
+    std::cout << "\n";
+  }
+  return arrow::Status::OK();
 }
 
 } // namespace
@@ -270,6 +287,12 @@ int main(int argc, char **argv) {
       return failWith("cannot read the answer: " + imported.status().ToString());
     answered = *imported;
   }
-  std::cout << answered->schema()->ToString() << "\n" << answered->ToString() << "\n";
+  std::cout << answered->schema()->ToString() << "\n";
+  if (!arguments.byRow) {
+    std::cout << answered->ToString() << "\n";
+    return 0;
+  }
+  if (arrow::Status status = printRows(*answered); !status.ok())
+    return failWith("cannot print the answer: " + status.ToString());
   return 0;
 }

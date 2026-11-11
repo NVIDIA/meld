@@ -12,16 +12,7 @@
 # Q6: 1718.742
 
 # RUN: meld-velox-run %S/Inputs/written-by-velox.mlir --library %meld_velox_library \
-# RUN:   --table %S/Inputs/lineitem.csv --target gpu | FileCheck %s --check-prefix=VELOX
-# VELOX:      o0:
-# VELOX:      1,
-# VELOX-NEXT: 2
-# VELOX:      o1:
-# VELOX:      1587.821,
-# VELOX-NEXT: 100
-# VELOX:      o2:
-# VELOX:      2,
-# VELOX-NEXT: 1
-# VELOX:      o3:
-# VELOX:      510.548,
-# VELOX-NEXT: 100
+# RUN:   --table %S/Inputs/lineitem.csv --target gpu --rows \
+# RUN:   | FileCheck %s --check-prefix=VELOX
+# VELOX-DAG:  {{^}}1, 1587.821, 2, 510.548{{$}}
+# VELOX-DAG:  {{^}}2, 100, 1, 100{{$}}
