@@ -33,9 +33,14 @@
 // RUN:   --table tpch.orderlines=%S/Inputs/orderlines.csv \
 // RUN:   | grep -c '^      [0-9]' | FileCheck %S/hash-join.mlir --check-prefix=PAIRS
 
-// And with the tables on the card, where the table is built there.
+// And with the tables on the card, where the table is built there, by
+// the run or before it.
 // RUN: meld-run %S/hash-join.mlir --target gpu --device-inputs \
 // RUN:   --table tpch.orders=%S/Inputs/orders.csv \
+// RUN:   --table tpch.orderlines=%S/Inputs/orderlines.csv \
+// RUN:   | grep -c '^      [0-9]' | FileCheck %S/hash-join.mlir --check-prefix=PAIRS
+// RUN: meld-run %S/hash-join.mlir --target gpu --device-inputs --build-joins-first \
+// RUN:   --chunk-rows 2 --table tpch.orders=%S/Inputs/orders.csv \
 // RUN:   --table tpch.orderlines=%S/Inputs/orderlines.csv \
 // RUN:   | grep -c '^      [0-9]' | FileCheck %S/hash-join.mlir --check-prefix=PAIRS
 

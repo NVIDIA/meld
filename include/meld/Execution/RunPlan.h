@@ -72,6 +72,11 @@ struct TableInput {
 /// which no single bound table could satisfy, reporting it against `loc`.
 FailureOr<std::vector<TableInput>> tablesToBind(const PlanInputs &inputs, Location loc);
 
+/// The tables a plan's joins pair against, built ahead of the runs of
+/// it that probe them, so that each run reads them rather than building
+/// them afresh. What `buildJoinTables` answers with.
+class BuiltJoinTables;
+
 /// How a plan is to be run.
 struct RunOptions {
   /// Where the execution units run.
@@ -131,6 +136,11 @@ struct RunOptions {
   /// system takes; it has to last the run, and nothing it gives is kept
   /// past it, the copies a card would otherwise keep included.
   DeviceAllocator *deviceAllocator = nullptr;
+
+  /// The tables `buildJoinTables` built for this plan over the tables
+  /// this run binds as its build sides, which it then reads rather than
+  /// building its own. Null for the run to build them.
+  std::shared_ptr<const BuiltJoinTables> joinTables;
 };
 
 /// Compiles the plans in `module` and runs them over `tables`, which are
@@ -192,6 +202,15 @@ FailureOr<std::vector<DeviceAnswer>>
 runPlanForDeviceResult(ModuleOp module, const PlanInputs &inputs,
                        const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
                        const RunOptions &options);
+
+/// Builds every join's table over `tables`, which need bind only the build
+/// sides, for later runs binding the same tables to take as
+/// `RunOptions::joinTables`. On the GPU, tables stay on the card in memory
+/// from `options.deviceAllocator`, which must outlive the result.
+FailureOr<std::shared_ptr<const BuiltJoinTables>>
+buildJoinTables(ModuleOp module, const PlanInputs &inputs,
+                const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
+                const RunOptions &options);
 
 } // namespace mlir::meld
 

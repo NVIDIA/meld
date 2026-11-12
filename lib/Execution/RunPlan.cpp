@@ -55,6 +55,17 @@
 using namespace mlir;
 using namespace mlir::meld;
 
+class mlir::meld::BuiltJoinTables {
+public:
+#if MELD_ENABLE_CUDA
+  /// The card the tables on a card were built on, which outlasts them.
+  std::unique_ptr<CudaDevice> device;
+#endif
+
+  /// Each root's tables, in the order its unit probes them.
+  std::vector<std::vector<BuildSideTable>> roots;
+};
+
 namespace {
 
 /// The dotted name a table named in `parts` is known by.
@@ -880,6 +891,65 @@ finishOnHost(const RootShape &shape, std::vector<std::shared_ptr<arrow::RecordBa
   return result;
 }
 
+/// The fragments of `input`, one of a root's inputs, read from the table
+/// bound to it. Only the first input is cut finer than it arrived.
+FailureOr<std::vector<Fragment>> fragmentsOfInput(Location loc, const ScanInput &input,
+                                                  const llvm::StringMap<BoundTable> &tables,
+                                                  bool first, const RunOptions &options) {
+  auto table = tables.find(input.tableName);
+  if (table == tables.end())
+    fatal(Twine("no table bound to '") + input.tableName + "'");
+
+  // One table is bound per name, and two scans may read different
+  // columns of it, in different orders. The unit was compiled to read
+  // the columns of each of its inputs in that input's order, so the
+  // table it is given has to be that and nothing else. Nothing is
+  // copied to do it: the columns picked out are the bound table's own,
+  // which is also how the fragment caches recognise them across scans.
+  BoundTable read =
+      selectColumns(table->second, input.schema, Twine("table '") + input.tableName + "'");
+
+  // Fragmenting a table finer only buys anything for the one that is
+  // dealt out between the calls, which is the first. The others are
+  // read whole by every call however they arrive, so they are left
+  // as they came.
+  int64_t cap = first ? alignedToChunks(read, options.chunkRows) : 0;
+  auto fragments =
+      HostFragmentCache::fragmentsOf(read, input.tableName, cap, options.deviceAllocator);
+  if (!fragments.ok())
+    return emitError(loc) << "could not read '" << input.tableName
+                          << "' in fragments: " << fragments.status().message();
+
+  // Only the first input is dealt out between the calls; every other
+  // goes to each of them whole, so a call reads all of an inner table
+  // however many fragments it came in. Turned away until that is shown
+  // to hold wherever a call may run.
+  if (!first && fragments->size() > 1)
+    return emitError(loc) << "no support for reading '" << input.tableName << "' in "
+                          << fragments->size()
+                          << " fragments: a table a root reads after its first is read whole "
+                             "by every call, which is only done for a single fragment";
+  return std::move(*fragments);
+}
+
+/// The table of `side`, one of `shape`'s joins, over the `fragments` of
+/// its input: on `device` where there is one and the keys are on it.
+FailureOr<BuildSideTable> joinTableOf(Location loc, const RootShape &shape, const BuildSide &side,
+                                      ArrayRef<Fragment> fragments, CudaDevice *device) {
+  auto read = llvm::map_to_vector(fragments, [](const Fragment &fragment) { return &fragment; });
+  const arrow::Schema &schema = *shape.inputs[side.input].schema;
+#if MELD_ENABLE_CUDA
+  auto table = device ? device->buildJoinTable(read, schema, side.keyColumns)
+                      : BuildSideTable::buildOver(read, schema, side.keyColumns);
+#else
+  (void)device;
+  auto table = BuildSideTable::buildOver(read, schema, side.keyColumns);
+#endif
+  if (!table.ok())
+    return emitError(loc) << "could not build a join's table: " << table.status().message();
+  return std::move(*table);
+}
+
 /// Prepares every root's unit and launches and hands them to `runRoot`,
 /// which runs them and keeps what they answer with.
 template <typename RunRoot>
@@ -905,60 +975,38 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
       unit->keyFields.push_back(column ? column->field : nullptr);
     }
 
-    // One table is bound per name, and two scans may read different
-    // columns of it, in different orders. The unit was compiled to read
-    // the columns of each of its inputs in that input's order, so the
-    // table it is given has to be that and nothing else. Nothing is
-    // copied to do it: the columns picked out are the bound table's own,
-    // which is also how the fragment caches recognise them across scans.
     std::vector<std::vector<Fragment>> inputs;
     for (const ScanInput &input : shape.inputs) {
-      auto table = tables.find(input.tableName);
-      if (table == tables.end())
-        fatal(Twine("no table bound to '") + input.tableName + "'");
-
-      BoundTable read =
-          selectColumns(table->second, input.schema, Twine("table '") + input.tableName + "'");
-
-      // Fragmenting a table finer only buys anything for the one that is
-      // dealt out between the calls, which is the first. The others are
-      // read whole by every call however they arrive, so they are left
-      // as they came.
-      int64_t cap = inputs.empty() ? alignedToChunks(read, options.chunkRows) : 0;
-      auto fragments =
-          HostFragmentCache::fragmentsOf(read, input.tableName, cap, options.deviceAllocator);
-      if (!fragments.ok())
-        return emitError(loc) << "could not read '" << input.tableName
-                              << "' in fragments: " << fragments.status().message();
+      auto fragments = fragmentsOfInput(loc, input, tables, /*first=*/inputs.empty(), options);
+      if (failed(fragments))
+        return failure();
       inputs.push_back(std::move(*fragments));
     }
 
-    // Only the first input is dealt out between the calls; every other
-    // goes to each of them whole, so a call reads all of an inner table
-    // however many fragments it came in. Turned away until that is shown
-    // to hold wherever a call may run.
-    for (auto [input, fragments] : llvm::drop_begin(llvm::enumerate(inputs)))
-      if (fragments.size() > 1)
-        return emitError(loc) << "no support for reading '" << shape.inputs[input].tableName
-                              << "' in " << fragments.size()
-                              << " fragments: a table a root reads after its first is read whole "
-                                 "by every call, which is only done for a single fragment";
-
-    // Built before any launch and read by all of them.
+    // Built before any launch and read by all of them, unless they were
+    // built before the run.
     std::vector<BuildSideTable> built;
-    for (const BuildSide &side : shape.joins) {
-      auto fragments = llvm::map_to_vector(inputs[side.input],
-                                           [](const Fragment &fragment) { return &fragment; });
+    if (options.joinTables) {
+      if (index >= options.joinTables->roots.size() ||
+          options.joinTables->roots[index].size() != shape.joins.size())
+        return emitError(loc) << "the join tables handed to the run were built for another plan";
+      for (const BuildSideTable &table : options.joinTables->roots[index])
+        unit->joins.push_back(&table);
+    } else {
+      for (const BuildSide &side : shape.joins) {
+        auto table = joinTableOf(loc, shape, side, inputs[side.input], unit->device);
+        if (failed(table))
+          return failure();
+        built.push_back(std::move(*table));
+      }
+      // Addresses taken only once the vector has stopped growing.
+      for (const BuildSideTable &table : built)
+        unit->joins.push_back(&table);
+    }
 
-      const arrow::Schema &schema = *shape.inputs[side.input].schema;
-#if MELD_ENABLE_CUDA
-      auto table = unit->device ? unit->device->buildJoinTable(fragments, schema, side.keyColumns)
-                                : BuildSideTable::buildOver(fragments, schema, side.keyColumns);
-#else
-      auto table = BuildSideTable::buildOver(fragments, schema, side.keyColumns);
-#endif
-      if (!table.ok())
-        return emitError(loc) << "could not build a join's table: " << table.status().message();
+    for (auto [side, table] : llvm::zip_equal(shape.joins, unit->joins)) {
+      if (table->onDevice() && !unit->device)
+        return emitError(loc) << "a join's table is on a GPU, which this run is not on";
 
       // A bucket of this table, not the input, is what sizes the answer:
       // the average one to start it at and the fullest one to grow it no
@@ -967,13 +1015,7 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
       unit->reach[side.input] = table->mostInABucket();
       unit->likelyReach.resize(std::max<size_t>(unit->likelyReach.size(), side.input + 1), -1);
       unit->likelyReach[side.input] = table->rowsInAFilledBucket();
-
-      built.push_back(std::move(*table));
     }
-
-    // Addresses taken only once the vector has stopped growing.
-    for (const BuildSideTable &table : built)
-      unit->joins.push_back(&table);
 
     // The launches are independent, so they are the unit of parallelism:
     // each produces its own output rows, and the results concatenate
@@ -1227,6 +1269,48 @@ mlir::meld::runPlan(ModuleOp module, const PlanInputs &inputs,
     return failure();
 
   return runCompiledPlan(*compiledPlan, *shapes, module, tables, options);
+}
+
+FailureOr<std::shared_ptr<const BuiltJoinTables>>
+mlir::meld::buildJoinTables(ModuleOp module, const PlanInputs &inputs,
+                            const llvm::StringMap<BoundTable> &tables,
+                            const DictionaryMap &dictionaries, const RunOptions &options) {
+  Location loc = module.getLoc();
+  if (options.target == Target::Cudf)
+    return emitError(loc) << "cuDF builds the tables of its own joins";
+  if (failed(prepareRun(module, tables, options)))
+    return failure();
+
+  const auto shapes = rootShapes(module, inputs, dictionaries, options.chooseGroupTable);
+  if (failed(shapes))
+    return failure();
+
+  auto built = std::make_shared<BuiltJoinTables>();
+  CudaDevice *device = nullptr;
+#if MELD_ENABLE_CUDA
+  if (options.target == Target::Gpu) {
+    auto opened = CudaDevice::open(options.device, options.deviceAllocator);
+    if (!opened.ok())
+      return emitError(loc) << opened.status().message();
+    built->device = std::move(*opened);
+    device = built->device.get();
+  }
+#endif
+
+  for (const RootShape &shape : *shapes) {
+    std::vector<BuildSideTable> &root = built->roots.emplace_back();
+    for (const BuildSide &side : shape.joins) {
+      auto fragments =
+          fragmentsOfInput(loc, shape.inputs[side.input], tables, /*first=*/false, options);
+      if (failed(fragments))
+        return failure();
+      auto table = joinTableOf(loc, shape, side, *fragments, device);
+      if (failed(table))
+        return failure();
+      root.push_back(std::move(*table));
+    }
+  }
+  return std::shared_ptr<const BuiltJoinTables>(std::move(built));
 }
 
 FailureOr<std::vector<DeviceAnswer>>

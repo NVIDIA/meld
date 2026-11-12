@@ -10,6 +10,11 @@
 // RUN:   --table tpch.orderlines=%S/Inputs/orderlines.csv \
 // RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s
 
+// The table built before the run, which reads it rather than its own.
+// RUN: meld-run %s --table tpch.orders=%S/Inputs/orders.csv \
+// RUN:   --table tpch.orderlines=%S/Inputs/orderlines.csv \
+// RUN:   --build-joins-first --chunk-rows 1 --jobs 4 | FileCheck %s
+
 // One to many, which is what a join's table is shaped for: an order
 // reaches a run of lines rather than one, and a run is any length.
 //

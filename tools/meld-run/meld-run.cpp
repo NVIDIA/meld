@@ -151,6 +151,11 @@ cl::opt<bool> deviceInputs("device-inputs",
                            cl::desc("Copy the tables read to the GPU before running, as a "
                                     "caller holding its columns there would bind them"));
 
+cl::opt<bool> buildJoinsFirst("build-joins-first",
+                              cl::desc("Build the tables the plan's joins pair against before "
+                                       "running, as a caller probing them over many runs would, "
+                                       "and hand them to the run"));
+
 cl::opt<bool> answerOnDevice("answer-on-device",
                              cl::desc("Leave each answer on the GPU, as a caller whose next step "
                                       "is there would, say whether it went through the host, "
@@ -432,6 +437,12 @@ int main(int argc, char **argv) {
   if (printDeviceMemory)
     options.deviceAllocator = &counted;
 #endif
+  if (buildJoinsFirst) {
+    auto built = buildJoinTables(*module, *inputs, tables, dictionaries, options);
+    if (failed(built))
+      return 1;
+    options.joinTables = std::move(*built);
+  }
 
   std::vector<std::shared_ptr<arrow::Table>> outputs;
   bool ranOnDevice = false;
