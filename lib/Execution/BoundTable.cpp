@@ -22,7 +22,7 @@ using namespace mlir::meld;
 
 DataBuffer DataBuffer::from(int64_t offset) const {
   DataBuffer sliced = *this;
-  if (offset == 0)
+  if (offset == 0 || !data)
     return sliced;
   sliced.data = static_cast<const uint8_t *>(data) + offset;
   sliced.bytes = std::max<int64_t>(bytes - offset, 0);

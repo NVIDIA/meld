@@ -11,6 +11,10 @@
 // RUN:   --table tpch.lineitem=%t.csv | FileCheck %s
 // RUN: meld-run %s --target gpu --print-device-memory --device-inputs \
 // RUN:   --table tpch.lineitem=%t.csv | FileCheck %s
+// In fragments too, sliced from the columns on the card, a quantity with
+// no NULLs having no bitmap to slice.
+// RUN: meld-run %s --target gpu --print-device-memory --device-inputs \
+// RUN:   --chunk-rows 1000 --table tpch.lineitem=%t.csv | FileCheck %s
 
 // CHECK:      ----
 // CHECK:      lines:
