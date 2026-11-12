@@ -28,7 +28,6 @@
 #include "meld/Execution/GroupTable.h"
 #include "meld/Execution/LaunchAnswer.h"
 #include "meld/Execution/LruCache.h"
-#include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Support/LLVM.h"
 
@@ -43,6 +42,7 @@
 
 namespace mlir::meld {
 
+class BuildSideTable;
 struct Fragment;
 
 /// One launch's rows left on the card, or the code it reported instead.
@@ -167,6 +167,12 @@ public:
   /// allocator its launches take theirs from.
   arrow::Result<BoundTable> tableOnCard(const arrow::Table &table);
 
+  /// A join's table over `fragments`, as `BuildSideTable::buildOver`
+  /// builds one, built on this card where their keys are on it.
+  arrow::Result<BuildSideTable> buildJoinTable(ArrayRef<const Fragment *> fragments,
+                                               const arrow::Schema &schema,
+                                               ArrayRef<unsigned> keyColumns);
+
   /// Copies the columns of every one of `fragments` onto the card, where
   /// they are not there already, and
   /// reserves room there for the `outputCapacity` rows of `outputSchema` a
@@ -187,7 +193,7 @@ public:
                         const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity,
                         GroupShape groups = {},
                         ArrayRef<std::shared_ptr<arrow::Field>> keyFields = {},
-                        ArrayRef<const MeldJoinTable *> joins = {});
+                        ArrayRef<const BuildSideTable *> joins = {});
 
 private:
   friend class CudaLaunchExecutor;

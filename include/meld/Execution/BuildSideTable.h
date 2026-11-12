@@ -9,8 +9,9 @@
 // The Arrow end of `Runtime/JoinTable.h`: one pass over the rows of the
 // side a join pairs against, sorting them into buckets by their keys.
 //
-// On the host, once per run of a plan. The build side goes to every call
-// of a unit whole, so one table serves all of them.
+// Once per run of a plan, on the card where its keys are on the card and
+// on the host otherwise. The build side goes to every call of a unit
+// whole, so one table serves all of them.
 //
 //===----------------------------------------------------------------------===//
 
@@ -49,14 +50,23 @@ public:
   /// Sorts every row of `fragments` into buckets by the columns
   /// `keyColumns` names, in the order a probe hands its keys over.
   /// `fragments` has to be every fragment of the build input, in the order
-  /// the unit is handed them, and `schema` is what they are read as. Key
-  /// columns on the GPU are copied here for the build.
+  /// the unit is handed them, and `schema` is what they are read as.
+  ///
+  /// Built on the card `card` allocates for, whose context is current,
+  /// where it is given and every key column is there; the table is then
+  /// left there. Otherwise built here, key columns on a GPU copied here
+  /// for it.
   static arrow::Result<BuildSideTable> buildOver(ArrayRef<const Fragment *> fragments,
                                                  const arrow::Schema &schema,
-                                                 ArrayRef<unsigned> keyColumns);
+                                                 ArrayRef<unsigned> keyColumns,
+                                                 DeviceAllocator *card = nullptr);
 
   /// What a unit is handed.
   const MeldJoinTable &descriptor() const { return table; }
+
+  /// Whether the descriptor points into a card's memory rather than this
+  /// machine's.
+  bool onDevice() const { return deviceOffsets.present(); }
 
   /// The most rows any one bucket holds.
   int64_t mostInABucket() const { return most; }
@@ -66,14 +76,12 @@ public:
   /// being a bucket a probing row met.
   int64_t rowsInAFilledBucket() const { return filled > 0 ? (total + filled - 1) / filled : 1; }
 
-  /// For a card, which needs its own copy of each.
-  ArrayRef<int64_t> bucketOffsets() const { return offsets; }
-  ArrayRef<int64_t> rowIds() const { return ids; }
-
 private:
-  /// The arrays the descriptor points into.
+  /// The arrays the descriptor points into, here or on the card.
   std::vector<int64_t> offsets;
   std::vector<int64_t> ids;
+  DataBuffer deviceOffsets;
+  DataBuffer deviceIds;
 
   MeldJoinTable table{};
   int64_t most = 0;

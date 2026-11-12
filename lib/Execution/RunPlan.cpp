@@ -234,7 +234,7 @@ struct CompiledUnit {
   SmallVector<std::shared_ptr<arrow::Field>> keyFields;
 
   /// The tables the unit pairs by key, in the order it probes them.
-  SmallVector<const MeldJoinTable *> joins;
+  SmallVector<const BuildSideTable *> joins;
 
   /// How many rows of each input a row above it reaches, negative where
   /// it reaches them all. A join's fullest bucket, which no data has to
@@ -361,6 +361,9 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
 /// rows it produced.
 arrow::Result<LaunchAnswer> runLaunchOnCpu(const CompiledUnit &unit, const Launch &launch,
                                            const std::shared_ptr<arrow::Schema> &outputSchema) {
+  auto descriptors = llvm::map_to_vector(
+      unit.joins, [](const BuildSideTable *table) { return &table->descriptor(); });
+
   // One thread runs the whole of a launch, so it is the one lane there is.
   return runOverRoomEnough(
       unit, launch, /*lanes=*/1, Target::Cpu,
@@ -369,7 +372,7 @@ arrow::Result<LaunchAnswer> runLaunchOnCpu(const CompiledUnit &unit, const Launc
         ARROW_ASSIGN_OR_RAISE(CpuLaunchExecutor prepared,
                               CpuLaunchExecutor::prepareInputAndOutput(
                                   launch.fragments, launch.fragmentCounts, outputSchema, capacity,
-                                  groups, unit.keyFields, unit.joins));
+                                  groups, unit.keyFields, descriptors));
         return prepared.run(unit.code, unit.literals);
       });
 }
@@ -947,8 +950,13 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
       auto fragments = llvm::map_to_vector(inputs[side.input],
                                            [](const Fragment &fragment) { return &fragment; });
 
-      auto table =
-          BuildSideTable::buildOver(fragments, *shape.inputs[side.input].schema, side.keyColumns);
+      const arrow::Schema &schema = *shape.inputs[side.input].schema;
+#if MELD_ENABLE_CUDA
+      auto table = unit->device ? unit->device->buildJoinTable(fragments, schema, side.keyColumns)
+                                : BuildSideTable::buildOver(fragments, schema, side.keyColumns);
+#else
+      auto table = BuildSideTable::buildOver(fragments, schema, side.keyColumns);
+#endif
       if (!table.ok())
         return emitError(loc) << "could not build a join's table: " << table.status().message();
 
@@ -965,7 +973,7 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
 
     // Addresses taken only once the vector has stopped growing.
     for (const BuildSideTable &table : built)
-      unit->joins.push_back(&table.descriptor());
+      unit->joins.push_back(&table);
 
     // The launches are independent, so they are the unit of parallelism:
     // each produces its own output rows, and the results concatenate

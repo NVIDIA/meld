@@ -13,6 +13,7 @@
 #include "DeviceKernels.h"
 #include "HashGroupTable.h"
 
+#include "meld/Execution/BuildSideTable.h"
 #include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
@@ -612,8 +613,8 @@ struct DeviceJoinTables {
   bool any = false;
 };
 
-/// Puts every one of `joins` on the device.
-arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable *> joins,
+/// Puts every one of `joins` on the device, where it is not there already.
+arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const BuildSideTable *> joins,
                                                    DeviceAllocator &allocator) {
   DeviceJoinTables copied;
   if (joins.empty())
@@ -621,7 +622,16 @@ arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const MeldJoinTable 
   copied.any = true;
 
   llvm::SmallVector<CUdeviceptr> descriptorPointers;
-  for (const MeldJoinTable *join : joins) {
+  for (const BuildSideTable *built : joins) {
+    const MeldJoinTable *join = &built->descriptor();
+    if (built->onDevice()) {
+      ARROW_ASSIGN_OR_RAISE(DeviceMemory descriptor,
+                            DeviceMemory::copyOf(join, sizeof(*join), allocator));
+      descriptorPointers.push_back(descriptor.address());
+      copied.descriptors.push_back(std::move(descriptor));
+      continue;
+    }
+
     int64_t offsetBytes = (join->buckets + 1) * static_cast<int64_t>(sizeof(int64_t));
     int64_t idBytes = join->bucketOffsets[join->buckets] * static_cast<int64_t>(sizeof(int64_t));
 
@@ -1068,10 +1078,17 @@ arrow::Result<BoundTable> CudaDevice::tableOnCard(const arrow::Table &table) {
   return onCard;
 }
 
+arrow::Result<BuildSideTable> CudaDevice::buildJoinTable(ArrayRef<const Fragment *> fragments,
+                                                         const arrow::Schema &schema,
+                                                         ArrayRef<unsigned> keyColumns) {
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
+  return BuildSideTable::buildOver(fragments, schema, keyColumns, state->allocator);
+}
+
 arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(
     ArrayRef<const Fragment *> fragments, ArrayRef<int64_t> fragmentCounts,
     const std::shared_ptr<arrow::Schema> &outputSchema, int64_t outputCapacity, GroupShape groups,
-    GroupKeyFields keyFields, ArrayRef<const MeldJoinTable *> joins) {
+    GroupKeyFields keyFields, ArrayRef<const BuildSideTable *> joins) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
 
   auto prepared = std::make_unique<CudaLaunchExecutor::State>();

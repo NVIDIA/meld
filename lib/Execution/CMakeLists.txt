@@ -79,9 +79,12 @@ if(MELD_ENABLE_DEVICE_RUNTIME)
     OUTPUT ${kernels_ptx}
     COMMAND ${MELD_NVCC_EXECUTABLE}
             -x cu -std=c++${CMAKE_CXX_STANDARD} -O3 -ptx
-            -arch=${MELD_DEVICE_RUNTIME_ARCH}
+            -arch=${MELD_DEVICE_RUNTIME_ARCH} -I${MELD_SOURCE_DIR}/include
             -o ${kernels_ptx} ${CMAKE_CURRENT_SOURCE_DIR}/DeviceKernels.cu
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/DeviceKernels.cu
+            ${MELD_SOURCE_DIR}/include/meld/Runtime/Column.h
+            ${MELD_SOURCE_DIR}/include/meld/Runtime/Hash.h
+            ${MELD_SOURCE_DIR}/include/meld/Runtime/JoinTable.h
     COMMENT "Compiling DeviceKernels for ${MELD_DEVICE_RUNTIME_ARCH}")
   add_custom_command(
     OUTPUT ${kernels_literal}

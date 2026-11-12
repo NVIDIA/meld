@@ -11,6 +11,7 @@
 #if MELD_ENABLE_CUDA
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 
 #include <arrow/api.h>
 #include <arrow/util/bit_util.h>
@@ -35,6 +36,10 @@ const char kernelsPtx[] =
 
 /// The block every kernel runs in.
 constexpr unsigned blockRows = 256;
+
+/// The rounds of a block a tile of slots or buckets is, as
+/// `DeviceKernels.cu` tiles them.
+constexpr int64_t claimRounds = 16;
 
 arrow::Status check(CUresult result, const char *what) {
   if (result == CUDA_SUCCESS)
@@ -151,8 +156,6 @@ arrow::Result<DataBuffer> mlir::meld::copyToDeviceMemory(const DataBuffer &host,
 arrow::Result<CompactedSlots> mlir::meld::compactSlotsOnDevice(const void *claims, int64_t slots,
                                                                ArrayRef<SlotColumn> columns,
                                                                const DeviceWork &work) {
-  // As `DeviceKernels.cu` tiles the slots.
-  constexpr int64_t claimRounds = 16;
   int64_t tileSlots = blockRows * claimRounds;
   int64_t tiles = (slots + tileSlots - 1) / tileSlots;
   auto claimed = reinterpret_cast<CUdeviceptr>(claims);
@@ -246,6 +249,73 @@ mlir::meld::gatherStringKeysOnDevice(const SlotColumn &keys, int64_t rows, const
                              address(gathered.offsets), rows, address(gathered.chars)));
   ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "gather string keys"));
   return gathered;
+}
+
+arrow::Result<JoinTableOnDevice>
+mlir::meld::buildJoinTableOnDevice(ArrayRef<MeldJoinFragment> fragments, int32_t keyCount,
+                                   int64_t buckets, const DeviceWork &work) {
+  // Each fragment's key descriptions, copied over for its kernels to read.
+  int64_t keyBytes = keyCount * static_cast<int64_t>(sizeof(MeldColumn));
+  std::vector<DataBuffer> keys;
+  std::vector<MeldJoinFragment> onCard;
+  for (const MeldJoinFragment &fragment : fragments) {
+    ARROW_ASSIGN_OR_RAISE(
+        DataBuffer copied,
+        copyToDeviceMemory(DataBuffer{fragment.keys, keyBytes, Residence::Host, nullptr}, work));
+    onCard.push_back(MeldJoinFragment{static_cast<const MeldColumn *>(copied.data), fragment.rows});
+    keys.push_back(std::move(copied));
+  }
+
+  int64_t bucketBytes = buckets * static_cast<int64_t>(sizeof(int64_t));
+  ARROW_ASSIGN_OR_RAISE(DataBuffer counts, zeroedOnDevice(work, bucketBytes));
+  for (const MeldJoinFragment &fragment : onCard)
+    ARROW_RETURN_NOT_OK(launch(work, "meld_count_join_rows", gridFor(fragment.rows), fragment,
+                               keyCount, buckets, address(counts)));
+
+  int64_t tileBuckets = blockRows * claimRounds;
+  int64_t tiles = (buckets + tileBuckets - 1) / tileBuckets;
+  int64_t sumBytes = 3 * tiles * static_cast<int64_t>(sizeof(int64_t));
+  ARROW_ASSIGN_OR_RAISE(DataBuffer sums, allocateOnDevice(*work.allocator, sumBytes, work.stream));
+  ARROW_RETURN_NOT_OK(
+      launch(work, "meld_sum_join_buckets", tiles, address(counts), buckets, address(sums)));
+
+  // Three words per tile, few enough to add up here.
+  std::vector<int64_t> tileSums(3 * tiles);
+  ARROW_RETURN_NOT_OK(
+      check(cuMemcpyDtoHAsync(tileSums.data(), address(sums), sumBytes, streamOf(work)),
+            "count a join's buckets"));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "count a join's buckets"));
+  JoinTableOnDevice built;
+  std::vector<int64_t> starts(tiles);
+  for (int64_t tile = 0; tile < tiles; ++tile) {
+    starts[tile] = built.layout.rows;
+    built.layout.rows += tileSums[3 * tile];
+    built.layout.mostInABucket = std::max(built.layout.mostInABucket, tileSums[3 * tile + 1]);
+    built.layout.filledBuckets += tileSums[3 * tile + 2];
+  }
+
+  int64_t tileBytes = tiles * static_cast<int64_t>(sizeof(int64_t));
+  ARROW_ASSIGN_OR_RAISE(
+      DataBuffer startsOnCard,
+      copyToDeviceMemory(DataBuffer{starts.data(), tileBytes, Residence::Host, nullptr}, work));
+  ARROW_ASSIGN_OR_RAISE(
+      built.bucketOffsets,
+      allocateOnDevice(*work.allocator, bucketBytes + sizeof(int64_t), work.stream));
+  ARROW_RETURN_NOT_OK(launch(work, "meld_place_join_buckets", tiles, address(counts), buckets,
+                             address(startsOnCard), address(built.bucketOffsets)));
+
+  // One id even for an empty build side, so that the table points at
+  // memory.
+  ARROW_ASSIGN_OR_RAISE(built.rowIds,
+                        allocateOnDevice(*work.allocator,
+                                         std::max<int64_t>(built.layout.rows, 1) * sizeof(int64_t),
+                                         work.stream));
+  for (auto [index, fragment] : llvm::enumerate(onCard))
+    ARROW_RETURN_NOT_OK(launch(work, "meld_scatter_join_rows", gridFor(fragment.rows), fragment,
+                               static_cast<int64_t>(index), keyCount, buckets, address(counts),
+                               address(built.rowIds)));
+  ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "build a join's table"));
+  return built;
 }
 
 #endif // MELD_ENABLE_CUDA

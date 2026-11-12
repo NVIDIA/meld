@@ -12,6 +12,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld/Runtime/JoinTable.h"
+
 #include <cstdint>
 
 namespace {
@@ -22,9 +24,37 @@ __device__ int64_t globalIndex() {
 
 __device__ int64_t globalStride() { return static_cast<int64_t>(gridDim.x) * blockDim.x; }
 
-/// The rounds of a block's lanes a tile of a group table's slots is, which
-/// `DeviceKernels.cpp` sizes the grid by.
+/// The rounds of a block's lanes a tile of a group table's slots, or of a
+/// join table's buckets, is, which `DeviceKernels.cpp` sizes the grid by.
 constexpr int64_t claimRounds = 16;
+
+/// What the block's lanes before this one were given, added up, and what
+/// all of them were given in `total`. Every lane of the block has to call.
+__device__ int64_t blockExclusiveSum(int64_t value, int64_t &total) {
+  __shared__ int64_t perWarp[32];
+  unsigned lane = threadIdx.x & 31;
+  unsigned warp = threadIdx.x >> 5;
+
+  int64_t inclusive = value;
+  for (unsigned offset = 1; offset < 32; offset <<= 1) {
+    int64_t below = __shfl_up_sync(0xffffffffu, inclusive, offset);
+    if (lane >= offset)
+      inclusive += below;
+  }
+  if (lane == 31)
+    perWarp[warp] = inclusive;
+  __syncthreads();
+
+  int64_t before = 0;
+  total = 0;
+  for (unsigned each = 0; each < blockDim.x / 32; ++each) {
+    if (each < warp)
+      before += perWarp[each];
+    total += perWarp[each];
+  }
+  __syncthreads();
+  return before + inclusive - value;
+}
 
 __device__ bool bitAt(const uint8_t *bits, int64_t index) {
   return (bits[index >> 3] >> (index & 7)) & 1;
@@ -156,6 +186,89 @@ __global__ void meld_gather_bits(const uint8_t *from, const int64_t *rows, int64
     int64_t row = rows[slot];
     if (row >= 0 && bitAt(from, slot))
       setBit(to, row);
+  }
+}
+
+// A join's table, built as `buildJoinTable` builds one: count, scan, scatter.
+// Order within a bucket is whatever the atomics give; a probe checks them all.
+
+/// Every row of `fragment` that can pair, counted into its bucket.
+__global__ void meld_count_join_rows(MeldJoinFragment fragment, int32_t keyCount, int64_t buckets,
+                                     unsigned long long *counts) {
+  for (int64_t row = globalIndex(); row < fragment.rows; row += globalStride()) {
+    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+    if (bucket >= 0)
+      atomicAdd(counts + bucket, 1ull);
+  }
+}
+
+/// Of tile `blockIdx.x`'s buckets: the rows they hold, the most any one of
+/// them holds and how many hold anything, three words a tile in `sums`.
+__global__ void meld_sum_join_buckets(const int64_t *counts, int64_t buckets, int64_t *sums) {
+  __shared__ unsigned long long held;
+  __shared__ long long most;
+  __shared__ unsigned long long filled;
+  if (threadIdx.x == 0) {
+    held = 0;
+    most = 0;
+    filled = 0;
+  }
+  __syncthreads();
+
+  int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x * claimRounds;
+  unsigned long long lanesHeld = 0;
+  long long lanesMost = 0;
+  unsigned long long lanesFilled = 0;
+  for (int64_t round = 0; round < claimRounds; ++round) {
+    int64_t bucket = first + round * blockDim.x + threadIdx.x;
+    int64_t count = bucket < buckets ? counts[bucket] : 0;
+    lanesHeld += count;
+    lanesMost = count > lanesMost ? count : lanesMost;
+    lanesFilled += count > 0;
+  }
+  atomicAdd(&held, lanesHeld);
+  atomicMax(&most, lanesMost);
+  atomicAdd(&filled, lanesFilled);
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    sums[3 * blockIdx.x] = static_cast<int64_t>(held);
+    sums[3 * blockIdx.x + 1] = most;
+    sums[3 * blockIdx.x + 2] = static_cast<int64_t>(filled);
+  }
+}
+
+/// Where each bucket's ids start, from `starts[tile]` for tile
+/// `blockIdx.x`, into `offsets` and over `counts`, which the rows then
+/// walk along as they take their places. The last bucket also writes
+/// where it ends.
+__global__ void meld_place_join_buckets(int64_t *counts, int64_t buckets, const int64_t *starts,
+                                        int64_t *offsets) {
+  int64_t next = starts[blockIdx.x];
+  int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x * claimRounds;
+  for (int64_t round = 0; round < claimRounds; ++round) {
+    int64_t bucket = first + round * blockDim.x + threadIdx.x;
+    int64_t count = bucket < buckets ? counts[bucket] : 0;
+    int64_t total = 0;
+    int64_t start = next + blockExclusiveSum(count, total);
+    if (bucket < buckets) {
+      offsets[bucket] = start;
+      counts[bucket] = start;
+      if (bucket == buckets - 1)
+        offsets[buckets] = start + count;
+    }
+    next += total;
+  }
+}
+
+/// Every row of `fragment`, the `index`th, that can pair, its id put in
+/// the next place in its bucket.
+__global__ void meld_scatter_join_rows(MeldJoinFragment fragment, int64_t index, int32_t keyCount,
+                                       int64_t buckets, unsigned long long *next, int64_t *rowIds) {
+  for (int64_t row = globalIndex(); row < fragment.rows; row += globalStride()) {
+    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+    if (bucket >= 0)
+      rowIds[atomicAdd(next + bucket, 1ull)] = meldJoinRowId(index, row);
   }
 }
 

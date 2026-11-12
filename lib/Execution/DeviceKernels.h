@@ -21,6 +21,7 @@
 
 #include "meld/Execution/BoundTable.h"
 #include "meld/Execution/DeviceAnswer.h"
+#include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Support/LLVM.h"
 
@@ -80,6 +81,21 @@ struct StringsOnDevice {
 /// The first `rows` `MeldStringKey`s of `keys`, gathered into offsets and
 /// bytes without leaving the card.
 arrow::Result<StringsOnDevice> gatherStringKeysOnDevice(const SlotColumn &keys, int64_t rows,
+                                                        const DeviceWork &work);
+
+/// A join's table on the card: the arrays a `MeldJoinTable` points into,
+/// and what they hold.
+struct JoinTableOnDevice {
+  DataBuffer bucketOffsets;
+  DataBuffer rowIds;
+  JoinTableLayout layout;
+};
+
+/// The table `buildJoinTable` builds over `fragments`, in `buckets`
+/// buckets, built on the card. Each fragment's key descriptions are in this
+/// machine's memory and the columns they describe on the card.
+arrow::Result<JoinTableOnDevice> buildJoinTableOnDevice(ArrayRef<MeldJoinFragment> fragments,
+                                                        int32_t keyCount, int64_t buckets,
                                                         const DeviceWork &work);
 
 } // namespace mlir::meld
