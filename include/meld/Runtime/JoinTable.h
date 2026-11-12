@@ -25,6 +25,7 @@
 #define MELD_RUNTIME_JOINTABLE_H
 
 #include "meld/Runtime/Column.h"
+#include "meld/Runtime/Hash.h"
 
 #include <cstdint>
 
@@ -88,6 +89,22 @@ struct MeldJoinFragment {
   /// How far they run, nothing about the buffers themselves saying so.
   int64_t rows;
 };
+
+/// The bucket of `fragment`'s `row` among `buckets`, by the hash
+/// `meld_join_rows` looks a probe's keys up by, or -1 for a row with a
+/// NULL among its keys: equality answers false beside a NULL, so there is
+/// nothing on the other side such a row would ever be paired with.
+MELD_RT inline int64_t meldJoinBucketOfRow(const MeldJoinFragment &fragment, int64_t row,
+                                           int32_t keyCount, int64_t buckets) {
+  uint64_t hash = 0;
+  for (int32_t key = 0; key < keyCount; ++key) {
+    const MeldColumn &column = fragment.keys[key];
+    if (!meldIsValid(column, row))
+      return -1;
+    hash = meldHashKeyInto(hash, meldWordAt(column, row));
+  }
+  return static_cast<int64_t>(hash & static_cast<uint64_t>(buckets - 1));
+}
 
 extern "C" {
 

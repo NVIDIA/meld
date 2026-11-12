@@ -35,15 +35,19 @@ MELD_RT inline uint64_t meldMixWord(uint64_t word) {
   return word;
 }
 
-/// The hash of a row's `count` keys, each already a word. Stirred one
-/// after another rather than all at once, so that which key a value sits
-/// in tells two rows apart: `(1, 2)` and `(2, 1)` are different rows.
+/// `hash` of the keys before it, with `key` stirred in after them.
+MELD_RT inline uint64_t meldHashKeyInto(uint64_t hash, uint64_t key) {
+  return meldMixWord(hash ^ key);
+}
+
+/// The hash of a row's `count` keys, each already a word, starting from
+/// zero. Stirred one after another rather than all at once, so that which
+/// key a value sits in tells two rows apart: `(1, 2)` and `(2, 1)` are
+/// different rows.
 MELD_RT inline uint64_t meldHashKeys(const uint64_t *keys, int32_t count) {
   uint64_t hash = 0;
-  for (int32_t key = 0; key < count; ++key) {
-    hash ^= keys[key];
-    hash = meldMixWord(hash);
-  }
+  for (int32_t key = 0; key < count; ++key)
+    hash = meldHashKeyInto(hash, keys[key]);
   return hash;
 }
 

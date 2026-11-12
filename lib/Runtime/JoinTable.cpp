@@ -14,20 +14,6 @@
 
 namespace {
 
-/// Whether `fragment`'s row can pair at all, and what its keys come to
-/// when it can. A row with a NULL among its keys cannot: equality answers
-/// false beside a NULL, so there is nothing on the other side it would
-/// ever be paired with.
-bool keysOf(const MeldJoinFragment &fragment, int64_t row, int32_t keyCount, uint64_t *keys) {
-  for (int32_t key = 0; key < keyCount; ++key) {
-    const MeldColumn &column = fragment.keys[key];
-    if (!meldIsValid(column, row))
-      return false;
-    keys[key] = meldWordAt(column, row);
-  }
-  return true;
-}
-
 /// Which bucket a row's keys belong in. The count of buckets is a power
 /// of two, so it is the low bits of the hash.
 MELD_RT int64_t bucketOf(const MeldJoinTable &table, const uint64_t *keys) {
@@ -45,10 +31,6 @@ int64_t joinTableBuckets(int64_t rows) {
 
 JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t buckets, int32_t keyCount,
                                const MeldJoinFragment *fragments, int64_t fragmentCount) {
-  // Described before it is filled in, so that the two passes below bucket
-  // a row the way `meld_join_rows` will go looking for it.
-  MeldJoinTable table{offsets, rowIds, buckets, keyCount};
-
   for (int64_t bucket = 0; bucket <= buckets; ++bucket)
     offsets[bucket] = 0;
 
@@ -57,14 +39,14 @@ JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t bucket
   // placed. Two passes over the keys rather than one pass and a list per
   // bucket: a list per bucket is an allocation per bucket and a pointer
   // chased per candidate, and this is neither.
-  uint64_t keys[meldMaxJoinKeys];
   JoinTableLayout layout;
   for (int64_t index = 0; index < fragmentCount; ++index) {
     const MeldJoinFragment &fragment = fragments[index];
     for (int64_t row = 0; row < fragment.rows; ++row) {
-      if (!keysOf(fragment, row, keyCount, keys))
+      int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+      if (bucket < 0)
         continue;
-      ++offsets[bucketOf(table, keys)];
+      ++offsets[bucket];
       ++layout.rows;
     }
   }
@@ -85,9 +67,9 @@ JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t bucket
   for (int64_t index = 0; index < fragmentCount; ++index) {
     const MeldJoinFragment &fragment = fragments[index];
     for (int64_t row = 0; row < fragment.rows; ++row) {
-      if (!keysOf(fragment, row, keyCount, keys))
-        continue;
-      rowIds[offsets[bucketOf(table, keys)]++] = meldJoinRowId(index, row);
+      int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+      if (bucket >= 0)
+        rowIds[offsets[bucket]++] = meldJoinRowId(index, row);
     }
   }
 
