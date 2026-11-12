@@ -969,9 +969,13 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
     // data's to say. Null for a key that reads no column, and for one
     // whose table was bound without it.
     for (const KeyColumn &key : shape.keyColumns) {
-      auto table = key.table.empty() ? tables.end() : tables.find(key.table);
-      const BoundColumn *column =
-          table == tables.end() ? nullptr : table->second.column(key.column);
+      const BoundColumn *column = nullptr;
+      if (!key.table.empty()) {
+        auto table = tables.find(key.table);
+        if (table == tables.end())
+          fatal(Twine("no table bound to '") + key.table + "'");
+        column = table->second.column(key.column);
+      }
       unit->keyFields.push_back(column ? column->field : nullptr);
     }
 
