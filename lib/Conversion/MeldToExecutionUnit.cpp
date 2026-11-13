@@ -970,6 +970,7 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
   outputCapacity_ =
       builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), arguments[9]);
   statusPointer_ = arguments[10];
+  context_.setStatusPointer(statusPointer_);
 
   // A grouped aggregation keeps its running totals in a table it builds in
   // the output buffers, which has to be laid out before any row claims a

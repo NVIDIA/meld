@@ -94,6 +94,12 @@ def Meld_DecimalType : Meld_Type<"Decimal", "decimal"> {
       return precision <= maxPrecisionIn64Bits ? 64 : 128;
     }
     unsigned getStorageWidth() const { return storageWidthFor(getPrecision()); }
+
+    /// The digits Substrait's `add`, `subtract` or `multiply`, `name`, of
+    /// `operands` can come to, which may be more than a decimal holds; none
+    /// for any other function. A result typed narrower can overflow.
+    static std::optional<unsigned> exactPrecisionOf(::llvm::StringRef name,
+                                                    ::llvm::ArrayRef<DecimalType> operands);
   }];
 }
 

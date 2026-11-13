@@ -35,6 +35,9 @@ std::vector<RuntimeSymbol> &registry() {
       {"meld_year_of_date", reinterpret_cast<void *>(&meld_year_of_date)},
       {"meld_int128_to_double", reinterpret_cast<void *>(&meld_int128_to_double)},
       {"meld_int128_to_float", reinterpret_cast<void *>(&meld_int128_to_float)},
+      {"meld_int128_product_fits", reinterpret_cast<void *>(&meld_int128_product_fits)},
+      {"meld_int128_sum_fits", reinterpret_cast<void *>(&meld_int128_sum_fits)},
+      {"meld_report_overflow", reinterpret_cast<void *>(&meld_report_overflow)},
   };
   return *symbols;
 }

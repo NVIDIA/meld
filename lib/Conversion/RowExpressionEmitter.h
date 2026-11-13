@@ -87,6 +87,10 @@ private:
     SmallVector<Value> operands;
     bool resultNullable;
     bool isFloat;
+    /// The digits a decimal result holds where the call can come to more,
+    /// and so is checked; and whether a check found that it did.
+    std::optional<unsigned> checkedDigits;
+    Value overflowed;
 
     /// An error against the call. The handle is a pointer, so reporting
     /// through it leaves the call itself untouched.
@@ -103,6 +107,17 @@ private:
   /// `value`, an unscaled decimal of scale `fromScale`, as one of scale
   /// `toScale` held in `width` bits.
   Value rescale(Value value, unsigned fromScale, unsigned toScale, unsigned width);
+
+  /// Whether `lhs` and `rhs`, integers of at most 128 bits, come to fewer
+  /// than `digits` digits under `runtimeName`, one of Runtime/Decimals.h's
+  /// `meld_int128_*_fits`; noted on `call` if not.
+  void checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs);
+  func::FuncOp fitsFunc(StringRef runtimeName);
+
+  /// Reports in the unit's status an overflow `call` came to on a row where
+  /// no argument is NULL.
+  void reportOverflow(const Call &call);
+  func::FuncOp reportOverflowFunc();
 
   /// `payload` cast as `castOp` asks, a decimal on one side or both.
   FailureOr<Value> castDecimal(CastOp castOp, Value payload);

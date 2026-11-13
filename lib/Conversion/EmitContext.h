@@ -98,6 +98,11 @@ public:
   /// block that argument belongs to.
   void setLiteralsBuffer(Value pointer);
 
+  /// Says that the unit being built reports what went wrong through
+  /// `pointer`, the argument it was handed its status in.
+  void setStatusPointer(Value pointer) { statusPointer_ = pointer; }
+  Value statusPointer() const { return statusPointer_; }
+
   /// The value `literalOp` comes to: `value` loaded out of the unit's
   /// literal buffer rather than written into the code.
   ///
@@ -153,6 +158,7 @@ private:
   /// the buffer the slots handed out so far take.
   Value literalsPointer_;
   Block *literalsEntry_ = nullptr;
+  Value statusPointer_;
   int64_t literalBytes_ = 0;
 
   /// What the buffer holds, in slot order, and the load each literal was

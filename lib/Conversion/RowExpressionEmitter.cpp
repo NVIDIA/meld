@@ -80,6 +80,21 @@ FailureOr<FieldValue> RowExpressionEmitter::emitArithmetic(const Call &call) {
   else
     result = call.isFloat ? builder_.create<arith::DivFOp>(loc_, lhs, rhs).getResult()
                           : builder_.create<arith::DivSIOp>(loc_, lhs, rhs).getResult();
+
+  if (call.checkedDigits) {
+    Call checked = call;
+    if (call.name == "multiply") {
+      checkFits(checked, "meld_int128_product_fits", lhs, rhs);
+    } else {
+      // A subtrahend of no more than 38 digits negates without wrapping.
+      Value addend = call.name == "add"
+                         ? rhs
+                         : builder_.create<arith::SubIOp>(loc_, context_.zeroOf(rhs.getType()), rhs)
+                               .getResult();
+      checkFits(checked, "meld_int128_sum_fits", lhs, addend);
+    }
+    reportOverflow(checked);
+  }
   return withStrictNullFlag(call, result);
 }
 
@@ -229,9 +244,10 @@ Value RowExpressionEmitter::rescale(Value value, unsigned fromScale, unsigned to
                                         context_.constantOf(builder_.getIntegerAttr(type, factor)));
 }
 
-// The plan types a result wide enough for every value its operands can
-// hold, as Substrait and DuckDB both do, so nothing here checks for an
-// overflow the result type already rules out.
+// A result typed wide enough for every value its operands can hold, as
+// Substrait and DuckDB type one, cannot overflow and is not checked. One
+// narrower, as DuckDB caps a result at 38 digits, is: its operands where
+// they are rescaled, and then what it comes to.
 LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
   auto types = llvm::map_to_vector(call.op.getArguments(),
                                    [](Value argument) { return decimalOf(argument.getType()); });
@@ -253,6 +269,12 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
       if (type.getStorageWidth() > width)
         return call.emitError() << "'" << name << "' of " << type << " into the narrower "
                                 << result;
+
+    std::optional<unsigned> exact = DecimalType::exactPrecisionOf(name, types);
+    if (!exact)
+      return call.emitError() << "no bound on the digits '" << name << "' of decimals comes to";
+    if (*exact > result.getPrecision())
+      call.checkedDigits = result.getPrecision();
 
     // A product's scale is the sum of its operands', so it is the first
     // operand that is rescaled to leave the product at the result's.
@@ -291,8 +313,16 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
     return call.emitError() << "no lowering for '" << name << "' over decimals";
   }
 
-  for (auto [operand, type, scale] : llvm::zip_equal(call.operands, types, scales))
+  for (auto [operand, type, scale] : llvm::zip_equal(call.operands, types, scales)) {
+    if (call.checkedDigits && scale != type.getScale()) {
+      APInt factor(128, 1);
+      for (unsigned digit = type.getScale(); digit < scale; ++digit)
+        factor *= 10;
+      checkFits(call, "meld_int128_product_fits", operand,
+                context_.constantOf(builder_.getIntegerAttr(builder_.getIntegerType(128), factor)));
+    }
     operand = rescale(operand, type.getScale(), scale, width);
+  }
   for (auto [argument, operand] : llvm::zip_equal(call.arguments, call.operands))
     argument.payload = operand;
   return success();
@@ -353,6 +383,79 @@ FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, Value payload)
       .create<arith::DivFOp>(loc_, converted,
                              context_.constantOf(builder_.getFloatAttr(toFloat, factor)))
       .getResult();
+}
+
+//===----------------------------------------------------------------------===//
+// Overflow
+//===----------------------------------------------------------------------===//
+
+// Resulting function signature:
+//   @<runtimeName>_i1(%lhs: i128, %rhs: i128, %digits: i32) -> i1
+func::FuncOp RowExpressionEmitter::fitsFunc(StringRef runtimeName) {
+  Type i1 = builder_.getI1Type(), i32 = builder_.getI32Type(), i64 = builder_.getI64Type();
+  Type i128 = builder_.getIntegerType(128);
+  return context_.emitOrLookupFunc(
+      (runtimeName + "_i1").str(), builder_.getFunctionType({i128, i128, i32}, {i1}),
+      [&](Block *entry) {
+        SmallVector<Value> halves;
+        for (Value value : entry->getArguments().take_front(2)) {
+          halves.push_back(builder_.create<arith::TruncIOp>(loc_, i64, value));
+          halves.push_back(builder_.create<arith::TruncIOp>(
+              loc_, i64,
+              builder_.create<arith::ShRSIOp>(
+                  loc_, value, context_.constantOf(builder_.getIntegerAttr(i128, 64)))));
+        }
+        halves.push_back(entry->getArgument(2));
+        LLVM::LLVMFuncOp callee =
+            context_.runtimeFunction(runtimeName, i32, {i64, i64, i64, i64, i32});
+        Value fits = builder_.create<LLVM::CallOp>(loc_, callee, halves).getResult();
+        builder_.create<func::ReturnOp>(
+            loc_, ValueRange{builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, fits,
+                                                            context_.zeroOf(i32))});
+      });
+}
+
+void RowExpressionEmitter::checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs) {
+  Type i128 = builder_.getIntegerType(128);
+  auto widened = [&](Value value) -> Value {
+    return value.getType() == i128 ? value : builder_.create<arith::ExtSIOp>(loc_, i128, value);
+  };
+  Value digits = context_.constantOf(builder_.getI32IntegerAttr(*call.checkedDigits));
+  Value fits = builder_
+                   .create<func::CallOp>(loc_, fitsFunc(runtimeName),
+                                         ValueRange{widened(lhs), widened(rhs), digits})
+                   .getResult(0);
+  Value overflowed = context_.negate(fits);
+  call.overflowed =
+      call.overflowed ? builder_.create<arith::OrIOp>(loc_, call.overflowed, overflowed).getResult()
+                      : overflowed;
+}
+
+// Resulting function signature:
+//   @meld_report_overflow_if(%overflowed: i1, %status: !llvm.ptr)
+func::FuncOp RowExpressionEmitter::reportOverflowFunc() {
+  Type pointer = context_.statusPointer().getType();
+  return context_.emitOrLookupFunc(
+      "meld_report_overflow_if", builder_.getFunctionType({builder_.getI1Type(), pointer}, {}),
+      [&](Block *entry) {
+        auto ifOp = builder_.create<scf::IfOp>(loc_, entry->getArgument(0));
+        {
+          OpBuilder::InsertionGuard guard(builder_);
+          builder_.setInsertionPointToStart(ifOp.thenBlock());
+          LLVM::LLVMFuncOp callee = context_.runtimeFunction(
+              "meld_report_overflow", LLVM::LLVMVoidType::get(builder_.getContext()), {pointer});
+          builder_.create<LLVM::CallOp>(loc_, callee, ValueRange{entry->getArgument(1)});
+        }
+        builder_.create<func::ReturnOp>(loc_);
+      });
+}
+
+void RowExpressionEmitter::reportOverflow(const Call &call) {
+  Value overflowed = call.overflowed;
+  if (Value isNull = isAnyNull(call.arguments))
+    overflowed = builder_.create<arith::AndIOp>(loc_, overflowed, context_.negate(isNull));
+  builder_.create<func::CallOp>(loc_, reportOverflowFunc(),
+                                ValueRange{overflowed, context_.statusPointer()});
 }
 
 //===----------------------------------------------------------------------===//

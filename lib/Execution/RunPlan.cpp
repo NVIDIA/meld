@@ -307,6 +307,13 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
   return std::max<int64_t>(guess, 1);
 }
 
+/// The error a launch fails with for reporting `status`.
+arrow::Status statusError(MeldStatus status) {
+  if (status == meldStatusOverflow)
+    return arrow::Status::Invalid(overflowError.str());
+  return arrow::Status::ExecutionError("a compiled unit reported status ", status);
+}
+
 /// Runs one launch over room enough for what it turns out to hold, and
 /// returns the rows it produced, wherever they are. `attempt` is the launch itself, given the
 /// room for its output buffers and the probe limit of the table over them.
@@ -340,7 +347,7 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
         return std::move(answered);
 
       if (stopped->status != meldStatusGroupTableFull)
-        return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
+        return statusError(stopped->status);
 
       // Checked rather than relied upon: room that does not grow loops
       // for ever.
@@ -359,7 +366,7 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
       return std::move(answered);
 
     if (stopped->status != meldStatusOutputFull)
-      return arrow::Status::ExecutionError("a compiled unit reported status ", stopped->status);
+      return statusError(stopped->status);
 
     if (stopped->roomNeeded <= capacity)
       return arrow::Status::ExecutionError("a compiled unit asked for room for ",
@@ -1035,13 +1042,20 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
   return success();
 }
 
+/// The error a run failing with `status` reports.
+InFlightDiagnostic runError(Location loc, const arrow::Status &status) {
+  if (status.IsInvalid() && status.message() == overflowError)
+    return emitError(loc) << overflowError;
+  return emitError(loc) << "could not run the plan: " << status.message();
+}
+
 /// Runs a root's launches and finishes its answer on the host.
 FailureOr<std::shared_ptr<arrow::Table>> answerOnHost(Location loc, const RootShape &shape,
                                                       const CompiledUnit &unit,
                                                       ArrayRef<Launch> launches) {
   auto results = dispatchLaunches(unit, launches, shape.unitOutputSchema);
   if (!results.ok())
-    return emitError(loc) << "could not run the plan: " << results.status().message();
+    return runError(loc, results.status());
 
   auto finished = finishOnHost(shape, batchesOf(std::move(*results)));
   if (!finished.ok())
@@ -1095,7 +1109,7 @@ FailureOr<DeviceAnswer> answerOnDevice(Location loc, CudaDevice &device, const R
 
   auto answer = runLaunchOnGpu<DeviceLaunchAnswer>(unit, launches.front(), shape.unitOutputSchema);
   if (!answer.ok())
-    return emitError(loc) << "could not run the plan: " << answer.status().message();
+    return runError(loc, answer.status());
   return DeviceAnswer{std::get<BoundTable>(std::move(*answer)), /*copiedOver=*/false};
 }
 #endif

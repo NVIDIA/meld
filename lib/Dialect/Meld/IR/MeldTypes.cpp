@@ -98,6 +98,25 @@ LogicalResult DecimalType::verify(function_ref<InFlightDiagnostic()> emitError, 
   return success();
 }
 
+std::optional<unsigned> DecimalType::exactPrecisionOf(StringRef name,
+                                                      ArrayRef<DecimalType> operands) {
+  if (name == "multiply") {
+    unsigned digits = 0;
+    for (DecimalType operand : operands)
+      digits += operand.getPrecision();
+    return digits;
+  }
+  if (name != "add" && name != "subtract")
+    return std::nullopt;
+  // The widest whole part at the finest scale, and a digit for the carry.
+  unsigned whole = 0, scale = 0;
+  for (DecimalType operand : operands) {
+    whole = std::max(whole, operand.getPrecision() - operand.getScale());
+    scale = std::max(scale, operand.getScale());
+  }
+  return whole + scale + 1;
+}
+
 //===----------------------------------------------------------------------===//
 // DictStringType
 //===----------------------------------------------------------------------===//
