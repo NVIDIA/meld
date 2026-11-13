@@ -147,12 +147,15 @@ FailureOr<FieldValue> RowExpressionEmitter::emitNot(const Call &call) {
 
 // `and` and `or` are the two that are not strict. A false beside a NULL
 // settles an `and`, and a true settles an `or`, so the NULL cannot change the
-// answer and does not reach it.
-FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
-  if (call.arguments.empty())
-    return call.emitError() << "'" << call.name << "' takes at least one argument, got none";
+// answer and does not reach it. An argument is computed only where those
+// before it leave the answer unsettled, as DuckDB computes one: where it is
+// not needed, it must not report an overflow.
+FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(CallOp callOp, bool isAnd) {
+  OperandRange operands = callOp.getArguments();
+  if (operands.empty())
+    return callOp.emitError() << "'" << (isAnd ? "and" : "or")
+                              << "' takes at least one argument, got none";
 
-  bool isAnd = call.name == "and";
   // The value that settles the answer on its own, known for certain.
   auto settles = [&](const FieldValue &argument) -> Value {
     Value known = isAnd ? context_.negate(argument.payload) : argument.payload;
@@ -161,8 +164,15 @@ FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
     return builder_.create<arith::AndIOp>(loc_, known, context_.negate(argument.isNull));
   };
 
-  FieldValue result = call.arguments.front();
-  for (const FieldValue &next : ArrayRef<FieldValue>(call.arguments).drop_front()) {
+  auto first = lookupOrEmit(operands.front());
+  if (failed(first))
+    return failure();
+  FieldValue result = *first;
+  for (Value operand : operands.drop_front()) {
+    auto computed = lookupOrEmitUnless(operand, settles(result));
+    if (failed(computed))
+      return failure();
+    FieldValue next = *computed;
     if (!result.nullable() && !next.nullable()) {
       Value both =
           isAnd ? builder_.create<arith::AndIOp>(loc_, result.payload, next.payload).getResult()
@@ -190,9 +200,45 @@ FailureOr<FieldValue> RowExpressionEmitter::emitAndOr(const Call &call) {
     result = FieldValue{payload, isNull};
   }
 
-  if (!call.resultNullable)
+  if (!isa<NullableType>(callOp.getResult().getType()))
     return FieldValue{result.payload, Value()};
   return FieldValue{result.payload, result.nullable() ? result.isNull : context_.constantFalse()};
+}
+
+// An argument already computed costs nothing to read, so only one that is
+// not yet is put behind a branch. Where `skip` holds, what the branch
+// answers is a false that is not NULL, which the answer, settled already,
+// does not depend on.
+FailureOr<FieldValue> RowExpressionEmitter::lookupOrEmitUnless(Value value, Value skip) {
+  if (auto bound = bindings_.find(value); bound != bindings_.end())
+    return bound->second;
+
+  bool nullable = isa<NullableType>(value.getType());
+  SmallVector<Type> types{context_.payloadType(value.getType())};
+  if (nullable)
+    types.push_back(builder_.getI1Type());
+  auto ifOp = builder_.create<scf::IfOp>(loc_, types, context_.negate(skip),
+                                         /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    // What is computed here is not there to be read past the branch.
+    Scope scope(*this);
+    auto computed = lookupOrEmit(value);
+    if (failed(computed))
+      return failure();
+    SmallVector<Value> packed{computed->payload};
+    if (nullable)
+      packed.push_back(computed->nullable() ? computed->isNull : context_.constantFalse());
+    builder_.create<scf::YieldOp>(loc_, packed);
+
+    builder_.setInsertionPointToStart(ifOp.elseBlock());
+    SmallVector<Value> skipped{context_.zeroOf(types.front())};
+    if (nullable)
+      skipped.push_back(context_.constantFalse());
+    builder_.create<scf::YieldOp>(loc_, skipped);
+  }
+  return FieldValue{ifOp.getResult(0), nullable ? ifOp.getResult(1) : Value()};
 }
 
 /// Whether `callOp`, computing `name`, asks of a dictionary code only what
@@ -487,18 +533,26 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
   // against. The name says what to compute; the operand types already say
   // what to compute it on, so the signature is not read back.
   StringRef key = functionOp.getName();
-  auto arguments = llvm::map_to_vector(callOp.getArguments(),
-                                       [&](Value operand) { return bindings_.lookup(operand); });
+  StringRef name = key.take_front(key.find(':'));
+  if (name == "and" || name == "or")
+    return emitAndOr(callOp, name == "and");
+
+  SmallVector<FieldValue> arguments;
+  for (Value operand : callOp.getArguments()) {
+    auto argument = lookupOrEmit(operand);
+    if (failed(argument))
+      return failure();
+    arguments.push_back(*argument);
+  }
   auto operands =
       llvm::map_to_vector(arguments, [](const FieldValue &value) { return value.payload; });
   Call call{callOp,
-            key.take_front(key.find(':')),
+            name,
             arguments,
             operands,
             isa<NullableType>(callOp.getResult().getType()),
             !operands.empty() && isa<FloatType>(operands.front().getType())};
 
-  StringRef name = call.name;
   if (llvm::any_of(callOp.getArguments(), [](Value argument) {
         return isa<VarcharType>(valueTypeOf(argument.getType()));
       }))
@@ -515,8 +569,6 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
     return emitBetween(call);
   if (name == "not")
     return emitNot(call);
-  if (name == "and" || name == "or")
-    return emitAndOr(call);
   if (name == "extract")
     return emitExtract(call);
   return callOp.emitError() << "no lowering for the function '" << key << "'";
@@ -527,7 +579,10 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
 //===----------------------------------------------------------------------===//
 
 FailureOr<FieldValue> RowExpressionEmitter::emitCast(CastOp castOp) {
-  FieldValue input = bindings_.lookup(castOp.getInput());
+  auto found = lookupOrEmit(castOp.getInput());
+  if (failed(found))
+    return failure();
+  FieldValue input = *found;
   Type from = context_.payloadType(castOp.getInput().getType());
   Type to = context_.payloadType(castOp.getResult().getType());
 
@@ -689,17 +744,27 @@ FailureOr<SmallVector<FieldValue>> RowExpressionEmitter::emitRegion(Region &regi
   for (auto [argument, input] : llvm::zip_equal(block.getArguments(), inputs))
     bind(argument, input);
 
-  for (Operation &op : block) {
-    if (auto yieldOp = dyn_cast<YieldOp>(op))
-      return llvm::map_to_vector(yieldOp.getValues(),
-                                 [&](Value yielded) { return lookup(yielded); });
-
-    auto value = emitOp(&op);
-    if (failed(value))
+  SmallVector<FieldValue> yielded;
+  for (Value value : cast<YieldOp>(block.getTerminator()).getValues()) {
+    auto emitted = lookupOrEmit(value);
+    if (failed(emitted))
       return failure();
-    bind(op.getResult(0), *value);
+    yielded.push_back(*emitted);
   }
-  llvm::report_fatal_error("a verified region ends in meld.yield");
+  return yielded;
+}
+
+FailureOr<FieldValue> RowExpressionEmitter::lookupOrEmit(Value value) {
+  if (auto bound = bindings_.find(value); bound != bindings_.end())
+    return bound->second;
+  Operation *op = value.getDefiningOp();
+  if (!op)
+    fatal("a block argument is bound before its region is emitted");
+  auto emitted = emitOp(op);
+  if (failed(emitted))
+    return failure();
+  bind(value, *emitted);
+  return *emitted;
 }
 
 FailureOr<FieldValue> RowExpressionEmitter::emitScalarRegion(Region &region,

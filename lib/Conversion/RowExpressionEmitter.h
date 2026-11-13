@@ -55,10 +55,10 @@ public:
   /// counting as false.
   Value trueAndNotNull(FieldValue value);
 
-  /// Bindings a caller walking a region itself makes and drops, for the one
-  /// region that is not all expressions: an aggregation's measures stand
-  /// among them and are picked out as the walk passes them, so it cannot go
-  /// through `emitRegion`.
+  /// Bindings made and dropped together: those of a branch, which are not
+  /// there past it, and those of the one region that is not all
+  /// expressions, an aggregation's measures, which its caller reads itself
+  /// rather than through `emitRegion`.
   class Scope {
   public:
     explicit Scope(RowExpressionEmitter &emitter)
@@ -74,7 +74,11 @@ public:
   };
 
   void bind(Value value, FieldValue bound) { bindings_[value] = bound; }
-  FieldValue lookup(Value value) const { return bindings_.lookup(value); }
+
+  /// The binding of `value`, emitting its defining op and binding the result
+  /// where there is none yet. Bindings are scoped, so a value first emitted
+  /// inside a branch is emitted again when asked for past it.
+  FailureOr<FieldValue> lookupOrEmit(Value value);
 
 private:
   /// A call as the lowering of one reads it: the operation, the name of the
@@ -136,7 +140,11 @@ private:
   FailureOr<FieldValue> emitComparison(const Call &call);
   FailureOr<FieldValue> emitBetween(const Call &call);
   FailureOr<FieldValue> emitNot(const Call &call);
-  FailureOr<FieldValue> emitAndOr(const Call &call);
+  FailureOr<FieldValue> emitAndOr(CallOp callOp, bool isAnd);
+
+  /// As `lookupOrEmit`, but what it emits runs only where `skip` does not
+  /// hold.
+  FailureOr<FieldValue> lookupOrEmitUnless(Value value, Value skip);
 
   /// Substrait's `extract` of a part of a date, through the runtime's
   /// Dates.h.

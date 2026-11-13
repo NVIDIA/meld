@@ -317,26 +317,20 @@ FailureOr<SmallVector<FieldValue>> AggregateEmitter::measureArguments(ArrayRef<F
   for (auto [argument, input] : llvm::zip_equal(block.getArguments(), row))
     expressions_.bind(argument, input);
 
-  for (Operation &op : block) {
-    if (isa<YieldOp>(op))
-      break;
-    // A measure is the fold to perform rather than a value of the row, and
-    // what it folds stands before it.
-    if (isa<MeasureOp>(op))
-      continue;
-    auto value = expressions_.emitOp(&op);
-    if (failed(value))
-      return failure();
-    expressions_.bind(op.getResult(0), *value);
-  }
-
   // A column at a time rather than a measure at a time, because the two
   // part ways at an average: its sum and its count fold the one value.
   SmallVector<FieldValue> arguments;
   arguments.reserve(columnArguments_.size());
-  for (auto [accumulator, argument] : llvm::zip_equal(accumulators_, columnArguments_))
-    arguments.push_back(argument ? widenToColumn(accumulator, expressions_.lookup(argument))
-                                 : FieldValue{});
+  for (auto [accumulator, argument] : llvm::zip_equal(accumulators_, columnArguments_)) {
+    if (!argument) {
+      arguments.emplace_back();
+      continue;
+    }
+    auto value = expressions_.lookupOrEmit(argument);
+    if (failed(value))
+      return failure();
+    arguments.push_back(widenToColumn(accumulator, *value));
+  }
   return arguments;
 }
 
