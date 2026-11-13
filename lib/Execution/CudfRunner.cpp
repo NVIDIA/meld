@@ -251,6 +251,19 @@ FailureOr<const ast::expression *> TreeBuilder::buildCall(CallOp callOp) {
   StringRef key = functionOp.getName();
   StringRef name = key.take_front(key.find(':'));
 
+  // cuDF wraps a decimal result typed narrower than it can come to, which
+  // cannot be ruled out for one with no bound.
+  auto decimals = llvm::map_to_vector(callOp.getArguments(), [](Value operand) {
+    return dyn_cast<DecimalType>(valueTypeOf(operand.getType()));
+  });
+  if (auto result = dyn_cast<DecimalType>(valueTypeOf(callOp.getResult().getType()));
+      result && llvm::all_of(decimals, [](DecimalType type) { return bool(type); })) {
+    std::optional<unsigned> exact = DecimalType::exactPrecisionOf(name, decimals);
+    if (!exact || *exact > result.getPrecision())
+      return callOp.emitError() << "cuDF does not check '" << name << "' to " << result
+                                << " for overflow";
+  }
+
   auto arguments = llvm::map_to_vector(callOp.getArguments(),
                                        [&](Value operand) { return bindings_.lookup(operand); });
 
