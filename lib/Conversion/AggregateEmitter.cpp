@@ -96,6 +96,13 @@ LogicalResult AggregateEmitter::collectAccumulators(AggregateOp aggregate) {
       bool widenedSum = name == "sum" && argumentDecimal && fieldDecimal &&
                         argumentDecimal.getScale() == fieldDecimal.getScale() &&
                         argumentDecimal.getPrecision() <= fieldDecimal.getPrecision();
+      // A sum of integers may add up in a wider integer, as Substrait's
+      // `sum:i32` answers in an i64.
+      auto argumentInteger = dyn_cast<IntegerType>(valueTypeOf(argumentType));
+      auto fieldInteger = dyn_cast<IntegerType>(valueTypeOf(fieldType));
+      widenedSum |= name == "sum" && argumentInteger && fieldInteger &&
+                    argumentInteger.getWidth() >= 8 &&
+                    argumentInteger.getWidth() <= fieldInteger.getWidth();
       // And an average of them answers in a float, as DuckDB's does.
       bool decimalAverage =
           name == "avg" && argumentDecimal && isa<FloatType>(valueTypeOf(fieldType));
