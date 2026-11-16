@@ -185,10 +185,15 @@ static void collectScans(Value relation, SmallVectorImpl<NamedTableOp> &scans) {
 }
 
 SmallVector<NamedTableOp> mlir::meld::scansOf(RootOp rootOp) {
-  SmallVector<NamedTableOp> scans;
   auto yieldOp = cast<YieldOp>(rootOp.getBody().front().getTerminator());
-  if (!yieldOp.getValues().empty())
-    collectScans(yieldOp.getValues().front(), scans);
+  if (yieldOp.getValues().empty())
+    return {};
+  return scansOf(yieldOp.getValues().front());
+}
+
+SmallVector<NamedTableOp> mlir::meld::scansOf(Value relation) {
+  SmallVector<NamedTableOp> scans;
+  collectScans(relation, scans);
   return scans;
 }
 

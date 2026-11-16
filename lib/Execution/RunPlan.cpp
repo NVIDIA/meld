@@ -648,6 +648,33 @@ SmallVector<BuildSide> buildSidesOf(RootOp rootOp) {
   });
 }
 
+/// The tables a root's `meld.join`s read on their right.
+struct JoinedTables {
+  llvm::StringSet<> onRight;
+
+  /// Those a mark join pairs by loops, which answers by the rows it reads
+  /// rather than by a whole build side.
+  llvm::StringSet<> markedByLoops;
+};
+
+JoinedTables joinedTablesOf(RootOp rootOp) {
+  DenseSet<Operation *> byKey;
+  for (const EquiJoin &join : equiJoinsOf(rootOp))
+    byKey.insert(join.joinOp);
+
+  JoinedTables joined;
+  rootOp.walk([&](JoinOp joinOp) {
+    bool markedByLoops = joinOp.getKind() == JoinKind::LeftMark && !byKey.contains(joinOp);
+    for (NamedTableOp scanOp : scansOf(joinOp.getRight())) {
+      std::string table = tableName(scanOp);
+      joined.onRight.insert(table);
+      if (markedByLoops)
+        joined.markedByLoops.insert(table);
+    }
+  });
+  return joined;
+}
+
 // What each root produces has to be read off the plan before compiling,
 // because compiling replaces the plan with its code. What each root reads
 // is in `inputs`, which the caller read off it for the same reason.
@@ -697,6 +724,8 @@ struct RootShape {
   Ordering ordering;
 
   std::string groupTable;
+
+  JoinedTables joined;
 };
 
 FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input,
@@ -736,7 +765,8 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
                   buildSidesOf(rootOp),
                   decodedColumnsOf(rootOp.getRelationType(), dictionaries),
                   std::move(*ordering),
-                  ""};
+                  "",
+                  joinedTablesOf(rootOp)};
   if (shape.aggregation.groups())
     shape.groupTable = chooseGroupTable(answer.aggregateOp).str();
 
@@ -940,10 +970,32 @@ FailureOr<std::vector<Fragment>> fragmentsOfInput(Location loc, const ScanInput 
   return std::move(*fragments);
 }
 
+/// Fails where `options` says a table a mark join of `shapes` pairs by
+/// loops is one part of a build side: loops answer by the rows they read.
+LogicalResult checkWholeBuildSides(Location loc, ArrayRef<RootShape> shapes,
+                                   const RunOptions &options) {
+  for (const auto &whole : options.wholeBuildSides) {
+    StringRef table = whole.getKey();
+    if (whole.second.holdsNullKeyRows && !whole.second.holdsRows)
+      fatal(Twine("'") + table + "' is told to hold a row with a NULL key but no row");
+    if (llvm::none_of(shapes,
+                      [&](const RootShape &shape) { return shape.joined.onRight.contains(table); }))
+      fatal(Twine("'") + table +
+            "' is told to be one part of a build side, but no join reads it on its right");
+    if (llvm::any_of(shapes, [&](const RootShape &shape) {
+          return shape.joined.markedByLoops.contains(table);
+        }))
+      return emitError(loc) << "Meld pairs the rows of '" << table
+                            << "' by loops, which do not answer by a whole build side";
+  }
+  return success();
+}
+
 /// The table of `side`, one of `shape`'s joins, over the `fragments` of
 /// its input: on `device` where there is one and the keys are on it.
 FailureOr<BuildSideTable> joinTableOf(Location loc, const RootShape &shape, const BuildSide &side,
-                                      ArrayRef<Fragment> fragments, CudaDevice *device) {
+                                      ArrayRef<Fragment> fragments, CudaDevice *device,
+                                      const RunOptions &options) {
   auto read = llvm::map_to_vector(fragments, [](const Fragment &fragment) { return &fragment; });
   const arrow::Schema &schema = *shape.inputs[side.input].schema;
 #if MELD_ENABLE_CUDA
@@ -955,6 +1007,9 @@ FailureOr<BuildSideTable> joinTableOf(Location loc, const RootShape &shape, cons
 #endif
   if (!table.ok())
     return emitError(loc) << "could not build a join's table: " << table.status().message();
+  auto whole = options.wholeBuildSides.find(shape.inputs[side.input].tableName);
+  if (whole != options.wholeBuildSides.end())
+    table->partOf(whole->second);
   return std::move(*table);
 }
 
@@ -965,6 +1020,8 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
                           ModuleOp module, const llvm::StringMap<BoundTable> &tables,
                           const RunOptions &options, RunRoot runRoot) {
   Location loc = module.getLoc();
+  if (failed(checkWholeBuildSides(loc, shapes, options)))
+    return failure();
   for (auto [index, shape] : llvm::enumerate(shapes)) {
     auto unit = compiledUnitOf(compiledPlan, index, shape.aggregation, options);
     if (failed(unit))
@@ -1006,7 +1063,7 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
         unit->joins.push_back(&table);
     } else {
       for (const BuildSide &side : shape.joins) {
-        auto table = joinTableOf(loc, shape, side, inputs[side.input], unit->device);
+        auto table = joinTableOf(loc, shape, side, inputs[side.input], unit->device, options);
         if (failed(table))
           return failure();
         built.push_back(std::move(*table));
@@ -1176,6 +1233,15 @@ FailureOr<PlanInputs> mlir::meld::planInputs(ModuleOp module) {
   return inputs;
 }
 
+llvm::StringSet<> mlir::meld::tablesJoinedOnRight(ModuleOp module) {
+  llvm::StringSet<> tables;
+  for (PlanOp planOp : module.getOps<PlanOp>())
+    for (RootOp rootOp : planOp.getBody().getOps<RootOp>())
+      for (const auto &table : joinedTablesOf(rootOp).onRight)
+        tables.insert(table.getKey());
+  return tables;
+}
+
 FailureOr<std::vector<TableInput>> mlir::meld::tablesToBind(const PlanInputs &inputs,
                                                             Location loc) {
   std::vector<TableInput> tableInputs;
@@ -1301,7 +1367,7 @@ mlir::meld::buildJoinTables(ModuleOp module, const PlanInputs &inputs,
     return failure();
 
   const auto shapes = rootShapes(module, inputs, dictionaries, options.chooseGroupTable);
-  if (failed(shapes))
+  if (failed(shapes) || failed(checkWholeBuildSides(loc, *shapes, options)))
     return failure();
 
   auto built = std::make_shared<BuiltJoinTables>();
@@ -1323,7 +1389,7 @@ mlir::meld::buildJoinTables(ModuleOp module, const PlanInputs &inputs,
           fragmentsOfInput(loc, shape.inputs[side.input], tables, /*first=*/false, options);
       if (failed(fragments))
         return failure();
-      auto table = joinTableOf(loc, shape, side, *fragments, device);
+      auto table = joinTableOf(loc, shape, side, *fragments, device, options);
       if (failed(table))
         return failure();
       root.push_back(std::move(*table));

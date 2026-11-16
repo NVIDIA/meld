@@ -82,12 +82,12 @@ struct MeldJoinTable {
   /// the keys of `is_not_distinct_from` rather than of `equal`.
   uint64_t nullSafeKeys;
 
-  /// How many rows the build side holds, and how many of them the table
-  /// leaves out for a NULL among their keys. A probe that matched nothing
-  /// may still have compared NULL with one of them, which a mark join
-  /// answers.
-  int64_t buildRows;
-  int64_t nullKeyRows;
+  /// Whether the build side holds any row, and any the table leaves out
+  /// for a NULL among its keys. A probe that matched nothing may still
+  /// have compared NULL with one of them, which a mark join answers. A
+  /// table over one part of a build side holds these of the whole.
+  bool holdsRows;
+  bool holdsNullKeyRows;
 };
 
 /// One fragment of a build side, as the build reads it.
@@ -151,6 +151,14 @@ MELD_RT int32_t meld_join_met_null(const MeldJoinTable *table, uint64_t keyNulls
 } // extern "C"
 
 namespace mlir::meld {
+
+/// What a mark join answers by of a whole build side, for a table built
+/// over one part of it: whether it holds any row, and any with a NULL
+/// among the keys the join pairs by, other than its null-safe ones.
+struct WholeBuildSide {
+  bool holdsRows = false;
+  bool holdsNullKeyRows = false;
+};
 
 /// The buckets a table over `rows` rows is given: as many as there are
 /// rows, rounded up to a power of two and never nothing, so that a bucket

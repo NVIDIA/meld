@@ -61,6 +61,13 @@ cl::list<std::string> tableBindings("table",
                                              "as <name>=<path>"),
                                     cl::value_desc("name=path"));
 
+cl::list<std::string>
+    wholeBuildSides("whole-build-side",
+                    cl::desc("Run a table bound as a build side as one part of a whole that "
+                             "holds rows, and rows with a NULL key, as "
+                             "<name>=rows[,null-key-rows] or <name>=none"),
+                    cl::value_desc("name=facts"));
+
 cl::opt<std::string> schemesFilename("codec-schemes",
                                      cl::desc("Read the codec.scheme ops --encode names from "
                                               "this file"),
@@ -428,6 +435,35 @@ int main(int argc, char **argv) {
   options.gridSize = gridSize;
   options.groupTableSlots = groupTableSlots;
   options.chooseGroupTable = alwaysGroupTable(groupTable);
+  llvm::StringSet<> joinedOnRight = tablesJoinedOnRight(*module);
+  for (StringRef binding : wholeBuildSides) {
+    auto [name, facts] = binding.split('=');
+    if (!joinedOnRight.contains(name)) {
+      llvm::errs() << "meld-run: --whole-build-side names '" << name
+                   << "', which no join reads on its right\n";
+      return 1;
+    }
+    WholeBuildSide whole;
+    SmallVector<StringRef> said;
+    facts.split(said, ',');
+    bool understood = true;
+    for (StringRef fact : said) {
+      if (fact == "rows")
+        whole.holdsRows = true;
+      else if (fact == "null-key-rows")
+        whole.holdsNullKeyRows = true;
+      else if (fact != "none" || said.size() != 1)
+        understood = false;
+    }
+    // A row with a NULL key is a row.
+    if (!understood || (whole.holdsNullKeyRows && !whole.holdsRows)) {
+      llvm::errs() << "meld-run: expected --whole-build-side <name>=rows[,null-key-rows] or "
+                      "<name>=none, got '"
+                   << binding << "'\n";
+      return 1;
+    }
+    options.wholeBuildSides[name] = whole;
+  }
   if (fragmentCacheBytes >= 0)
     options.hostFragmentCacheBytes = fragmentCacheBytes;
   if (gpuFragmentCacheBytes >= 0)

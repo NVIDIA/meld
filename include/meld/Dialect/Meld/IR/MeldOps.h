@@ -78,6 +78,9 @@ RootOrdering rootOrderingOf(RootOp rootOp);
 /// The tables `rootOp` reads, leftmost scan first.
 SmallVector<NamedTableOp> scansOf(RootOp rootOp);
 
+/// The tables `relation` is computed from, leftmost scan first.
+SmallVector<NamedTableOp> scansOf(Value relation);
+
 /// A join a backend may answer by hash rather than loops: a `meld.filter`
 /// whose condition requires keys of one side of a `meld.cross_join` below
 /// it to equal keys of the other, or a `meld.join` whose condition does.

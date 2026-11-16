@@ -31,6 +31,19 @@
 // RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/decimal-join-left.csv \
 // RUN:   --table t.r=%S/Inputs/decimal-join-right.csv | FileCheck %S/decimal-join.mlir
 
+// A mark against one part of a build side, its table built on the card or
+// built before the run.
+// RUN: meld-run %S/mark-join-whole-build-side.mlir --target gpu --device-inputs \
+// RUN:   --gpu-block-size 1 --gpu-grid-size 1 --table t.l=%S/Inputs/join-left.csv \
+// RUN:   --table t.r=%S/Inputs/join-right.csv --table t.e=%S/Inputs/join-right-empty.csv \
+// RUN:   --whole-build-side t.r=rows,null-key-rows --whole-build-side t.e=rows \
+// RUN:   | FileCheck %S/mark-join-whole-build-side.mlir
+// RUN: meld-run %S/mark-join-whole-build-side.mlir --target gpu --build-joins-first \
+// RUN:   --gpu-block-size 1 --gpu-grid-size 1 --table t.l=%S/Inputs/join-left.csv \
+// RUN:   --table t.r=%S/Inputs/join-right.csv --table t.e=%S/Inputs/join-right-empty.csv \
+// RUN:   --whole-build-side t.r=rows,null-key-rows --whole-build-side t.e=rows \
+// RUN:   | FileCheck %S/mark-join-whole-build-side.mlir
+
 // Many lanes claim rows in no order, so what is checked is the count of
 // values: twenty for the left join's five rows of four fields, two each
 // for semi and anti, four each for the marks.

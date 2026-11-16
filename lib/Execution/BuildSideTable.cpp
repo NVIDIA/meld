@@ -127,20 +127,26 @@ arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment 
                                 buckets,
                                 keyCount,
                                 nullSafeKeys,
-                                rows,
-                                rows - layout.rows};
+                                rows > 0,
+                                rows > layout.rows};
 #endif
   } else {
     built.offsets.resize(buckets + 1);
     built.ids.resize(rows > 0 ? rows : 1);
     layout = buildJoinTable(built.offsets.data(), built.ids.data(), buckets, keyCount, nullSafeKeys,
                             described.data(), static_cast<int64_t>(described.size()));
-    built.table =
-        MeldJoinTable{built.offsets.data(), built.ids.data(), buckets, keyCount, nullSafeKeys, rows,
-                      rows - layout.rows};
+    built.table = MeldJoinTable{
+        built.offsets.data(), built.ids.data(), buckets, keyCount, nullSafeKeys, rows > 0,
+        rows > layout.rows,
+    };
   }
   built.most = layout.mostInABucket;
   built.total = layout.rows;
   built.filled = layout.filledBuckets;
   return built;
+}
+
+void BuildSideTable::partOf(const WholeBuildSide &whole) {
+  table.holdsRows = whole.holdsRows;
+  table.holdsNullKeyRows = whole.holdsNullKeyRows;
 }

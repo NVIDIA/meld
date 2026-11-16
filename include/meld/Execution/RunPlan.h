@@ -14,11 +14,13 @@
 #include "meld/Execution/DeviceMemory.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/Target.h"
+#include "meld/Runtime/JoinTable.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 
 #include <arrow/type_fwd.h>
 
@@ -50,6 +52,11 @@ using PlanInputs = std::vector<RootInput>;
 /// What each root of the plans in `module` reads. Read before compiling,
 /// because compiling replaces the plans with the code that runs them.
 FailureOr<PlanInputs> planInputs(ModuleOp module);
+
+/// The tables the joins of the plans in `module` read on their right, the
+/// only ones `RunOptions::wholeBuildSides` may name. Read before compiling,
+/// for the reason `planInputs` is.
+llvm::StringSet<> tablesJoinedOnRight(ModuleOp module);
 
 /// A table a plan names, and every column any of its roots reads of it.
 struct TableInput {
@@ -141,6 +148,14 @@ struct RunOptions {
   /// this run binds as its build sides, which it then reads rather than
   /// building its own. Null for the run to build them.
   std::shared_ptr<const BuiltJoinTables> joinTables;
+
+  /// Of a table bound as one part of a build side, by its name, what a
+  /// mark join answers by of the whole: a row of the probe side that pairs
+  /// with nothing in the part may still have compared NULL with a row of
+  /// another. A table not named is a build side whole. Only a table a join
+  /// reads on its right may be named, and a mark join pairing it by loops
+  /// refuses it.
+  llvm::StringMap<WholeBuildSide> wholeBuildSides;
 };
 
 /// Compiles the plans in `module` and runs them over `tables`, which are

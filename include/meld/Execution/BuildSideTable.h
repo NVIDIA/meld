@@ -61,6 +61,10 @@ public:
   buildOver(ArrayRef<const Fragment *> fragments, const arrow::Schema &schema,
             ArrayRef<unsigned> keyColumns, uint64_t nullSafeKeys, DeviceAllocator *card = nullptr);
 
+  /// Takes what a mark join answers by from `whole`, the build side this
+  /// table holds one part of, in place of what the part holds.
+  void partOf(const WholeBuildSide &whole);
+
   /// What a unit is handed.
   const MeldJoinTable &descriptor() const { return table; }
 
