@@ -28,6 +28,7 @@ std::vector<RuntimeSymbol> &registry() {
       {"meld_group_claim", reinterpret_cast<void *>(&meld_group_claim)},
       {"meld_group_slot", reinterpret_cast<void *>(&meld_group_slot)},
       {"meld_join_rows", reinterpret_cast<void *>(&meld_join_rows)},
+      {"meld_join_met_null", reinterpret_cast<void *>(&meld_join_met_null)},
       {"meld_compare_strings", reinterpret_cast<void *>(&meld_compare_strings)},
       {"meld_like", reinterpret_cast<void *>(&meld_like)},
       {"meld_contains", reinterpret_cast<void *>(&meld_contains)},

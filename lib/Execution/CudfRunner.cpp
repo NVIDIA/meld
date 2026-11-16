@@ -418,7 +418,7 @@ public:
                  const llvm::StringMap<std::shared_ptr<arrow::Table>> &tables)
       : planSymbols_(planSymbols), dictionaries_(dictionaries), tables_(tables) {
     for (EquiJoin &join : equiJoinsOf(rootOp))
-      equiJoins_.try_emplace(join.filterOp, std::move(join));
+      equiJoins_.try_emplace(join.joinOp, std::move(join));
   }
 
   FailureOr<Rows> run(Value relation);
@@ -577,7 +577,8 @@ FailureOr<Rows> RelationRunner::pair(CrossJoinOp joinOp) {
 }
 
 FailureOr<Rows> RelationRunner::join(const EquiJoin &join) {
-  CrossJoinOp joinOp = join.joinOp;
+  auto filterOp = cast<FilterOp>(join.joinOp);
+  auto joinOp = filterOp.getInput().getDefiningOp<CrossJoinOp>();
   const auto left = run(joinOp.getLeft());
   if (failed(left))
     return failure();
@@ -613,7 +614,7 @@ FailureOr<Rows> RelationRunner::join(const EquiJoin &join) {
 
   // The keys only say which pairs to look at. The condition is the whole
   // of what decides one, and may ask for more than the keys agreeing.
-  return filter(join.filterOp, Rows{std::move(paired), count});
+  return filter(filterOp, Rows{std::move(paired), count});
 }
 
 //===----------------------------------------------------------------------===//

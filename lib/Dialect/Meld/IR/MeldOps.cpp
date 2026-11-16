@@ -226,26 +226,22 @@ static bool isPairableKeyType(Type fieldType) {
   return isa<IntegerType, DateType, TimestampType, DictStringType>(valueTypeOf(fieldType));
 }
 
-/// Reads `filterOp` as a join narrowed by key, or nothing where it is not
-/// one.
-static std::optional<EquiJoin> equiJoinOf(FilterOp filterOp) {
-  auto joinOp = filterOp.getInput().getDefiningOp<CrossJoinOp>();
-  if (!joinOp)
-    return std::nullopt;
-
-  auto buildScan = joinOp.getRight().getDefiningOp<NamedTableOp>();
+/// Reads a join of `left` and `right` under `conditionRegion` as one
+/// narrowed by key, or nothing where it is not one.
+static std::optional<EquiJoin> equiJoinOf(Operation *joinOp, Value left, Value right,
+                                          Region &conditionRegion) {
+  auto buildScan = right.getDefiningOp<NamedTableOp>();
   if (!buildScan)
     return std::nullopt;
 
-  auto leftWidth =
-      static_cast<unsigned>(cast<RelationType>(joinOp.getLeft().getType()).getFieldTypes().size());
-  Block &condition = filterOp.getCondition().front();
+  auto leftWidth = static_cast<unsigned>(cast<RelationType>(left.getType()).getFieldTypes().size());
+  Block &condition = conditionRegion.front();
 
   SmallVector<CallOp> equalities;
   collectRequiredEqualities(cast<YieldOp>(condition.getTerminator()).getValues().front(),
                             equalities);
 
-  EquiJoin join{filterOp, joinOp, buildScan, {}, {}};
+  EquiJoin join{joinOp, left, &conditionRegion, buildScan, {}, {}};
   for (CallOp callOp : equalities) {
     auto probe = dyn_cast<BlockArgument>(callOp.getArguments()[0]);
     auto build = dyn_cast<BlockArgument>(callOp.getArguments()[1]);
@@ -277,9 +273,14 @@ static void collectEquiJoins(Value relation, SmallVectorImpl<EquiJoin> &joins) {
   if (!definingOp)
     return;
 
+  std::optional<EquiJoin> join;
   if (auto filterOp = dyn_cast<FilterOp>(definingOp))
-    if (std::optional<EquiJoin> join = equiJoinOf(filterOp))
-      joins.push_back(std::move(*join));
+    if (auto pairOp = filterOp.getInput().getDefiningOp<CrossJoinOp>())
+      join = equiJoinOf(filterOp, pairOp.getLeft(), pairOp.getRight(), filterOp.getCondition());
+  if (auto joinOp = dyn_cast<JoinOp>(definingOp))
+    join = equiJoinOf(joinOp, joinOp.getLeft(), joinOp.getRight(), joinOp.getCondition());
+  if (join)
+    joins.push_back(std::move(*join));
 
   for (Value operand : definingOp->getOperands())
     if (isa<RelationType>(operand.getType()))

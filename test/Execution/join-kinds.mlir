@@ -6,9 +6,9 @@
 // RUN:   --table t.rn=%S/Inputs/join-right-null.csv \
 // RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s
 
-// Each kind of meld.join, by loops: a left row is run against every right
-// row, and what it answers with is decided past them. The left's keys are
-// 1, 2, NULL and 4; the right's 1, 1, 4 and 5.
+// Each kind of meld.join, by key: a left row is run against the right rows
+// its key may equal, and what it answers with is decided past them. The
+// left's keys are 1, 2, NULL and 4; the right's 1, 1, 4 and 5.
 //
 // A left join answers with each pair and with the left rows nothing
 // matched, padded with NULLs. Semi keeps the rows with a match, anti the
@@ -39,7 +39,8 @@
 
 // A mark is true where a row matched. Where none did it is false, unless
 // the condition was NULL of some pair, which makes it NULL: the NULL key's
-// mark, and with a NULL among the right's keys every unmatched row's.
+// mark, and with a NULL among the right's keys every unmatched row's. The
+// table leaves those rows out, so it is told how many there were.
 // CHECK: mark: bool
 // CHECK: {{^}}      true{{,?$}}
 // CHECK: {{^}}      false{{,?$}}

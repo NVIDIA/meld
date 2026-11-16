@@ -640,9 +640,9 @@ arrow::Result<DeviceJoinTables> joinTablesToDevice(ArrayRef<const BuildSideTable
     ARROW_ASSIGN_OR_RAISE(DeviceMemory rowIds,
                           DeviceMemory::copyOf(join->rowIds, idBytes, allocator));
 
-    MeldJoinTable described{reinterpret_cast<const int64_t *>(offsets.address()),
-                            reinterpret_cast<const int64_t *>(rowIds.address()), join->buckets,
-                            join->keyCount};
+    MeldJoinTable described = *join;
+    described.bucketOffsets = reinterpret_cast<const int64_t *>(offsets.address());
+    described.rowIds = reinterpret_cast<const int64_t *>(rowIds.address());
     ARROW_ASSIGN_OR_RAISE(DeviceMemory descriptor,
                           DeviceMemory::copyOf(&described, sizeof(described), allocator));
 

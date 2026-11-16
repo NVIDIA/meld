@@ -121,16 +121,20 @@ arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment 
     built.deviceOffsets = std::move(table.bucketOffsets);
     built.deviceIds = std::move(table.rowIds);
     layout = table.layout;
-    built.table =
-        MeldJoinTable{static_cast<const int64_t *>(built.deviceOffsets.data),
-                      static_cast<const int64_t *>(built.deviceIds.data), buckets, keyCount};
+    built.table = MeldJoinTable{static_cast<const int64_t *>(built.deviceOffsets.data),
+                                static_cast<const int64_t *>(built.deviceIds.data),
+                                buckets,
+                                keyCount,
+                                rows,
+                                rows - layout.rows};
 #endif
   } else {
     built.offsets.resize(buckets + 1);
     built.ids.resize(rows > 0 ? rows : 1);
     layout = buildJoinTable(built.offsets.data(), built.ids.data(), buckets, keyCount,
                             described.data(), static_cast<int64_t>(described.size()));
-    built.table = MeldJoinTable{built.offsets.data(), built.ids.data(), buckets, keyCount};
+    built.table = MeldJoinTable{built.offsets.data(), built.ids.data(), buckets, keyCount, rows,
+                                rows - layout.rows};
   }
   built.most = layout.mostInABucket;
   built.total = layout.rows;

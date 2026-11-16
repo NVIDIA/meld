@@ -77,6 +77,13 @@ struct MeldJoinTable {
 
   /// How many columns a row is bucketed by.
   int32_t keyCount;
+
+  /// How many rows the build side holds, and how many of them the table
+  /// leaves out for a NULL among their keys. A probe that matched nothing
+  /// may still have compared NULL with one of them, which a mark join
+  /// answers.
+  int64_t buildRows;
+  int64_t nullKeyRows;
 };
 
 /// One fragment of a build side, as the build reads it.
@@ -123,6 +130,12 @@ extern "C" {
 /// whatever stands on the other side, so there is no row it could reach.
 MELD_RT const int64_t *meld_join_rows(const MeldJoinTable *table, const uint64_t *keyWords,
                                       uint64_t keyNulls, int64_t *count);
+
+/// Whether a probe of a table over one key compared NULL with some row of
+/// the build side, given whether its own key is NULL: a NULL key compares
+/// NULL with every row, any other with the rows whose key is NULL. Nonzero
+/// where it did.
+MELD_RT int32_t meld_join_met_null(const MeldJoinTable *table, uint64_t keyNulls);
 
 } // extern "C"
 

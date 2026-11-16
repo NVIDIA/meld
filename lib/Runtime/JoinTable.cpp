@@ -108,3 +108,7 @@ MELD_RT const int64_t *meld_join_rows(const MeldJoinTable *table, const uint64_t
   *count = table->bucketOffsets[bucket + 1] - first;
   return table->rowIds + first;
 }
+
+MELD_RT int32_t meld_join_met_null(const MeldJoinTable *table, uint64_t keyNulls) {
+  return keyNulls != 0 ? table->buildRows > 0 : table->nullKeyRows > 0;
+}

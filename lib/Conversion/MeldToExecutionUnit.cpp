@@ -280,8 +280,8 @@ private:
 
   void prepareProbes();
 
-  /// None where `filterOp` carries no join's condition.
-  const Probe *probeFor(FilterOp filterOp) const;
+  /// None where `joinOp`, a filter or a `meld.join`, is not paired by key.
+  const Probe *probeFor(Operation *joinOp) const;
 
   /// The pairs `probe`'s join makes, reached by key, keeping the contract
   /// `emitCrossJoin` keeps.
@@ -290,6 +290,10 @@ private:
   /// Runs `sink` over the bucket `probeRow` lands in.
   FailureOr<SmallVector<Value>> emitProbe(const Probe &probe, ArrayRef<FieldValue> probeRow,
                                           ValueRange carried, RowSink sink);
+
+  /// Whether probing `probe`'s table of one key by `key` compared NULL
+  /// with a row the table left out; see `meld_join_met_null`.
+  Value metNull(const Probe &probe, FieldValue key);
 
   /// The `at`th row id of a bucket, as the fragment and row it names.
   std::pair<Value, Value> bucketRow(Value rowIds, Value at, Value firstFragment);
@@ -329,11 +333,11 @@ private:
   DenseMap<Operation *, SmallVector<ColumnReading>> scanReadings_;
 
   /// The joins the unit pairs by key, found by the filter each one's
-  /// condition lives in.
+  /// condition lives in, or by the `meld.join`.
   SmallVector<EquiJoin> equiJoins_;
   Value joins_;
   SmallVector<Probe> probes_;
-  DenseMap<Operation *, unsigned> filterProbes_;
+  DenseMap<Operation *, unsigned> joinProbes_;
 
   /// The rows of the driving input this call runs, which is the one
   /// place `start` and `stride` are read. Every other input is read
@@ -746,6 +750,37 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitJoin(JoinOp joinOp, ValueRange ca
                                                     RowSink sink) {
   JoinKind kind = joinOp.getKind();
   ArrayRef<Type> rightTypes = joinOp.getRight().getType().getFieldTypes();
+  const Probe *probe = probeFor(joinOp);
+
+  // A table only hands over the rows a probe's keys may equal, so of the
+  // pairs it skips the condition is false, unless a key is NULL: then the
+  // equality is NULL and so may the condition be. A mark tells NULL from
+  // false, and the table can tell it only where the condition is that one
+  // equality.
+  bool marksNullKeys = false;
+  if (probe && kind == JoinKind::LeftMark) {
+    Block &condition = joinOp.getCondition().front();
+    Value holds = cast<YieldOp>(condition.getTerminator()).getValues().front();
+    size_t leftWidth = joinOp.getLeft().getType().getFieldTypes().size();
+    auto keyArgument = [&](unsigned key, bool build) {
+      return condition.getArgument(build ? leftWidth + probe->join->buildColumns[key]
+                                         : probe->join->probeFields[key]);
+    };
+    bool keysNullable = llvm::any_of(llvm::seq(probe->join->probeFields.size()), [&](size_t key) {
+      return isa<NullableType>(keyArgument(key, false).getType()) ||
+             isa<NullableType>(keyArgument(key, true).getType());
+    });
+    if (isa<NullableType>(holds.getType()) && keysNullable) {
+      auto callOp = holds.getDefiningOp<CallOp>();
+      bool justTheKey = probe->join->probeFields.size() == 1 && callOp &&
+                        llvm::is_contained(callOp.getArguments(), keyArgument(0, false)) &&
+                        llvm::is_contained(callOp.getArguments(), keyArgument(0, true));
+      if (!justTheKey)
+        return joinOp.emitError() << "no lowering for a mark join by key whose condition can be "
+                                     "NULL other than by its one key";
+      marksNullKeys = true;
+    }
+  }
 
   return emitRelation(
       joinOp.getLeft(), carried,
@@ -759,44 +794,47 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitJoin(JoinOp joinOp, ValueRange ca
         flagged.push_back(context_.constantFalse());
         flagged.push_back(context_.constantFalse());
 
-        auto searched = emitRelation(
-            joinOp.getRight(), flagged,
-            [&](ArrayRef<FieldValue> rightRow,
-                ValueRange flagged) -> FailureOr<SmallVector<Value>> {
-              auto pair = left;
-              llvm::append_range(pair, rightRow);
-              auto condition = expressions_.emitScalarRegion(joinOp.getCondition(), pair);
-              if (failed(condition))
-                return failure();
-              Value holds = expressions_.trueAndNotNull(*condition);
+        auto onPair = [&](ArrayRef<FieldValue> rightRow,
+                          ValueRange flagged) -> FailureOr<SmallVector<Value>> {
+          auto pair = left;
+          llvm::append_range(pair, rightRow);
+          auto condition = expressions_.emitScalarRegion(joinOp.getCondition(), pair);
+          if (failed(condition))
+            return failure();
+          Value holds = expressions_.trueAndNotNull(*condition);
 
-              SmallVector<Value> state(flagged.take_front(outer));
-              if (kind == JoinKind::Left) {
-                // The right's fields may be NULL above this, so each is
-                // given a flag whether or not it had one.
-                for (FieldValue &field : MutableArrayRef(pair).drop_front(left.size()))
-                  if (!field.nullable())
-                    field.isNull = context_.constantFalse();
-                auto advanced = emitWhere(holds, pair, state, sink);
-                if (failed(advanced))
-                  return failure();
-                state = std::move(*advanced);
-              }
+          SmallVector<Value> state(flagged.take_front(outer));
+          if (kind == JoinKind::Left) {
+            // The right's fields may be NULL above this, so each is
+            // given a flag whether or not it had one.
+            for (FieldValue &field : MutableArrayRef(pair).drop_front(left.size()))
+              if (!field.nullable())
+                field.isNull = context_.constantFalse();
+            auto advanced = emitWhere(holds, pair, state, sink);
+            if (failed(advanced))
+              return failure();
+            state = std::move(*advanced);
+          }
 
-              Value matched = builder_.create<arith::OrIOp>(loc_, flagged[outer], holds);
-              Value sawNull = flagged[outer + 1];
-              if (condition->nullable())
-                sawNull = builder_.create<arith::OrIOp>(loc_, sawNull, condition->isNull);
-              state.push_back(matched);
-              state.push_back(sawNull);
-              return state;
-            });
+          Value matched = builder_.create<arith::OrIOp>(loc_, flagged[outer], holds);
+          Value sawNull = flagged[outer + 1];
+          if (condition->nullable())
+            sawNull = builder_.create<arith::OrIOp>(loc_, sawNull, condition->isNull);
+          state.push_back(matched);
+          state.push_back(sawNull);
+          return state;
+        };
+        auto searched = probe ? emitProbe(*probe, left, flagged, onPair)
+                              : emitRelation(joinOp.getRight(), flagged, onPair);
         if (failed(searched))
           return failure();
 
         ValueRange state = ValueRange(*searched).take_front(outer);
         Value matched = (*searched)[outer];
         Value sawNull = (*searched)[outer + 1];
+        if (marksNullKeys)
+          sawNull = builder_.create<arith::OrIOp>(
+              loc_, sawNull, metNull(*probe, left[probe->join->probeFields.front()]));
         Value unmatched = builder_.create<arith::XOrIOp>(loc_, matched, context_.constantTrue());
 
         switch (kind) {
@@ -838,14 +876,14 @@ void UnitEmitter::prepareProbes() {
     probe.keyWords = keys_.buffer(join.probeFields.size());
     probe.found = keys_.buffer(1);
 
-    filterProbes_[join.filterOp] = probes_.size();
+    joinProbes_[join.joinOp] = probes_.size();
     probes_.push_back(probe);
   }
 }
 
-const UnitEmitter::Probe *UnitEmitter::probeFor(FilterOp filterOp) const {
-  auto found = filterProbes_.find(filterOp);
-  return found == filterProbes_.end() ? nullptr : &probes_[found->second];
+const UnitEmitter::Probe *UnitEmitter::probeFor(Operation *joinOp) const {
+  auto found = joinProbes_.find(joinOp);
+  return found == joinProbes_.end() ? nullptr : &probes_[found->second];
 }
 
 FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
@@ -887,6 +925,18 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
     return failure();
   context_.yieldState(*advanced);
   return SmallVector<Value>(loop.getResults());
+}
+
+Value UnitEmitter::metNull(const Probe &probe, FieldValue key) {
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value keyNulls = key.nullable() ? builder_.create<arith::ExtUIOp>(loc_, i64, key.isNull)
+                                  : context_.constantI64(0);
+  LLVM::LLVMFuncOp metNull = context_.runtimeFunction("meld_join_met_null", i32, {pointer, i64});
+  Value met =
+      builder_.create<LLVM::CallOp>(loc_, metNull, ValueRange{probe.table, keyNulls}).getResult();
+  return builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, met, context_.zeroOf(i32));
 }
 
 std::pair<Value, Value> UnitEmitter::bucketRow(Value rowIds, Value at, Value firstFragment) {
@@ -931,10 +981,9 @@ func::FuncOp UnitEmitter::bucketRowFunc() {
 
 FailureOr<SmallVector<Value>> UnitEmitter::emitHashJoin(const Probe &probe, ValueRange carried,
                                                         RowSink sink) {
-  CrossJoinOp joinOp = probe.join->joinOp;
-  FilterOp filterOp = probe.join->filterOp;
+  auto filterOp = cast<FilterOp>(probe.join->joinOp);
   return emitRelation(
-      joinOp.getLeft(), carried,
+      probe.join->probeSide, carried,
       [&](ArrayRef<FieldValue> leftRow, ValueRange carried) -> FailureOr<SmallVector<Value>> {
         // Held rather than referred to: the probe's loop is written
         // between here and the sink that reads it.

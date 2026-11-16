@@ -80,14 +80,17 @@ SmallVector<NamedTableOp> scansOf(RootOp rootOp);
 
 /// A join a backend may answer by hash rather than loops: a `meld.filter`
 /// whose condition requires keys of one side of a `meld.cross_join` below
-/// it to equal keys of the other.
+/// it to equal keys of the other, or a `meld.join` whose condition does.
 ///
-/// The hash table can return false positives, so the filter condition is
-/// still evaluated.
+/// The hash table can return false positives, so the condition is still
+/// evaluated.
 struct EquiJoin {
-  /// The filter the condition lives in, which also identifies the join.
-  FilterOp filterOp;
-  CrossJoinOp joinOp;
+  /// The filter or the `meld.join`, which identifies the join.
+  Operation *joinOp;
+  /// The side that probes, which is the left.
+  Value probeSide;
+  /// Over the left's fields followed by the right's.
+  Region *condition;
   /// The scan on the right, which is the side a table is built over.
   NamedTableOp buildScan;
   /// Which fields of the left side are equated with which columns of
