@@ -252,6 +252,17 @@ private:
   FailureOr<SmallVector<Value>> emitScan(NamedTableOp scanOp, ValueRange carried, RowSink sink);
   FailureOr<SmallVector<Value>> emitCrossJoin(CrossJoinOp joinOp, ValueRange carried, RowSink sink);
 
+  /// The right's loops inside the left's, as a cross join's, carrying
+  /// whether the condition held of any pair and whether it was NULL of
+  /// any. What a left row answers with is decided past the right's loops
+  /// from those two, and for a left join inside them too.
+  FailureOr<SmallVector<Value>> emitJoin(JoinOp joinOp, ValueRange carried, RowSink sink);
+
+  /// Runs `sink` over `row` where `condition` holds, and carries `carried`
+  /// on where it does not.
+  FailureOr<SmallVector<Value>> emitWhere(Value condition, ArrayRef<FieldValue> row,
+                                          ValueRange carried, RowSink sink);
+
   /// What probing one join's table takes, worked out above the loops.
   struct Probe {
     const EquiJoin *join;
@@ -556,10 +567,14 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitFiltered(FilterOp filterOp, Array
     return failure();
 
   // A row is kept when the condition is true, so a NULL condition drops it.
-  // Dropping it means carrying the state on unchanged.
-  auto ifOp =
-      builder_.create<scf::IfOp>(loc_, carried.getTypes(), expressions_.trueAndNotNull(*condition),
-                                 /*withElseRegion=*/true);
+  return emitWhere(expressions_.trueAndNotNull(*condition), row, carried, sink);
+}
+
+FailureOr<SmallVector<Value>> UnitEmitter::emitWhere(Value condition, ArrayRef<FieldValue> row,
+                                                     ValueRange carried, RowSink sink) {
+  // Dropping a row means carrying the state on unchanged.
+  auto ifOp = builder_.create<scf::IfOp>(loc_, carried.getTypes(), condition,
+                                         /*withElseRegion=*/true);
   bool ok = true;
   {
     OpBuilder::InsertionGuard guard(builder_);
@@ -727,6 +742,87 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitCrossJoin(CrossJoinOp joinOp, Val
       });
 }
 
+FailureOr<SmallVector<Value>> UnitEmitter::emitJoin(JoinOp joinOp, ValueRange carried,
+                                                    RowSink sink) {
+  JoinKind kind = joinOp.getKind();
+  ArrayRef<Type> rightTypes = joinOp.getRight().getType().getFieldTypes();
+
+  return emitRelation(
+      joinOp.getLeft(), carried,
+      [&](ArrayRef<FieldValue> leftRow, ValueRange carried) -> FailureOr<SmallVector<Value>> {
+        SmallVector<FieldValue> left(leftRow);
+        unsigned outer = carried.size();
+
+        // The flags ride at the end of the state, past what the stages
+        // around this join carry.
+        SmallVector<Value> flagged(carried);
+        flagged.push_back(context_.constantFalse());
+        flagged.push_back(context_.constantFalse());
+
+        auto searched = emitRelation(
+            joinOp.getRight(), flagged,
+            [&](ArrayRef<FieldValue> rightRow,
+                ValueRange flagged) -> FailureOr<SmallVector<Value>> {
+              auto pair = left;
+              llvm::append_range(pair, rightRow);
+              auto condition = expressions_.emitScalarRegion(joinOp.getCondition(), pair);
+              if (failed(condition))
+                return failure();
+              Value holds = expressions_.trueAndNotNull(*condition);
+
+              SmallVector<Value> state(flagged.take_front(outer));
+              if (kind == JoinKind::Left) {
+                // The right's fields may be NULL above this, so each is
+                // given a flag whether or not it had one.
+                for (FieldValue &field : MutableArrayRef(pair).drop_front(left.size()))
+                  if (!field.nullable())
+                    field.isNull = context_.constantFalse();
+                auto advanced = emitWhere(holds, pair, state, sink);
+                if (failed(advanced))
+                  return failure();
+                state = std::move(*advanced);
+              }
+
+              Value matched = builder_.create<arith::OrIOp>(loc_, flagged[outer], holds);
+              Value sawNull = flagged[outer + 1];
+              if (condition->nullable())
+                sawNull = builder_.create<arith::OrIOp>(loc_, sawNull, condition->isNull);
+              state.push_back(matched);
+              state.push_back(sawNull);
+              return state;
+            });
+        if (failed(searched))
+          return failure();
+
+        ValueRange state = ValueRange(*searched).take_front(outer);
+        Value matched = (*searched)[outer];
+        Value sawNull = (*searched)[outer + 1];
+        Value unmatched = builder_.create<arith::XOrIOp>(loc_, matched, context_.constantTrue());
+
+        switch (kind) {
+        case JoinKind::LeftSemi:
+          return emitWhere(matched, left, state, sink);
+        case JoinKind::LeftAnti:
+          return emitWhere(unmatched, left, state, sink);
+        case JoinKind::Left: {
+          auto padded = left;
+          for (Type type : rightTypes)
+            padded.push_back(
+                {context_.zeroOf(context_.payloadType(type)), context_.constantTrue()});
+          return emitWhere(unmatched, padded, state, sink);
+        }
+        case JoinKind::LeftMark: {
+          // NULL where no pair matched but one was NULL, which is what
+          // makes `x NOT IN (..., NULL)` NULL rather than true.
+          auto marked = left;
+          marked.push_back({matched, builder_.create<arith::AndIOp>(loc_, unmatched, sawNull)});
+          return sink(marked, state);
+        }
+        }
+        llvm_unreachable("every join kind is handled above");
+      });
+}
+
 //===----------------------------------------------------------------------===//
 // Pairing by key
 //===----------------------------------------------------------------------===//
@@ -864,6 +960,9 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitRelation(Value relation, ValueRan
 
   if (auto joinOp = dyn_cast<CrossJoinOp>(definingOp))
     return emitCrossJoin(joinOp, carried, sink);
+
+  if (auto joinOp = dyn_cast<JoinOp>(definingOp))
+    return emitJoin(joinOp, carried, sink);
 
   if (auto projectOp = dyn_cast<ProjectOp>(definingOp))
     return emitRelation(
