@@ -28,7 +28,7 @@
 // CHECK: true
 // CHECK: false
 
-// OVERFLOW: error: an arithmetic came to more digits than its result holds
+// OVERFLOW: error: an arithmetic came to more than its result holds
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic

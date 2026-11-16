@@ -67,6 +67,16 @@ FailureOr<FieldValue> RowExpressionEmitter::emitArithmetic(const Call &call) {
     return wrongArity(call, 2);
 
   Value lhs = call.operands[0], rhs = call.operands[1];
+  auto integer = dyn_cast<IntegerType>(valueTypeOf(CallOp(call.op).getResult().getType()));
+  if (integer && call.name != "divide") {
+    auto checked = builder_.create<func::CallOp>(loc_, checkedIntegerFunc(call.name, integer),
+                                                 ValueRange{lhs, rhs});
+    Call reported = call;
+    reported.overflowed = checked.getResult(1);
+    reportOverflow(reported);
+    return withStrictNullFlag(call, checked.getResult(0));
+  }
+
   Value result;
   if (call.name == "add")
     result = call.isFloat ? builder_.create<arith::AddFOp>(loc_, lhs, rhs).getResult()
@@ -475,6 +485,30 @@ void RowExpressionEmitter::checkFits(Call &call, StringRef runtimeName, Value lh
   call.overflowed =
       call.overflowed ? builder_.create<arith::OrIOp>(loc_, call.overflowed, overflowed).getResult()
                       : overflowed;
+}
+
+// Resulting function signature:
+//   @meld_checked_<name>_i<N>(%lhs: iN, %rhs: iN) -> (iN, i1)
+func::FuncOp RowExpressionEmitter::checkedIntegerFunc(StringRef name, IntegerType type) {
+  Type i1 = builder_.getI1Type();
+  return context_.emitOrLookupFunc(
+      (Twine("meld_checked_") + name + "_i" + Twine(type.getWidth())).str(),
+      builder_.getFunctionType({type, type}, {type, i1}), [&](Block *entry) {
+        Value lhs = entry->getArgument(0), rhs = entry->getArgument(1);
+        Type pair = LLVM::LLVMStructType::getLiteral(builder_.getContext(), {type, i1});
+        Value both;
+        if (name == "add")
+          both = builder_.create<LLVM::SAddWithOverflowOp>(loc_, pair, lhs, rhs);
+        else if (name == "subtract")
+          both = builder_.create<LLVM::SSubWithOverflowOp>(loc_, pair, lhs, rhs);
+        else if (name == "multiply")
+          both = builder_.create<LLVM::SMulWithOverflowOp>(loc_, pair, lhs, rhs);
+        else
+          fatal(Twine("'") + name + "' is not checked for integer overflow");
+        builder_.create<func::ReturnOp>(
+            loc_, ValueRange{builder_.create<LLVM::ExtractValueOp>(loc_, both, 0),
+                             builder_.create<LLVM::ExtractValueOp>(loc_, both, 1)});
+      });
 }
 
 // Resulting function signature:

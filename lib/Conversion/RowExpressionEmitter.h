@@ -118,6 +118,10 @@ private:
   void checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs);
   func::FuncOp fitsFunc(StringRef runtimeName);
 
+  /// Integer `add`, `subtract` or `multiply`, `name`, of two `type`s, and
+  /// whether it wrapped.
+  func::FuncOp checkedIntegerFunc(StringRef name, IntegerType type);
+
   /// Reports in the unit's status an overflow `call` came to on a row where
   /// no argument is NULL.
   void reportOverflow(const Call &call);

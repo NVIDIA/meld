@@ -24,7 +24,7 @@ enum : MeldStatus {
   meldStatusOk = 0,
   meldStatusGroupTableFull = 1,
   meldStatusOutputFull = 2,
-  /// An arithmetic came to more digits than its result holds.
+  /// An arithmetic came to more than its result holds.
   meldStatusOverflow = 3,
 };
 
