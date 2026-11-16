@@ -816,12 +816,14 @@ LogicalResult JoinOp::inferReturnTypes(MLIRContext *context, std::optional<Locat
   auto fieldTypes =
       llvm::to_vector(cast<RelationType>(adaptor.getLeft().getType()).getFieldTypes());
   switch (adaptor.getKind()) {
-  case JoinKind::Left:
+  case JoinKind::Left: {
     // A row with no match has NULLs where its partner's fields would be.
-    for (Type fieldType : cast<RelationType>(adaptor.getRight().getType()).getFieldTypes())
+    auto rightType = cast<RelationType>(adaptor.getRight().getType());
+    for (Type fieldType : rightType.getFieldTypes())
       fieldTypes.push_back(isa<NullableType>(fieldType) ? fieldType
                                                         : NullableType::get(context, fieldType));
     break;
+  }
   case JoinKind::LeftSemi:
   case JoinKind::LeftAnti:
     break;
