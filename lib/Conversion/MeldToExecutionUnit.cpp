@@ -894,9 +894,15 @@ FailureOr<SmallVector<Value>> UnitEmitter::emitProbe(const Probe &probe,
   Type index = builder_.getIndexType();
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
 
-  // The keys as the runtime reads them, exactly as a group's are.
-  auto keyValues =
-      llvm::map_to_vector(join.probeFields, [&](unsigned field) { return probeRow[field]; });
+  // The keys as the runtime reads them, exactly as a group's are, but for
+  // a 128-bit key: the table buckets it by its low word, the condition
+  // deciding between those that share it.
+  auto keyValues = llvm::map_to_vector(join.probeFields, [&](unsigned field) {
+    FieldValue key = probeRow[field];
+    if (key.payload.getType().getIntOrFloatBitWidth() > 64)
+      key.payload = builder_.create<arith::TruncIOp>(loc_, i64, key.payload);
+    return key;
+  });
   Value keyNulls = keys_.pack(probe.keyWords, keyValues);
 
   LLVM::LLVMFuncOp find =

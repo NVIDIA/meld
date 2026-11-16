@@ -22,6 +22,15 @@
 // RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/null-safe-left.csv \
 // RUN:   --table t.r=%S/Inputs/null-safe-right.csv | FileCheck %S/null-safe-join.mlir
 
+// The decimal keys, whose 128-bit ones the card's build buckets by their
+// low word as the host's does.
+// RUN: meld-run %S/decimal-join.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/decimal-join-left.csv \
+// RUN:   --table t.r=%S/Inputs/decimal-join-right.csv | FileCheck %S/decimal-join.mlir
+// RUN: meld-run %S/decimal-join.mlir --target gpu --device-inputs --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/decimal-join-left.csv \
+// RUN:   --table t.r=%S/Inputs/decimal-join-right.csv | FileCheck %S/decimal-join.mlir
+
 // Many lanes claim rows in no order, so what is checked is the count of
 // values: twenty for the left join's five rows of four fields, two each
 // for semi and anti, four each for the marks.

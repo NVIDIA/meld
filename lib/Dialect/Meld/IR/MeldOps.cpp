@@ -223,7 +223,8 @@ static void collectRequiredEqualities(Value condition, SmallVectorImpl<CallOp> &
 /// holds, which is what pairing on it takes. A float is not, and a string
 /// has no fixed width to hash.
 static bool isPairableKeyType(Type fieldType) {
-  return isa<IntegerType, DateType, TimestampType, DictStringType>(valueTypeOf(fieldType));
+  return isa<IntegerType, DateType, TimestampType, DictStringType, DecimalType>(
+      valueTypeOf(fieldType));
 }
 
 /// Reads a join of `left` and `right` under `conditionRegion` as one

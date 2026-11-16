@@ -92,16 +92,17 @@ MELD_RT inline bool meldIsValid(const MeldColumn &column, int64_t slot) {
   return column.validity == nullptr || meldBitAt(column.validity, slot);
 }
 
-/// A slot's value, in the low bits of a word and zero above them. Meld
-/// targets little-endian machines only, so a value's bytes are the low
-/// bytes of the word, which is also how the generated code reads it.
+/// A slot's value, in the low bits of a word and zero above them, or of a
+/// 128-bit value its low word. Meld targets little-endian machines only, so
+/// a value's bytes are the low bytes of the word, which is also how the
+/// generated code reads it.
 MELD_RT inline uint64_t meldWordAt(const MeldColumn &column, int64_t slot) {
   if (column.bytes == 0)
     return meldBitAt(static_cast<const uint8_t *>(column.values), slot) ? 1 : 0;
 
   uint64_t word = 0;
   std::memcpy(&word, static_cast<const uint8_t *>(column.values) + slot * column.bytes,
-              static_cast<size_t>(column.bytes));
+              static_cast<size_t>(column.bytes < 8 ? column.bytes : 8));
   return word;
 }
 
