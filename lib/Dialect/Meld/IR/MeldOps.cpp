@@ -328,6 +328,14 @@ static GroupKeyColumn columnOfField(Value relation, unsigned field) {
                           : columnOfField(joinOp.getRight(), field - fields);
   }
 
+  // A join's left fields are the left's rows as they were. What follows them
+  // is NULL where a row had no match, or the mark, neither of them a column.
+  if (auto joinOp = dyn_cast<JoinOp>(definingOp)) {
+    if (field < joinOp.getLeft().getType().getFieldTypes().size())
+      return columnOfField(joinOp.getLeft(), field);
+    return {};
+  }
+
   return {};
 }
 
@@ -783,6 +791,65 @@ LogicalResult CastOp::verify() {
   if (getFailure() == CastFailureBehavior::ReturnNull && !resultIsNullable)
     return emitOpError() << "returns NULL on failure, but " << result << " has no NULL to return";
 
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// JoinOp
+//===----------------------------------------------------------------------===//
+
+static ParseResult parseJoinKind(OpAsmParser &parser, JoinKindAttr &kind) {
+  return parseEnumKeyword(
+      parser, kind, [](StringRef keyword) { return symbolizeJoinKind(keyword); },
+      "'left', 'left_semi', 'left_anti' or 'left_mark'");
+}
+
+static void printJoinKind(OpAsmPrinter &printer, Operation *, JoinKindAttr kind) {
+  printer << stringifyJoinKind(kind.getValue());
+}
+
+LogicalResult JoinOp::inferReturnTypes(MLIRContext *context, std::optional<Location>,
+                                       ValueRange operands, DictionaryAttr attributes,
+                                       OpaqueProperties properties, RegionRange regions,
+                                       SmallVectorImpl<Type> &inferredReturnTypes) {
+  Adaptor adaptor(operands, attributes, properties, regions);
+  auto fieldTypes =
+      llvm::to_vector(cast<RelationType>(adaptor.getLeft().getType()).getFieldTypes());
+  switch (adaptor.getKind()) {
+  case JoinKind::Left:
+    // A row with no match has NULLs where its partner's fields would be.
+    for (Type fieldType : cast<RelationType>(adaptor.getRight().getType()).getFieldTypes())
+      fieldTypes.push_back(isa<NullableType>(fieldType) ? fieldType
+                                                        : NullableType::get(context, fieldType));
+    break;
+  case JoinKind::LeftSemi:
+  case JoinKind::LeftAnti:
+    break;
+  case JoinKind::LeftMark:
+    fieldTypes.push_back(NullableType::get(context, IntegerType::get(context, 1)));
+    break;
+  }
+  inferredReturnTypes.push_back(RelationType::get(context, fieldTypes));
+  return success();
+}
+
+LogicalResult JoinOp::verify() {
+  // The pair's fields, as a filter above a cross join is handed them.
+  auto pairTypes = llvm::to_vector(getLeft().getType().getFieldTypes());
+  llvm::append_range(pairTypes, getRight().getType().getFieldTypes());
+  Block &block = getCondition().front();
+  if (failed(verifyFieldArguments(*this, block, RelationType::get(getContext(), pairTypes))))
+    return failure();
+
+  auto yieldOp = cast<YieldOp>(block.getTerminator());
+  if (yieldOp.getValues().size() != 1)
+    return yieldOp.emitOpError() << "expected a join to yield exactly one condition, got "
+                                 << counted(yieldOp.getValues().size(), "value");
+
+  Type conditionType = yieldOp.getValues().front().getType();
+  if (!isConditionType(conditionType))
+    return yieldOp.emitOpError() << "expected a condition of type i1 or !meld.nullable<i1>, got "
+                                 << conditionType;
   return success();
 }
 

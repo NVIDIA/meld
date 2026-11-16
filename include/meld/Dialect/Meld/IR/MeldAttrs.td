@@ -125,6 +125,10 @@ def Meld_SortDirectionAttr
   let assemblyFormat = "`<` $value `>`";
 }
 
+def Meld_JoinKindAttr : EnumAttr<Meld_Dialect, Meld_JoinKind, "join_kind"> {
+  let assemblyFormat = "`<` $value `>`";
+}
+
 // One direction per sort key, which is how a sort states the order it puts
 // the rows in: the keys are compared in turn, and each is compared its own
 // way.

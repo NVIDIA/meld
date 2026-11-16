@@ -69,4 +69,18 @@ def Meld_SortDirection : I32EnumAttr<"SortDirection",
   let genSpecializedAttr = 0;
 }
 
+// Substrait's JoinRel.JoinType, down to the numbers, for the joins that are
+// not a filter over the pairs. An inner join is one, and is written as a
+// `meld.cross_join` with a `meld.filter` above it.
+def Meld_JoinKind : I32EnumAttr<"JoinKind",
+    "Which rows a join answers with, beside the pairs its condition holds of", [
+  I32EnumAttrCase<"Left", 3, "left">,
+  I32EnumAttrCase<"LeftSemi", 5, "left_semi">,
+  I32EnumAttrCase<"LeftAnti", 6, "left_anti">,
+  I32EnumAttrCase<"LeftMark", 11, "left_mark">,
+]> {
+  let cppNamespace = "::mlir::meld";
+  let genSpecializedAttr = 0;
+}
+
 #endif // MELD_DIALECT_MELD_IR_MELDENUMS_TD

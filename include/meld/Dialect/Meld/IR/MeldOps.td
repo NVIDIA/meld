@@ -333,9 +333,9 @@ def Meld_CrossJoinOp : Meld_Op<"cross_join", [
     every row with every other — is the backend's to decide and changes
     nothing about what the plan said.
 
-    The outer joins, which answer with a row that found no partner, are
-    not in the dialect yet: they are not a filter over the pairs, because
-    a row dropped by one is still a row the answer has to account for.
+    The joins that answer for a row whatever its partners, which are not a
+    filter over the pairs because a row dropped by one is still a row the
+    answer has to account for, are `meld.join`.
 
     The result type is not written: it is the left's fields followed by
     the right's, which the operand types already say.
@@ -355,6 +355,58 @@ def Meld_CrossJoinOp : Meld_Op<"cross_join", [
   let assemblyFormat = [{
     $left `,` $right attr-dict `:` qualified(type($left)) `,` qualified(type($right))
   }];
+}
+
+//===----------------------------------------------------------------------===//
+// meld.join
+//===----------------------------------------------------------------------===//
+
+def Meld_JoinOp : Meld_Op<"join", [
+    Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>,
+    SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "a row of the left for what the right's rows make of it";
+  let description = [{
+    Substrait's `JoinRel`, of the kinds that are not a filter over the
+    pairs. The region's block takes the left's fields and then the right's,
+    as a filter above a `meld.cross_join` does, and yields the condition of
+    a pair. A pair is a match where the condition is true.
+
+    What a row of the left answers with is the kind's to say:
+
+    - `left_semi`: the row, once, where it has a match.
+    - `left_anti`: the row where it has none.
+    - `left`: the row with each of its matches, and with NULLs in place of
+      the right's fields where it has none.
+    - `left_mark`: the row once, with whether it has a match: true where it
+      does, NULL where it does not but the condition is NULL of a pair, and
+      false otherwise. That is how `x IN (...)` answers, NULLs and all.
+
+    The result type is not written: it is the left's fields, followed by the
+    right's made nullable for `left`, and by the nullable `i1` of the mark
+    for `left_mark`.
+
+    ```mlir
+    %ordered = meld.join left_semi %customers, %orders {
+    ^bb0(%custkey: i64, %orderkey: i64, %ordered_by: i64):
+      %same = meld.call @equal(%custkey, %ordered_by) : (i64, i64) -> i1
+      meld.yield %same : i1
+    } : !meld.relation<i64>, !meld.relation<i64, i64>
+    ```
+  }];
+
+  let arguments = (ins
+    Meld_JoinKindAttr:$kind, Meld_RelationType:$left, Meld_RelationType:$right);
+
+  let results = (outs Meld_RelationType:$result);
+
+  let regions = (region SizedRegion<1>:$condition);
+
+  let assemblyFormat = [{
+    custom<JoinKind>($kind) $left `,` $right attr-dict-with-keyword $condition
+    `:` qualified(type($left)) `,` qualified(type($right))
+  }];
+
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
