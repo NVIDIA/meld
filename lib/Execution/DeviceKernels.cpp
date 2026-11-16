@@ -253,7 +253,7 @@ mlir::meld::gatherStringKeysOnDevice(const SlotColumn &keys, int64_t rows, const
 
 arrow::Result<JoinTableOnDevice>
 mlir::meld::buildJoinTableOnDevice(ArrayRef<MeldJoinFragment> fragments, int32_t keyCount,
-                                   int64_t buckets, const DeviceWork &work) {
+                                   uint64_t nullSafeKeys, int64_t buckets, const DeviceWork &work) {
   // Each fragment's key descriptions, copied over for its kernels to read.
   int64_t keyBytes = keyCount * static_cast<int64_t>(sizeof(MeldColumn));
   std::vector<DataBuffer> keys;
@@ -270,7 +270,7 @@ mlir::meld::buildJoinTableOnDevice(ArrayRef<MeldJoinFragment> fragments, int32_t
   ARROW_ASSIGN_OR_RAISE(DataBuffer counts, zeroedOnDevice(work, bucketBytes));
   for (const MeldJoinFragment &fragment : onCard)
     ARROW_RETURN_NOT_OK(launch(work, "meld_count_join_rows", gridFor(fragment.rows), fragment,
-                               keyCount, buckets, address(counts)));
+                               keyCount, nullSafeKeys, buckets, address(counts)));
 
   int64_t tileBuckets = blockRows * claimRounds;
   int64_t tiles = (buckets + tileBuckets - 1) / tileBuckets;
@@ -312,8 +312,8 @@ mlir::meld::buildJoinTableOnDevice(ArrayRef<MeldJoinFragment> fragments, int32_t
                                          work.stream));
   for (auto [index, fragment] : llvm::enumerate(onCard))
     ARROW_RETURN_NOT_OK(launch(work, "meld_scatter_join_rows", gridFor(fragment.rows), fragment,
-                               static_cast<int64_t>(index), keyCount, buckets, address(counts),
-                               address(built.rowIds)));
+                               static_cast<int64_t>(index), keyCount, nullSafeKeys, buckets,
+                               address(counts), address(built.rowIds)));
   ARROW_RETURN_NOT_OK(check(cuStreamSynchronize(streamOf(work)), "build a join's table"));
   return built;
 }

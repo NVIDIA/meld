@@ -7,6 +7,21 @@
 // RUN:   --table t.r=%S/Inputs/join-right.csv \
 // RUN:   --table t.rn=%S/Inputs/join-right-null.csv | FileCheck %S/join-kinds.mlir
 
+// The same of the null-safe joins, whose tables keep the NULL keys.
+// RUN: meld-run %S/null-safe-join.mlir --target gpu --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/null-safe-left.csv \
+// RUN:   --table t.r=%S/Inputs/null-safe-right.csv | FileCheck %S/null-safe-join.mlir
+
+// With the inputs on the card the tables are built there, by kernels of
+// their own that count and keep the NULL keys as the host's build does.
+// RUN: meld-run %S/join-kinds.mlir --target gpu --device-inputs --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/join-left.csv \
+// RUN:   --table t.r=%S/Inputs/join-right.csv \
+// RUN:   --table t.rn=%S/Inputs/join-right-null.csv | FileCheck %S/join-kinds.mlir
+// RUN: meld-run %S/null-safe-join.mlir --target gpu --device-inputs --gpu-block-size 1 \
+// RUN:   --gpu-grid-size 1 --table t.l=%S/Inputs/null-safe-left.csv \
+// RUN:   --table t.r=%S/Inputs/null-safe-right.csv | FileCheck %S/null-safe-join.mlir
+
 // Many lanes claim rows in no order, so what is checked is the count of
 // values: twenty for the left join's five rows of four fields, two each
 // for semi and anti, four each for the marks.

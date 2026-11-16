@@ -78,6 +78,10 @@ struct MeldJoinTable {
   /// How many columns a row is bucketed by.
   int32_t keyCount;
 
+  /// Which of them pair a NULL with a NULL, one bit each, low bit first:
+  /// the keys of `is_not_distinct_from` rather than of `equal`.
+  uint64_t nullSafeKeys;
+
   /// How many rows the build side holds, and how many of them the table
   /// leaves out for a NULL among their keys. A probe that matched nothing
   /// may still have compared NULL with one of them, which a mark join
@@ -99,16 +103,21 @@ struct MeldJoinFragment {
 
 /// The bucket of `fragment`'s `row` among `buckets`, by the hash
 /// `meld_join_rows` looks a probe's keys up by, or -1 for a row with a
-/// NULL among its keys: equality answers false beside a NULL, so there is
-/// nothing on the other side such a row would ever be paired with.
+/// NULL among its keys other than `nullSafeKeys`: equality answers false
+/// beside a NULL, so there is nothing on the other side such a row would
+/// ever be paired with. A NULL of a null-safe key is hashed as zero.
 MELD_RT inline int64_t meldJoinBucketOfRow(const MeldJoinFragment &fragment, int64_t row,
-                                           int32_t keyCount, int64_t buckets) {
+                                           int32_t keyCount, uint64_t nullSafeKeys,
+                                           int64_t buckets) {
   uint64_t hash = 0;
   for (int32_t key = 0; key < keyCount; ++key) {
     const MeldColumn &column = fragment.keys[key];
-    if (!meldIsValid(column, row))
+    uint64_t word = 0;
+    if (meldIsValid(column, row))
+      word = meldWordAt(column, row);
+    else if (!(nullSafeKeys >> key & 1))
       return -1;
-    hash = meldHashKeyInto(hash, meldWordAt(column, row));
+    hash = meldHashKeyInto(hash, word);
   }
   return static_cast<int64_t>(hash & static_cast<uint64_t>(buckets - 1));
 }
@@ -128,6 +137,8 @@ extern "C" {
 /// bit each, low bit first. A probe with a NULL among its keys pairs with
 /// nothing and is told so here: equality answers false beside a NULL
 /// whatever stands on the other side, so there is no row it could reach.
+/// A NULL among the table's null-safe keys is looked up as the build
+/// hashed it, whatever its word holds.
 MELD_RT const int64_t *meld_join_rows(const MeldJoinTable *table, const uint64_t *keyWords,
                                       uint64_t keyNulls, int64_t *count);
 
@@ -185,7 +196,8 @@ struct JoinTableLayout {
 ///
 /// One thread, once, before any unit reads a word of it.
 JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t buckets, int32_t keyCount,
-                               const MeldJoinFragment *fragments, int64_t fragmentCount);
+                               uint64_t nullSafeKeys, const MeldJoinFragment *fragments,
+                               int64_t fragmentCount);
 
 } // namespace mlir::meld
 

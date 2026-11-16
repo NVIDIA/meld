@@ -74,6 +74,7 @@ arrow::Result<MeldColumn> keyColumn(const FragmentColumn &column, const arrow::D
 arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment *> fragments,
                                                         const arrow::Schema &schema,
                                                         ArrayRef<unsigned> keyColumns,
+                                                        uint64_t nullSafeKeys,
                                                         DeviceAllocator *card) {
   auto keyCount = static_cast<int32_t>(keyColumns.size());
   if (keyCount > meldMaxJoinKeys)
@@ -115,9 +116,9 @@ arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment 
   JoinTableLayout layout;
   if (onCard) {
 #if MELD_ENABLE_CUDA
-    ARROW_ASSIGN_OR_RAISE(
-        JoinTableOnDevice table,
-        buildJoinTableOnDevice(described, keyCount, buckets, DeviceWork{card, /*stream=*/nullptr}));
+    ARROW_ASSIGN_OR_RAISE(JoinTableOnDevice table,
+                          buildJoinTableOnDevice(described, keyCount, nullSafeKeys, buckets,
+                                                 DeviceWork{card, /*stream=*/nullptr}));
     built.deviceOffsets = std::move(table.bucketOffsets);
     built.deviceIds = std::move(table.rowIds);
     layout = table.layout;
@@ -125,16 +126,18 @@ arrow::Result<BuildSideTable> BuildSideTable::buildOver(ArrayRef<const Fragment 
                                 static_cast<const int64_t *>(built.deviceIds.data),
                                 buckets,
                                 keyCount,
+                                nullSafeKeys,
                                 rows,
                                 rows - layout.rows};
 #endif
   } else {
     built.offsets.resize(buckets + 1);
     built.ids.resize(rows > 0 ? rows : 1);
-    layout = buildJoinTable(built.offsets.data(), built.ids.data(), buckets, keyCount,
+    layout = buildJoinTable(built.offsets.data(), built.ids.data(), buckets, keyCount, nullSafeKeys,
                             described.data(), static_cast<int64_t>(described.size()));
-    built.table = MeldJoinTable{built.offsets.data(), built.ids.data(), buckets, keyCount, rows,
-                                rows - layout.rows};
+    built.table =
+        MeldJoinTable{built.offsets.data(), built.ids.data(), buckets, keyCount, nullSafeKeys, rows,
+                      rows - layout.rows};
   }
   built.most = layout.mostInABucket;
   built.total = layout.rows;

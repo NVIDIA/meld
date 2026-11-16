@@ -193,10 +193,11 @@ __global__ void meld_gather_bits(const uint8_t *from, const int64_t *rows, int64
 // Order within a bucket is whatever the atomics give; a probe checks them all.
 
 /// Every row of `fragment` that can pair, counted into its bucket.
-__global__ void meld_count_join_rows(MeldJoinFragment fragment, int32_t keyCount, int64_t buckets,
+__global__ void meld_count_join_rows(MeldJoinFragment fragment, int32_t keyCount,
+                                     uint64_t nullSafeKeys, int64_t buckets,
                                      unsigned long long *counts) {
   for (int64_t row = globalIndex(); row < fragment.rows; row += globalStride()) {
-    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, nullSafeKeys, buckets);
     if (bucket >= 0)
       atomicAdd(counts + bucket, 1ull);
   }
@@ -264,9 +265,10 @@ __global__ void meld_place_join_buckets(int64_t *counts, int64_t buckets, const 
 /// Every row of `fragment`, the `index`th, that can pair, its id put in
 /// the next place in its bucket.
 __global__ void meld_scatter_join_rows(MeldJoinFragment fragment, int64_t index, int32_t keyCount,
-                                       int64_t buckets, unsigned long long *next, int64_t *rowIds) {
+                                       uint64_t nullSafeKeys, int64_t buckets,
+                                       unsigned long long *next, int64_t *rowIds) {
   for (int64_t row = globalIndex(); row < fragment.rows; row += globalStride()) {
-    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, nullSafeKeys, buckets);
     if (bucket >= 0)
       rowIds[atomicAdd(next + bucket, 1ull)] = meldJoinRowId(index, row);
   }

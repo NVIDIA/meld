@@ -48,7 +48,8 @@ public:
   BuildSideTable &operator=(const BuildSideTable &) = delete;
 
   /// Sorts every row of `fragments` into buckets by the columns
-  /// `keyColumns` names, in the order a probe hands its keys over.
+  /// `keyColumns` names, in the order a probe hands its keys over, those
+  /// of `nullSafeKeys` pairing a NULL with a NULL; see `MeldJoinTable`.
   /// `fragments` has to be every fragment of the build input, in the order
   /// the unit is handed them, and `schema` is what they are read as.
   ///
@@ -56,10 +57,9 @@ public:
   /// where it is given and every key column is there; the table is then
   /// left there. Otherwise built here, key columns on a GPU copied here
   /// for it.
-  static arrow::Result<BuildSideTable> buildOver(ArrayRef<const Fragment *> fragments,
-                                                 const arrow::Schema &schema,
-                                                 ArrayRef<unsigned> keyColumns,
-                                                 DeviceAllocator *card = nullptr);
+  static arrow::Result<BuildSideTable>
+  buildOver(ArrayRef<const Fragment *> fragments, const arrow::Schema &schema,
+            ArrayRef<unsigned> keyColumns, uint64_t nullSafeKeys, DeviceAllocator *card = nullptr);
 
   /// What a unit is handed.
   const MeldJoinTable &descriptor() const { return table; }

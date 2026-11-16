@@ -1080,9 +1080,10 @@ arrow::Result<BoundTable> CudaDevice::tableOnCard(const arrow::Table &table) {
 
 arrow::Result<BuildSideTable> CudaDevice::buildJoinTable(ArrayRef<const Fragment *> fragments,
                                                          const arrow::Schema &schema,
-                                                         ArrayRef<unsigned> keyColumns) {
+                                                         ArrayRef<unsigned> keyColumns,
+                                                         uint64_t nullSafeKeys) {
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
-  return BuildSideTable::buildOver(fragments, schema, keyColumns, state->allocator);
+  return BuildSideTable::buildOver(fragments, schema, keyColumns, nullSafeKeys, state->allocator);
 }
 
 arrow::Result<CudaLaunchExecutor> CudaDevice::prepareInputAndOutput(

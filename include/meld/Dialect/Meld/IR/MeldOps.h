@@ -97,6 +97,9 @@ struct EquiJoin {
   /// `buildScan`, in the order the keys are handed over.
   SmallVector<unsigned> probeFields;
   SmallVector<unsigned> buildColumns;
+  /// Which of the keys are of `is_not_distinct_from`, which pairs a NULL
+  /// with a NULL, one bit each, low bit first.
+  uint64_t nullSafeKeys = 0;
 };
 
 /// Reads every join of `rootOp`, outermost first and left to right.

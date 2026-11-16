@@ -95,8 +95,8 @@ struct JoinTableOnDevice {
 /// buckets, built on the card. Each fragment's key descriptions are in this
 /// machine's memory and the columns they describe on the card.
 arrow::Result<JoinTableOnDevice> buildJoinTableOnDevice(ArrayRef<MeldJoinFragment> fragments,
-                                                        int32_t keyCount, int64_t buckets,
-                                                        const DeviceWork &work);
+                                                        int32_t keyCount, uint64_t nullSafeKeys,
+                                                        int64_t buckets, const DeviceWork &work);
 
 } // namespace mlir::meld
 

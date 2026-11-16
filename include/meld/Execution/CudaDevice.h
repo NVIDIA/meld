@@ -171,7 +171,8 @@ public:
   /// builds one, built on this card where their keys are on it.
   arrow::Result<BuildSideTable> buildJoinTable(ArrayRef<const Fragment *> fragments,
                                                const arrow::Schema &schema,
-                                               ArrayRef<unsigned> keyColumns);
+                                               ArrayRef<unsigned> keyColumns,
+                                               uint64_t nullSafeKeys);
 
   /// Copies the columns of every one of `fragments` onto the card, where
   /// they are not there already, and

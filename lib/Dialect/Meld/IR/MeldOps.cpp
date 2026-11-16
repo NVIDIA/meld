@@ -201,14 +201,14 @@ static StringRef calleeNameOf(CallOp callOp) {
   return key.take_front(key.find(':'));
 }
 
-/// Extract equalities implied by `condition`.
+/// Extract equalities implied by `condition`, null-safe ones among them.
 static void collectRequiredEqualities(Value condition, SmallVectorImpl<CallOp> &equalities) {
   auto callOp = condition.getDefiningOp<CallOp>();
   if (!callOp)
     return;
 
   StringRef name = calleeNameOf(callOp);
-  if (name == "equal") {
+  if (name == "equal" || name == "is_not_distinct_from") {
     if (callOp.getArguments().size() == 2)
       equalities.push_back(callOp);
     return;
@@ -258,6 +258,8 @@ static std::optional<EquiJoin> equiJoinOf(Operation *joinOp, Value left, Value r
         !isPairableKeyType(probe.getType()))
       continue;
 
+    if (calleeNameOf(callOp) == "is_not_distinct_from" && join.probeFields.size() < meldMaxJoinKeys)
+      join.nullSafeKeys |= uint64_t{1} << join.probeFields.size();
     join.probeFields.push_back(probe.getArgNumber());
     join.buildColumns.push_back(build.getArgNumber() - leftWidth);
   }

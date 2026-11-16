@@ -634,6 +634,7 @@ readAnswer(const arrow::RecordBatch &rows, ArrayRef<SourceColumn> columns,
 struct BuildSide {
   unsigned input = 0;
   SmallVector<unsigned> keyColumns;
+  uint64_t nullSafeKeys = 0;
 };
 
 /// Every one of `rootOp`'s build sides, in the order its unit probes them.
@@ -643,7 +644,7 @@ SmallVector<BuildSide> buildSidesOf(RootOp rootOp) {
     scanInputs[scanOp] = input;
 
   return llvm::map_to_vector(equiJoinsOf(rootOp), [&](const EquiJoin &join) {
-    return BuildSide{scanInputs.lookup(join.buildScan), join.buildColumns};
+    return BuildSide{scanInputs.lookup(join.buildScan), join.buildColumns, join.nullSafeKeys};
   });
 }
 
@@ -946,11 +947,11 @@ FailureOr<BuildSideTable> joinTableOf(Location loc, const RootShape &shape, cons
   auto read = llvm::map_to_vector(fragments, [](const Fragment &fragment) { return &fragment; });
   const arrow::Schema &schema = *shape.inputs[side.input].schema;
 #if MELD_ENABLE_CUDA
-  auto table = device ? device->buildJoinTable(read, schema, side.keyColumns)
-                      : BuildSideTable::buildOver(read, schema, side.keyColumns);
+  auto table = device ? device->buildJoinTable(read, schema, side.keyColumns, side.nullSafeKeys)
+                      : BuildSideTable::buildOver(read, schema, side.keyColumns, side.nullSafeKeys);
 #else
   (void)device;
-  auto table = BuildSideTable::buildOver(read, schema, side.keyColumns);
+  auto table = BuildSideTable::buildOver(read, schema, side.keyColumns, side.nullSafeKeys);
 #endif
   if (!table.ok())
     return emitError(loc) << "could not build a join's table: " << table.status().message();

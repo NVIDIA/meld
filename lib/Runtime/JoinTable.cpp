@@ -14,10 +14,13 @@
 
 namespace {
 
-/// Which bucket a row's keys belong in. The count of buckets is a power
-/// of two, so it is the low bits of the hash.
-MELD_RT int64_t bucketOf(const MeldJoinTable &table, const uint64_t *keys) {
-  uint64_t hash = meldHashKeys(keys, table.keyCount);
+/// Which bucket a row's keys belong in, its NULLs hashed as zero, as the
+/// build hashes them. The count of buckets is a power of two, so it is
+/// the low bits of the hash.
+MELD_RT int64_t bucketOf(const MeldJoinTable &table, const uint64_t *keys, uint64_t keyNulls) {
+  uint64_t hash = 0;
+  for (int32_t key = 0; key < table.keyCount; ++key)
+    hash = meldHashKeyInto(hash, keyNulls >> key & 1 ? 0 : keys[key]);
   return static_cast<int64_t>(hash & static_cast<uint64_t>(table.buckets - 1));
 }
 
@@ -30,7 +33,8 @@ int64_t joinTableBuckets(int64_t rows) {
 }
 
 JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t buckets, int32_t keyCount,
-                               const MeldJoinFragment *fragments, int64_t fragmentCount) {
+                               uint64_t nullSafeKeys, const MeldJoinFragment *fragments,
+                               int64_t fragmentCount) {
   for (int64_t bucket = 0; bucket <= buckets; ++bucket)
     offsets[bucket] = 0;
 
@@ -43,7 +47,7 @@ JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t bucket
   for (int64_t index = 0; index < fragmentCount; ++index) {
     const MeldJoinFragment &fragment = fragments[index];
     for (int64_t row = 0; row < fragment.rows; ++row) {
-      int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+      int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, nullSafeKeys, buckets);
       if (bucket < 0)
         continue;
       ++offsets[bucket];
@@ -67,7 +71,7 @@ JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t bucket
   for (int64_t index = 0; index < fragmentCount; ++index) {
     const MeldJoinFragment &fragment = fragments[index];
     for (int64_t row = 0; row < fragment.rows; ++row) {
-      int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, buckets);
+      int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, nullSafeKeys, buckets);
       if (bucket >= 0)
         rowIds[offsets[bucket]++] = meldJoinRowId(index, row);
     }
@@ -95,15 +99,15 @@ JoinTableLayout buildJoinTable(int64_t *offsets, int64_t *rowIds, int64_t bucket
 
 MELD_RT const int64_t *meld_join_rows(const MeldJoinTable *table, const uint64_t *keyWords,
                                       uint64_t keyNulls, int64_t *count) {
-  // Nothing in the table has a NULL key, so a probe that has one is
-  // looking for rows that are not there, and looking costs a hash and a
-  // load it need not pay.
-  if (keyNulls != 0) {
+  // Nothing in the table has a NULL key but of the null-safe ones, so a
+  // probe that has another is looking for rows that are not there, and
+  // looking costs a hash and a load it need not pay.
+  if ((keyNulls & ~table->nullSafeKeys) != 0) {
     *count = 0;
     return table->rowIds;
   }
 
-  int64_t bucket = bucketOf(*table, keyWords);
+  int64_t bucket = bucketOf(*table, keyWords, keyNulls);
   int64_t first = table->bucketOffsets[bucket];
   *count = table->bucketOffsets[bucket + 1] - first;
   return table->rowIds + first;

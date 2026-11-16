@@ -115,6 +115,19 @@ FailureOr<FieldValue> RowExpressionEmitter::emitComparison(const Call &call) {
   if (call.name == "equal")
     return withStrictNullFlag(
         call, compareOperands(call, arith::CmpIPredicate::eq, arith::CmpFPredicate::OEQ));
+  if (call.name == "is_not_distinct_from") {
+    // Never NULL: two NULLs are not distinct, and a NULL is from a value.
+    Value lhsNull =
+        call.arguments[0].nullable() ? call.arguments[0].isNull : context_.constantFalse();
+    Value rhsNull =
+        call.arguments[1].nullable() ? call.arguments[1].isNull : context_.constantFalse();
+    Value same = compareOperands(call, arith::CmpIPredicate::eq, arith::CmpFPredicate::OEQ);
+    Value sameNullness =
+        builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, lhsNull, rhsNull);
+    Value result = builder_.create<arith::AndIOp>(
+        loc_, sameNullness, builder_.create<arith::OrIOp>(loc_, lhsNull, same));
+    return FieldValue{result, call.resultNullable ? context_.constantFalse() : Value()};
+  }
   if (call.name == "not_equal")
     return withStrictNullFlag(
         call, compareOperands(call, arith::CmpIPredicate::ne, arith::CmpFPredicate::ONE));
@@ -271,7 +284,7 @@ static LogicalResult checkDictStringCall(CallOp callOp, StringRef name) {
   auto codes = llvm::make_filter_range(argumentTypes, llvm::IsaPred<DictStringType>);
   bool oneDomain = !codes.empty() && llvm::all_equal(codes);
 
-  if ((name == "equal" || name == "not_equal") && oneDomain &&
+  if ((name == "equal" || name == "not_equal" || name == "is_not_distinct_from") && oneDomain &&
       llvm::all_of(argumentTypes, llvm::IsaPred<DictStringType, StringType>) &&
       !isa<DictStringType, StringType>(resultType))
     return success();
@@ -351,8 +364,8 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
         scales.push_back(scale);
       }
     }
-  } else if (name == "equal" || name == "not_equal" || name == "lt" || name == "lte" ||
-             name == "gt" || name == "gte" || name == "between") {
+  } else if (name == "equal" || name == "not_equal" || name == "is_not_distinct_from" ||
+             name == "lt" || name == "lte" || name == "gt" || name == "gte" || name == "between") {
     // Compared at the finest of their scales, in as many bits as the
     // widest of their whole parts takes at that scale.
     unsigned scale = 0, whole = 0;
@@ -596,8 +609,8 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
 
   if (name == "add" || name == "subtract" || name == "multiply" || name == "divide")
     return emitArithmetic(call);
-  if (name == "equal" || name == "not_equal" || name == "lt" || name == "lte" || name == "gt" ||
-      name == "gte")
+  if (name == "equal" || name == "not_equal" || name == "is_not_distinct_from" || name == "lt" ||
+      name == "lte" || name == "gt" || name == "gte")
     return emitComparison(call);
   if (name == "between")
     return emitBetween(call);
