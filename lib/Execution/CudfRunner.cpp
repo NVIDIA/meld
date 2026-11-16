@@ -263,6 +263,11 @@ FailureOr<const ast::expression *> TreeBuilder::buildCall(CallOp callOp) {
       return callOp.emitError() << "cuDF does not check '" << name << "' to " << result
                                 << " for overflow";
   }
+  // And it wraps an integer one.
+  if (auto result = dyn_cast<IntegerType>(valueTypeOf(callOp.getResult().getType()));
+      result && (name == "add" || name == "subtract" || name == "multiply"))
+    return callOp.emitError() << "cuDF does not check '" << name << "' to " << result
+                              << " for overflow";
 
   auto arguments = llvm::map_to_vector(callOp.getArguments(),
                                        [&](Value operand) { return bindings_.lookup(operand); });
