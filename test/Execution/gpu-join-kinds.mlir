@@ -53,6 +53,13 @@
 // RUN:   --table t.l=%S/Inputs/join-left.csv --table t.r=%S/Inputs/join-right.csv \
 // RUN:   | FileCheck %S/left-join-count.mlir
 
+// Grouping what joins answer against a right side of no rows.
+// RUN: meld-run %S/join-empty-right-grouped.mlir --target gpu --table t.l=%S/Inputs/join-left.csv \
+// RUN:   --table t.e=%S/Inputs/join-right-empty.csv | FileCheck %S/join-empty-right-grouped.mlir
+// RUN: meld-run %S/join-empty-right-grouped.mlir --target gpu --device-inputs \
+// RUN:   --table t.l=%S/Inputs/join-left.csv --table t.e=%S/Inputs/join-right-empty.csv \
+// RUN:   | FileCheck %S/join-empty-right-grouped.mlir
+
 // Many lanes claim rows in no order, so what is checked is the count of
 // values: twenty for the left join's five rows of four fields, two each
 // for semi and anti, four each for the marks.

@@ -124,11 +124,14 @@ struct Launch {
   /// answer with: one for every way of choosing a row of each input,
   /// except that `reach` gives an input one bucket of a join's table
   /// rather than all of its rows. A negative entry is an input reached
-  /// whole.
-  arrow::Result<int64_t> pairedRows(ArrayRef<int64_t> reach = {}) const {
+  /// whole. An input `reachedUnmatched` says of is reached once at least.
+  arrow::Result<int64_t> pairedRows(ArrayRef<int64_t> reach = {},
+                                    ArrayRef<bool> reachedUnmatched = {}) const {
     int64_t total = 1;
     for (unsigned input = 0, inputs = fragmentCounts.size(); input < inputs; ++input) {
       int64_t reached = input < reach.size() && reach[input] >= 0 ? reach[input] : rowsOf(input);
+      if (input < reachedUnmatched.size() && reachedUnmatched[input])
+        reached = std::max<int64_t>(reached, 1);
       int64_t paired = 0;
       if (llvm::MulOverflow(total, reached, paired))
         return arrow::Status::ExecutionError("pairing ", total, " rows with an input of ", reached,
@@ -256,6 +259,10 @@ struct CompiledUnit {
   /// room for an answer is guessed from, `reach` being what it may grow
   /// to. Negative in the same places.
   SmallVector<int64_t> likelyReach;
+
+  /// Of each input, whether a row above reaches one of its rows where
+  /// none matches, and so one row at least, of an empty input too.
+  SmallVector<bool> reachedUnmatched;
 };
 
 /// The most groups a launch can meet, which is its pairs, and negative
@@ -265,8 +272,8 @@ struct CompiledUnit {
 /// groups are the distinct keys and there are no more of them than the
 /// rows that went in, so what a count running out says here is only that
 /// it is not the thing deciding how big a table may get.
-int64_t mostGroupsOf(const Launch &launch, ArrayRef<int64_t> reach) {
-  auto pairs = launch.pairedRows(reach);
+int64_t mostGroupsOf(const Launch &launch, const CompiledUnit &unit) {
+  auto pairs = launch.pairedRows(unit.reach, unit.reachedUnmatched);
   return pairs.ok() ? *pairs : -1;
 }
 
@@ -301,8 +308,8 @@ arrow::Result<int64_t> outputCapacity(const CompiledUnit &unit, const Launch &la
   // what the pairs can be no more than, so it is where the growing
   // stops, but one skewed key in a table would otherwise charge every
   // query against it for a pairing none of them performs.
-  ARROW_ASSIGN_OR_RAISE(int64_t guess, launch.pairedRows(unit.likelyReach));
-  if (arrow::Result<int64_t> most = launch.pairedRows(unit.reach); most.ok())
+  ARROW_ASSIGN_OR_RAISE(int64_t guess, launch.pairedRows(unit.likelyReach, unit.reachedUnmatched));
+  if (arrow::Result<int64_t> most = launch.pairedRows(unit.reach, unit.reachedUnmatched); most.ok())
     guess = std::min(guess, *most);
   return std::max<int64_t>(guess, 1);
 }
@@ -335,10 +342,9 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
       return arrow::Status::NotImplemented(
           targetName(target).str(), " puts no group table of kind '", unit.groupTable.str(), "'");
 
-    ARROW_ASSIGN_OR_RAISE(
-        std::unique_ptr<GroupTableSizing> sizing,
-        allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit.reach),
-                              unit.groupTableSlots, unit.keyFields}));
+    ARROW_ASSIGN_OR_RAISE(std::unique_ptr<GroupTableSizing> sizing,
+                          allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit),
+                                                unit.groupTableSlots, unit.keyFields}));
     for (;;) {
       ARROW_ASSIGN_OR_RAISE(auto answered, attempt(sizing->slots(), sizing->probeLimit()));
 
@@ -648,6 +654,25 @@ SmallVector<BuildSide> buildSidesOf(RootOp rootOp) {
   });
 }
 
+/// Of each of `rootOp`'s inputs, whether a row above reaches one of its
+/// rows where none matches: on the right of a left, anti or mark join,
+/// which answers such a row once.
+SmallVector<bool> reachedUnmatchedOf(RootOp rootOp) {
+  SmallVector<NamedTableOp> scans = scansOf(rootOp);
+  SmallVector<bool> reached(scans.size(), false);
+  rootOp.walk([&](JoinOp joinOp) {
+    if (joinOp.getKind() == JoinKind::LeftSemi)
+      return;
+    for (NamedTableOp scanOp : scansOf(joinOp.getRight())) {
+      auto at = llvm::find(scans, scanOp);
+      if (at == scans.end())
+        fatal("a join reads a scan its root does not");
+      reached[at - scans.begin()] = true;
+    }
+  });
+  return reached;
+}
+
 /// The tables a root's `meld.join`s read on their right.
 struct JoinedTables {
   llvm::StringSet<> onRight;
@@ -726,6 +751,10 @@ struct RootShape {
   std::string groupTable;
 
   JoinedTables joined;
+
+  /// Of each input, whether a row above reaches one of its rows where
+  /// none matches.
+  SmallVector<bool> reachedUnmatched;
 };
 
 FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const RootInput &input,
@@ -766,7 +795,8 @@ FailureOr<RootShape> rootShapeOf(RootOp rootOp, SymbolTable &planSymbols, const 
                   decodedColumnsOf(rootOp.getRelationType(), dictionaries),
                   std::move(*ordering),
                   "",
-                  joinedTablesOf(rootOp)};
+                  joinedTablesOf(rootOp),
+                  reachedUnmatchedOf(rootOp)};
   if (shape.aggregation.groups())
     shape.groupTable = chooseGroupTable(answer.aggregateOp).str();
 
@@ -1027,6 +1057,7 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
     if (failed(unit))
       return emitError(loc) << "the compiled plan has no unit " << index;
     unit->groupTable = shape.groupTable;
+    unit->reachedUnmatched = shape.reachedUnmatched;
 
     // A group table is told the columns it is grouping as the tables
     // bound to the plan describe them, metadata and all, rather than as
