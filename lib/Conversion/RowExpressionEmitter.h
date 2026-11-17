@@ -118,17 +118,22 @@ private:
   void checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs);
   func::FuncOp fitsFunc(StringRef runtimeName);
 
+  /// Whether `lhs` and `rhs`, combined as `runtimeName` combines them, come
+  /// to more than `digits` digits.
+  Value overflows(StringRef runtimeName, Value lhs, Value rhs, unsigned digits);
+
   /// Integer `add`, `subtract` or `multiply`, `name`, of two `type`s, and
   /// whether it wrapped.
   func::FuncOp checkedIntegerFunc(StringRef name, IntegerType type);
 
-  /// Reports in the unit's status an overflow `call` came to on a row where
-  /// no argument is NULL.
-  void reportOverflow(const Call &call);
+  /// Reports in the unit's status `overflowed`, computed over `arguments`,
+  /// on a row where no argument is NULL.
+  void reportOverflow(Value overflowed, ArrayRef<FieldValue> arguments);
   func::FuncOp reportOverflowFunc();
 
-  /// `payload` cast as `castOp` asks, a decimal on one side or both.
-  FailureOr<Value> castDecimal(CastOp castOp, Value payload);
+  /// `input`'s payload cast as `castOp` asks, a decimal on one side or
+  /// both.
+  FailureOr<Value> castDecimal(CastOp castOp, FieldValue input);
 
   /// `value` with the NULL flag a strict function gives its result.
   FieldValue withStrictNullFlag(const Call &call, Value value);

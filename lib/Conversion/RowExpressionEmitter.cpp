@@ -71,9 +71,7 @@ FailureOr<FieldValue> RowExpressionEmitter::emitArithmetic(const Call &call) {
   if (integer && call.name != "divide") {
     auto checked = builder_.create<func::CallOp>(loc_, checkedIntegerFunc(call.name, integer),
                                                  ValueRange{lhs, rhs});
-    Call reported = call;
-    reported.overflowed = checked.getResult(1);
-    reportOverflow(reported);
+    reportOverflow(checked.getResult(1), call.arguments);
     return withStrictNullFlag(call, checked.getResult(0));
   }
 
@@ -103,7 +101,7 @@ FailureOr<FieldValue> RowExpressionEmitter::emitArithmetic(const Call &call) {
                                .getResult();
       checkFits(checked, "meld_int128_sum_fits", lhs, addend);
     }
-    reportOverflow(checked);
+    reportOverflow(checked.overflowed, call.arguments);
   }
   return withStrictNullFlag(call, result);
 }
@@ -397,22 +395,47 @@ LogicalResult RowExpressionEmitter::alignDecimalOperands(Call &call) {
   return success();
 }
 
-// Only the casts that cannot fail, the same as for the other types: one
-// that rounds digits away or might not fit is refused.
-FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, Value payload) {
+// A cast that rounds digits away is refused. A cast to fewer whole digits
+// than its input may have is lowered only where it fails with an error:
+// each row is checked, and a value that does not fit is reported as an
+// overflow. Where it would answer NULL instead, it is refused.
+FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, FieldValue input) {
   DecimalType from = decimalOf(castOp.getInput().getType());
   DecimalType to = decimalOf(castOp.getResult().getType());
   Type toPayload = context_.payloadType(castOp.getResult().getType());
+  Value payload = input.payload;
   auto refuse = [&]() {
     return castOp.emitError() << "no lowering for a cast from " << castOp.getInput().getType()
                               << " to " << castOp.getResult().getType();
   };
 
+  // Rescales in the wider of the input's and the result's widths, then
+  // truncates to the result's. Truncating loses nothing: the value fits
+  // the result, by its digits or by the check.
+  auto rescaled = [&](unsigned fromScale, unsigned wholeDigits) -> FailureOr<Value> {
+    unsigned width = std::max(payload.getType().getIntOrFloatBitWidth(), to.getStorageWidth());
+    if (to.getPrecision() - to.getScale() < wholeDigits) {
+      if (castOp.getFailure() != CastFailureBehavior::Error)
+        return refuse();
+      APInt factor(128, 1);
+      for (unsigned digit = fromScale; digit < to.getScale(); ++digit)
+        factor *= 10;
+      reportOverflow(overflows("meld_int128_product_fits", payload,
+                               context_.constantOf(
+                                   builder_.getIntegerAttr(builder_.getIntegerType(128), factor)),
+                               to.getPrecision()),
+                     {input});
+    }
+    Value value = rescale(payload, fromScale, to.getScale(), width);
+    if (width == to.getStorageWidth())
+      return value;
+    return builder_.create<arith::TruncIOp>(loc_, toPayload, value).getResult();
+  };
+
   if (from && to) {
-    if (to.getScale() < from.getScale() ||
-        to.getPrecision() - to.getScale() < from.getPrecision() - from.getScale())
+    if (to.getScale() < from.getScale())
       return refuse();
-    return rescale(payload, from.getScale(), to.getScale(), to.getStorageWidth());
+    return rescaled(from.getScale(), from.getPrecision() - from.getScale());
   }
 
   // As many whole digits as the widest value of the integer has.
@@ -420,10 +443,8 @@ FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, Value payload)
     auto fromInt = dyn_cast<IntegerType>(payload.getType());
     if (!fromInt || fromInt.getWidth() == 1)
       return refuse();
-    size_t digits = llvm::toString(APInt::getSignedMaxValue(fromInt.getWidth()), 10, true).size();
-    if (to.getPrecision() - to.getScale() < digits)
-      return refuse();
-    return rescale(payload, 0, to.getScale(), to.getStorageWidth());
+    return rescaled(0,
+                    llvm::toString(APInt::getSignedMaxValue(fromInt.getWidth()), 10, true).size());
   }
 
   // Dividing by the power of ten rounds once, so a value of up to 2^53
@@ -484,17 +505,23 @@ func::FuncOp RowExpressionEmitter::fitsFunc(StringRef runtimeName) {
       });
 }
 
-void RowExpressionEmitter::checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs) {
+Value RowExpressionEmitter::overflows(StringRef runtimeName, Value lhs, Value rhs,
+                                      unsigned digits) {
   Type i128 = builder_.getIntegerType(128);
   auto widened = [&](Value value) -> Value {
     return value.getType() == i128 ? value : builder_.create<arith::ExtSIOp>(loc_, i128, value);
   };
-  Value digits = context_.constantOf(builder_.getI32IntegerAttr(*call.checkedDigits));
-  Value fits = builder_
-                   .create<func::CallOp>(loc_, fitsFunc(runtimeName),
-                                         ValueRange{widened(lhs), widened(rhs), digits})
-                   .getResult(0);
-  Value overflowed = context_.negate(fits);
+  Value fits =
+      builder_
+          .create<func::CallOp>(loc_, fitsFunc(runtimeName),
+                                ValueRange{widened(lhs), widened(rhs),
+                                           context_.constantOf(builder_.getI32IntegerAttr(digits))})
+          .getResult(0);
+  return context_.negate(fits);
+}
+
+void RowExpressionEmitter::checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs) {
+  Value overflowed = overflows(runtimeName, lhs, rhs, *call.checkedDigits);
   call.overflowed =
       call.overflowed ? builder_.create<arith::OrIOp>(loc_, call.overflowed, overflowed).getResult()
                       : overflowed;
@@ -543,9 +570,8 @@ func::FuncOp RowExpressionEmitter::reportOverflowFunc() {
       });
 }
 
-void RowExpressionEmitter::reportOverflow(const Call &call) {
-  Value overflowed = call.overflowed;
-  if (Value isNull = isAnyNull(call.arguments))
+void RowExpressionEmitter::reportOverflow(Value overflowed, ArrayRef<FieldValue> arguments) {
+  if (Value isNull = isAnyNull(arguments))
     overflowed = builder_.create<arith::AndIOp>(loc_, overflowed, context_.negate(isNull));
   builder_.create<func::CallOp>(loc_, reportOverflowFunc(),
                                 ValueRange{overflowed, context_.statusPointer()});
@@ -635,7 +661,7 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCast(CastOp castOp) {
 
   Value payload = input.payload;
   if (decimalOf(castOp.getInput().getType()) || decimalOf(castOp.getResult().getType())) {
-    auto cast = castDecimal(castOp, payload);
+    auto cast = castDecimal(castOp, input);
     if (failed(cast))
       return failure();
     payload = *cast;

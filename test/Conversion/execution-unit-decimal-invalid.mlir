@@ -98,16 +98,18 @@ meld.plan version "0.99.0" {
 // -----
 
 // An i64 has 19 digits, and 13 whole digits do not hold every one of them.
+// Such a cast is lowered, with a check, only where it fails with an error;
+// one that answers NULL instead is refused.
 meld.plan version "0.99.0" {
   meld.root names ["x"] {
     %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i64>
     %p = meld.project %t {
     ^bb0(%x: i64):
-      // expected-error @+1 {{no lowering for a cast from 'i64' to '!meld.decimal<15, 2>'}}
-      %fixed = meld.cast %x : i64 to !meld.decimal<15, 2> failure error
-      meld.yield %fixed : !meld.decimal<15, 2>
-    } : !meld.relation<!meld.decimal<15, 2>>
-    meld.yield %p : !meld.relation<!meld.decimal<15, 2>>
+      // expected-error @+1 {{no lowering for a cast from 'i64' to '!meld.nullable<!meld.decimal<15, 2>>'}}
+      %fixed = meld.cast %x : i64 to !meld.nullable<!meld.decimal<15, 2>> failure return_null
+      meld.yield %fixed : !meld.nullable<!meld.decimal<15, 2>>
+    } : !meld.relation<!meld.nullable<!meld.decimal<15, 2>>>
+    meld.yield %p : !meld.relation<!meld.nullable<!meld.decimal<15, 2>>>
   }
 }
 
