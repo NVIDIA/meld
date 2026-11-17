@@ -44,6 +44,15 @@
 // RUN:   --whole-build-side t.r=rows,null-key-rows --whole-build-side t.e=rows \
 // RUN:   | FileCheck %S/mark-join-whole-build-side.mlir
 
+// A left join's rows counted by the left's key, each side read on the card
+// in chunks of a row, and by many lanes.
+// RUN: meld-run %S/left-join-count.mlir --target gpu --device-inputs --chunk-rows 1 \
+// RUN:   --table t.l=%S/Inputs/join-left.csv --table t.r=%S/Inputs/join-right.csv \
+// RUN:   | FileCheck %S/left-join-count.mlir
+// RUN: meld-run %S/left-join-count.mlir --target gpu --gpu-block-size 64 --gpu-grid-size 16 \
+// RUN:   --table t.l=%S/Inputs/join-left.csv --table t.r=%S/Inputs/join-right.csv \
+// RUN:   | FileCheck %S/left-join-count.mlir
+
 // Many lanes claim rows in no order, so what is checked is the count of
 // values: twenty for the left join's five rows of four fields, two each
 // for semi and anti, four each for the marks.
