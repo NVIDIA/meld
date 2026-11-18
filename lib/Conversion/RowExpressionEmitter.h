@@ -93,8 +93,8 @@ private:
     bool isFloat;
     /// The digits a decimal result holds where the call can come to more,
     /// and so is checked; and whether a check found that it did.
-    std::optional<unsigned> checkedDigits;
-    Value overflowed;
+    std::optional<unsigned> checkedDigits = std::nullopt;
+    Value overflowed = {};
 
     /// An error against the call. The handle is a pointer, so reporting
     /// through it leaves the call itself untouched.
