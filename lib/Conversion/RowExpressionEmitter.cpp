@@ -106,6 +106,15 @@ FailureOr<FieldValue> RowExpressionEmitter::emitArithmetic(const Call &call) {
   return withStrictNullFlag(call, result);
 }
 
+FailureOr<FieldValue> RowExpressionEmitter::emitNullTest(const Call &call) {
+  if (call.operands.size() != 1)
+    return wrongArity(call, 1);
+  // Never NULL, of an argument of any type: only its NULL flag is read.
+  Value isNull = call.arguments[0].nullable() ? call.arguments[0].isNull : context_.constantFalse();
+  Value result = call.name == "is_null" ? isNull : context_.negate(isNull);
+  return FieldValue{result, call.resultNullable ? context_.constantFalse() : Value()};
+}
+
 FailureOr<FieldValue> RowExpressionEmitter::emitComparison(const Call &call) {
   if (call.operands.size() != 2)
     return wrongArity(call, 2);
@@ -626,6 +635,8 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {
             isa<NullableType>(callOp.getResult().getType()),
             !operands.empty() && isa<FloatType>(operands.front().getType())};
 
+  if (name == "is_null" || name == "is_not_null")
+    return emitNullTest(call);
   if (llvm::any_of(callOp.getArguments(), [](Value argument) {
         return isa<VarcharType>(valueTypeOf(argument.getType()));
       }))

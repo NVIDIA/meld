@@ -146,6 +146,8 @@ private:
                         arith::CmpFPredicate floatPredicate);
 
   FailureOr<FieldValue> emitArithmetic(const Call &call);
+  /// Substrait's `is_null` and `is_not_null`.
+  FailureOr<FieldValue> emitNullTest(const Call &call);
   FailureOr<FieldValue> emitComparison(const Call &call);
   FailureOr<FieldValue> emitBetween(const Call &call);
   FailureOr<FieldValue> emitNot(const Call &call);

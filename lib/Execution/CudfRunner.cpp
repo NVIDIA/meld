@@ -312,6 +312,16 @@ FailureOr<const ast::expression *> TreeBuilder::buildCall(CallOp callOp) {
     return &tree_.push(ast::operation(ast::ast_operator::NOT, *arguments[0]));
   }
 
+  if (name == "is_null" || name == "is_not_null") {
+    if (arguments.size() != 1)
+      return wrongArity(1);
+    const ast::expression &isNull =
+        tree_.push(ast::operation(ast::ast_operator::IS_NULL, *arguments[0]));
+    if (name == "is_null")
+      return &isNull;
+    return &tree_.push(ast::operation(ast::ast_operator::NOT, isNull));
+  }
+
   // `and` and `or` are the ones that are not strict, and cuDF spells
   // three-valued logic with the NULL_ prefix: a false beside a NULL
   // settles a conjunction, and cuDF knows it.
