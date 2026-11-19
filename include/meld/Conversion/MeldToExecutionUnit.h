@@ -57,7 +57,8 @@ enum class UnitLanes {
   /// unit has to provide it. Use this when the unit is called as a function
   /// from inside another kernel and only some of that kernel's threads run
   /// the unit, because the kernel's thread index and thread count would
-  /// then give the wrong rows.
+  /// then give the wrong rows. `compileToPtx` compiles such a unit as a
+  /// function and not as a kernel.
   External,
 };
 

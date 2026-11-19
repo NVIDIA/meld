@@ -78,6 +78,8 @@ mlir::meld::compileToPtx(ModuleOp module, StringRef architecture, const Dictiona
   // changed is different PTX.
   std::string units =
       (architecture + " -O" + Twine(optimise) + "\n").str() + executionUnitText(module);
+  if (lanes == UnitLanes::External)
+    units += "function\n";
   {
     std::lock_guard<std::mutex> held(compiledPtx->mutex);
     auto cached = compiledPtx->byUnits.find(units);
@@ -88,10 +90,17 @@ mlir::meld::compileToPtx(ModuleOp module, StringRef architecture, const Dictiona
   // A GPU function is only a kernel if it is said to be one, and the thing
   // that can be said to be one is the llvm.func the conversion above
   // leaves, not the func.func that went into it.
-  for (auto funcOp : module.getOps<LLVM::LLVMFuncOp>()) {
-    if (!funcOp.getName().starts_with(executionUnitPrefix))
-      continue;
-    funcOp->setAttr(NVVM::NVVMDialect::getKernelFuncAttrName(), UnitAttr::get(module.getContext()));
+  //
+  // A unit compiled with external lanes is not made a kernel. Such a unit is
+  // called from a kernel that the caller launches, so it stays a function
+  // that the caller links with that kernel.
+  if (lanes == UnitLanes::Grid) {
+    for (auto funcOp : module.getOps<LLVM::LLVMFuncOp>()) {
+      if (!funcOp.getName().starts_with(executionUnitPrefix))
+        continue;
+      funcOp->setAttr(NVVM::NVVMDialect::getKernelFuncAttrName(),
+                      UnitAttr::get(module.getContext()));
+    }
   }
 
   auto ptx = translateToPtx(module, architecture, optimise);

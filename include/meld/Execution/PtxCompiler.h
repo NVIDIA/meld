@@ -44,6 +44,10 @@ void registerPtxDialects(DialectRegistry &registry);
 /// The PTX is kept and handed out again to anything that asks for the same
 /// units at the same architecture and level, so two plans that lower to the
 /// same units go through the backend once in a process.
+///
+/// With `UnitLanes::Grid` each unit is a kernel that Meld can launch. With
+/// `UnitLanes::External` each unit is a function instead, for a caller that
+/// links the unit into a kernel of its own and calls it from there.
 FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture,
                                     const DictionaryMap *dictionaries = nullptr,
                                     unsigned optimise = 3, GroupTableChooser chooseGroupTable = {},
