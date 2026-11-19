@@ -60,15 +60,15 @@ void mlir::meld::registerPtxDialects(DialectRegistry &registry) {
   registerNvptxTranslations(registry);
 }
 
-FailureOr<std::string> mlir::meld::compileToPtx(ModuleOp module, StringRef architecture,
-                                                const DictionaryMap *dictionaries,
-                                                unsigned optimise,
-                                                GroupTableChooser chooseGroupTable) {
+FailureOr<std::string>
+mlir::meld::compileToPtx(ModuleOp module, StringRef architecture, const DictionaryMap *dictionaries,
+                         unsigned optimise, GroupTableChooser chooseGroupTable, UnitLanes lanes) {
   // The same conversions as the CPU runs, over a body that differs only in
   // where a lane's rows come from. The NVVM operations the lowering leaves
   // pass through them untouched, to be translated further down.
   PassManager passManager(module.getContext());
-  buildCompilationPipeline(passManager, UnitTarget::Gpu, dictionaries, std::move(chooseGroupTable));
+  buildCompilationPipeline(passManager, UnitTarget::Gpu, dictionaries, std::move(chooseGroupTable),
+                           lanes);
   if (failed(passManager.run(module)))
     return failure();
 

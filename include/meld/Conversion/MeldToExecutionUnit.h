@@ -40,6 +40,27 @@ enum class UnitTarget {
   Gpu,
 };
 
+/// How a GPU thread that runs a unit finds out which rows to process.
+///
+/// Each GPU thread processes the rows `first`, `first + stride`,
+/// `first + 2 * stride` and so on. The unit gets `first` and `stride` by
+/// calling a helper function, `meld_thread_rows`. This setting chooses who
+/// provides that function.
+enum class UnitLanes {
+  /// Meld generates `meld_thread_rows`. The generated function uses the
+  /// thread's index among all the threads of the kernel and the kernel's
+  /// total thread count. This is correct when the unit is launched as its
+  /// own kernel, which is how Meld runs a unit.
+  Grid,
+
+  /// Meld does not generate `meld_thread_rows`. The program that links the
+  /// unit has to provide it. Use this when the unit is called as a function
+  /// from inside another kernel and only some of that kernel's threads run
+  /// the unit, because the kernel's thread index and thread count would
+  /// then give the wrong rows.
+  External,
+};
+
 /// Replaces each `meld.root` with the function that computes it: one loop
 /// over the rows of the root's scan, with its filters and projections fused
 /// into the body. See `meld/Execution/ExecutionUnitABI.h` for how the
@@ -49,10 +70,12 @@ enum class UnitTarget {
 /// to outlive the pass. A plan with no dictionary-encoded literal needs
 /// none, which is why it may be null.
 ///
-std::unique_ptr<Pass>
-createConvertMeldToExecutionUnitPass(UnitTarget target = UnitTarget::Cpu,
-                                     const DictionaryMap *dictionaries = nullptr,
-                                     GroupTableChooser chooseGroupTable = {});
+/// `lanes` is only used for a GPU unit. A CPU unit does not call
+/// `meld_thread_rows`: its caller makes one call per thread and passes that
+/// thread's `first` and `stride` as the `start` and `stride` arguments.
+std::unique_ptr<Pass> createConvertMeldToExecutionUnitPass(
+    UnitTarget target = UnitTarget::Cpu, const DictionaryMap *dictionaries = nullptr,
+    GroupTableChooser chooseGroupTable = {}, UnitLanes lanes = UnitLanes::Grid);
 
 } // namespace meld
 } // namespace mlir

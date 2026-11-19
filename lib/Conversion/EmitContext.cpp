@@ -201,3 +201,16 @@ func::FuncOp EmitContext::emitOrLookupFunc(StringRef name, FunctionType signatur
   emitBody(entry);
   return funcOp;
 }
+
+func::FuncOp EmitContext::declareOrLookupFunc(StringRef name, FunctionType signature) {
+  if (auto existing = module_.lookupSymbol<func::FuncOp>(name))
+    return existing;
+
+  OpBuilder moduleBuilder = OpBuilder::atBlockBegin(module_.getBody());
+  Location loc = UnknownLoc::get(builder_.getContext());
+  auto funcOp = moduleBuilder.create<func::FuncOp>(loc, name, signature);
+  // MLIR requires a function without a body to have private visibility.
+  // The linker still resolves the symbol.
+  funcOp.setPrivate();
+  return funcOp;
+}

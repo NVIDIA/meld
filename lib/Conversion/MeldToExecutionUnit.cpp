@@ -378,6 +378,11 @@ std::pair<Value, Value> UnitEmitter::threadRows(Value start, Value stride) {
 func::FuncOp UnitEmitter::threadRowsFunc() {
   Type i32 = builder_.getI32Type();
   Type i64 = builder_.getI64Type();
+  // With lanes=external the program that links the unit provides
+  // meld_thread_rows, so only a declaration is added here.
+  if (context_.lanesAreExternal())
+    return context_.declareOrLookupFunc(threadRowsName,
+                                        builder_.getFunctionType({i64, i64}, {i64, i64}));
   return context_.emitOrLookupFunc(
       threadRowsName, builder_.getFunctionType({i64, i64}, {i64, i64}), [&](Block *entry) {
         Value start = entry->getArgument(0);
@@ -1215,14 +1220,16 @@ struct ConvertMeldToExecutionUnitPass
   ConvertMeldToExecutionUnitPass() = default;
   ConvertMeldToExecutionUnitPass(const ConvertMeldToExecutionUnitPass &other) : PassWrapper(other) {
     target = other.target;
+    lanes = other.lanes;
     groupTable = other.groupTable;
     dictionaries = other.dictionaries;
     chooseGroupTable = other.chooseGroupTable;
   }
   ConvertMeldToExecutionUnitPass(UnitTarget target, const DictionaryMap *dictionaries,
-                                 GroupTableChooser chooseGroupTable)
+                                 GroupTableChooser chooseGroupTable, UnitLanes lanes)
       : dictionaries(dictionaries), chooseGroupTable(std::move(chooseGroupTable)) {
     this->target = target;
+    this->lanes = lanes;
   }
 
   StringRef getArgument() const final { return "meld-to-execution-unit"; }
@@ -1241,6 +1248,14 @@ struct ConvertMeldToExecutionUnitPass
       llvm::cl::init(UnitTarget::Cpu),
       llvm::cl::values(clEnumValN(UnitTarget::Cpu, "cpu", "One thread per call"),
                        clEnumValN(UnitTarget::Gpu, "gpu", "One GPU lane per stride"))};
+
+  Option<UnitLanes> lanes{
+      *this, "lanes", llvm::cl::desc("How a GPU thread gets the rows it processes"),
+      llvm::cl::init(UnitLanes::Grid),
+      llvm::cl::values(
+          clEnumValN(UnitLanes::Grid, "grid", "From its position in the kernel's grid"),
+          clEnumValN(UnitLanes::External, "external",
+                     "From a meld_thread_rows function that the caller links in"))};
 
   Option<std::string> groupTable{
       *this, "group-table",
@@ -1291,7 +1306,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
       OpBuilder bodyBuilder(entry, entry->begin());
       EmitContext context(bodyBuilder, rootOp.getLoc(), module, planSymbols, target, dictionaries,
-                          choose);
+                          choose, lanes);
       UnitEmitter emitter(context);
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
@@ -1321,7 +1336,8 @@ GroupTableChooser mlir::meld::alwaysGroupTable(StringRef kind) {
 }
 
 std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass(
-    UnitTarget target, const DictionaryMap *dictionaries, GroupTableChooser chooseGroupTable) {
+    UnitTarget target, const DictionaryMap *dictionaries, GroupTableChooser chooseGroupTable,
+    UnitLanes lanes) {
   return std::make_unique<ConvertMeldToExecutionUnitPass>(target, dictionaries,
-                                                          std::move(chooseGroupTable));
+                                                          std::move(chooseGroupTable), lanes);
 }

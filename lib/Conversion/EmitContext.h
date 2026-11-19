@@ -40,9 +40,10 @@ class EmitContext : public EmitSite {
 public:
   EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
               UnitTarget unitTarget, const DictionaryMap *dictionaries,
-              const GroupTableChooser &chooseGroupTable)
+              const GroupTableChooser &chooseGroupTable, UnitLanes unitLanes = UnitLanes::Grid)
       : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
-        unitTarget_(unitTarget), dictionaries_(dictionaries), chooseGroupTable_(chooseGroupTable) {}
+        unitTarget_(unitTarget), unitLanes_(unitLanes), dictionaries_(dictionaries),
+        chooseGroupTable_(chooseGroupTable) {}
 
   OpBuilder &builder() override { return builder_; }
 
@@ -58,6 +59,10 @@ public:
   SymbolTable &planSymbols() const { return planSymbols_; }
 
   bool onGpu() const { return unitTarget_ == UnitTarget::Gpu; }
+
+  /// True when the program that links the unit provides `meld_thread_rows`
+  /// and Meld must not generate it. See `UnitLanes::External`.
+  bool lanesAreExternal() const { return unitLanes_ == UnitLanes::External; }
 
   StringRef groupTableFor(AggregateOp aggregateOp) const { return chooseGroupTable_(aggregateOp); }
   /// The dictionary serving `domain`, or null where none is bound to it.
@@ -141,12 +146,18 @@ public:
   func::FuncOp emitOrLookupFunc(StringRef name, FunctionType signature,
                                 function_ref<void(Block *)> emitBody);
 
+  /// Adds a declaration of the function `name` to the module, with no body,
+  /// or returns the declaration if the module already has one. The function
+  /// has to be provided when the module is linked.
+  func::FuncOp declareOrLookupFunc(StringRef name, FunctionType signature);
+
 private:
   OpBuilder &builder_;
   Location loc_;
   ModuleOp module_;
   SymbolTable &planSymbols_;
   UnitTarget unitTarget_;
+  UnitLanes unitLanes_;
   const DictionaryMap *dictionaries_;
   const GroupTableChooser &chooseGroupTable_;
 

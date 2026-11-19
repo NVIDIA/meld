@@ -207,6 +207,13 @@ cl::opt<bool> printPtx("print-ptx",
 cl::opt<std::string>
     architecture("gpu-arch", cl::desc("The compute capability to compile PTX for, as in sm_80"),
                  cl::value_desc("sm_XX"), cl::init(defaultArchitecture));
+
+cl::opt<UnitLanes>
+    lanes("lanes", cl::desc("With --print-ptx, how a GPU thread gets the rows it processes"),
+          cl::init(UnitLanes::Grid),
+          cl::values(clEnumValN(UnitLanes::Grid, "grid", "From its position in the kernel's grid"),
+                     clEnumValN(UnitLanes::External, "external",
+                                "From a meld_thread_rows function that the caller links in")));
 #endif
 
 /// A dictionary read from a file, one string to a line, each string's code
@@ -298,7 +305,7 @@ int main(int argc, char **argv) {
   // what came out, so this happens before any table is opened.
   if (printPtx) {
     auto ptx = compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3,
-                            alwaysGroupTable(groupTable));
+                            alwaysGroupTable(groupTable), lanes);
     if (failed(ptx))
       return 1;
     llvm::outs() << *ptx;
