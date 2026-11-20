@@ -19,6 +19,12 @@
 
 #include "meld/Config.h"
 
+namespace mlir::meld {
+/// Declared in every build, so code that may run on a GPU can take a null
+/// one where there is none.
+class CudaDevice;
+} // namespace mlir::meld
+
 #if MELD_ENABLE_CUDA
 
 #include "meld/Execution/BoundTable.h"

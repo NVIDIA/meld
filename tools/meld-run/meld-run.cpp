@@ -149,6 +149,11 @@ cl::opt<bool> printFragmentCache("print-fragment-cache",
 
 cl::opt<bool> printInputs("print-inputs", cl::desc("Print the tables read, before running"));
 
+cl::opt<bool> buildJoinsFirst("build-joins-first",
+                              cl::desc("Build the tables the plan's joins pair against before "
+                                       "running, as a caller probing them over many runs would, "
+                                       "and hand them to the run"));
+
 #if MELD_ENABLE_CUDA
 cl::opt<int> device("device", cl::desc("The GPU the gpu target runs on, as the driver numbers it"),
                     cl::value_desc("n"), cl::init(0));
@@ -156,11 +161,6 @@ cl::opt<int> device("device", cl::desc("The GPU the gpu target runs on, as the d
 cl::opt<bool> deviceInputs("device-inputs",
                            cl::desc("Copy the tables read to the GPU before running, as a "
                                     "caller holding its columns there would bind them"));
-
-cl::opt<bool> buildJoinsFirst("build-joins-first",
-                              cl::desc("Build the tables the plan's joins pair against before "
-                                       "running, as a caller probing them over many runs would, "
-                                       "and hand them to the run"));
 
 cl::opt<bool> answerOnDevice("answer-on-device",
                              cl::desc("Leave each answer on the GPU, as a caller whose next step "

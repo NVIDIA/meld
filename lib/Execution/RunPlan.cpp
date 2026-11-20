@@ -1082,6 +1082,12 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
       inputs.push_back(std::move(*fragments));
     }
 
+#if MELD_ENABLE_CUDA
+    CudaDevice *device = unit->device;
+#else
+    CudaDevice *device = nullptr;
+#endif
+
     // Built before any launch and read by all of them, unless they were
     // built before the run.
     std::vector<BuildSideTable> built;
@@ -1093,7 +1099,7 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
         unit->joins.push_back(&table);
     } else {
       for (const BuildSide &side : shape.joins) {
-        auto table = joinTableOf(loc, shape, side, inputs[side.input], unit->device, options);
+        auto table = joinTableOf(loc, shape, side, inputs[side.input], device, options);
         if (failed(table))
           return failure();
         built.push_back(std::move(*table));
@@ -1104,7 +1110,7 @@ LogicalResult forEachRoot(const CompiledPlan &compiledPlan, const std::vector<Ro
     }
 
     for (auto [side, table] : llvm::zip_equal(shape.joins, unit->joins)) {
-      if (table->onDevice() && !unit->device)
+      if (table->onDevice() && !device)
         return emitError(loc) << "a join's table is on a GPU, which this run is not on";
 
       // A bucket of this table, not the input, is what sizes the answer:
