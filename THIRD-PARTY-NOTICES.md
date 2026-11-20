@@ -43,3 +43,25 @@ Software.
   `presto-native-execution/CMakeLists.txt`, `presto-native-execution/presto_cpp/main/CMakeLists.txt`
   and `presto-native-execution/presto_cpp/main/PrestoServer.cpp`. The lines the patch adds are
   Meld's, under Meld's licence.
+
+## Dependencies
+
+Meld builds against, links to or runs with the projects below. None of their code is included in
+this repository: each is found on the build machine, or downloaded into the build directory, and
+remains under its own licence. A binary distribution of Meld that bundles any of them must carry
+that project's notices as well.
+
+| Project | Licence | How Meld uses it |
+| --- | --- | --- |
+| [Apache Arrow](https://github.com/apache/arrow), including Arrow Compute, Flight and Flight SQL | Apache-2.0 | Found with `find_package`; linked |
+| [LLVM Project](https://github.com/llvm/llvm-project), including MLIR, lit and FileCheck | Apache-2.0 WITH LLVM-exception | Found with `find_package`; linked, and used to run the tests |
+| [DuckDB](https://github.com/duckdb/duckdb) | MIT | Found, or its release build downloaded by `apps/meld-sql/cmake/DuckDB.cmake`; linked by `meld-sql` and `meld-server` |
+| [DuckDB Substrait extension](https://github.com/substrait-io/duckdb-substrait-extension) | MIT | Installed by DuckDB from its community repository at run time |
+| [Velox](https://github.com/facebookincubator/velox) | Apache-2.0 | Built outside this repository; `apps/meld-velox/velox` is compiled into it |
+| [Presto](https://github.com/prestodb/presto) | Apache-2.0 | Built outside this repository, with `apps/meld-velox/presto/presto-meld.patch` applied |
+| [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit) | NVIDIA CUDA Toolkit End User License Agreement | Optional; found on the build machine |
+| [cuDF](https://github.com/rapidsai/cudf), [RMM](https://github.com/rapidsai/rmm), [KvikIO](https://github.com/rapidsai/kvikio), [rapids-logger](https://github.com/rapidsai/rapids-logger) | Apache-2.0 | Optional; found with `find_package`; linked |
+| [CCCL](https://github.com/NVIDIA/cccl) | Apache-2.0 WITH LLVM-exception, with parts under BSD-3-Clause | Optional; found with `find_package` for cuDF |
+| [NVTX](https://github.com/NVIDIA/NVTX) | Apache-2.0 WITH LLVM-exception | Optional; found with `find_package` for cuDF |
+| [nvCOMP](https://developer.nvidia.com/nvcomp) | NVIDIA Software License Agreement | Optional; found with `find_package` for cuDF |
+| [BS::thread_pool](https://github.com/bshoshany/thread-pool) | MIT | Optional; found with `find_package` for cuDF |

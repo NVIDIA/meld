@@ -1,6 +1,5 @@
 //===- AnswerDecode.h - The strings a root's codes stood for ----*- C++ -*-===//
 //
-// Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //

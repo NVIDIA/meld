@@ -1,6 +1,5 @@
 //===- EmitSite.h - What a unit lends the code written into it --*- C++ -*-===//
 //
-// Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //

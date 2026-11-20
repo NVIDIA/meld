@@ -1,6 +1,5 @@
 //===- LaunchAnswer.h - What one run of a unit came to ----------*- C++ -*-===//
 //
-// Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //

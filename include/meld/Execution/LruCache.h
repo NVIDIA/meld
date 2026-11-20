@@ -1,6 +1,5 @@
 //===- LruCache.h - What a residency keeps and what it drops ----*- C++ -*-===//
 //
-// Part of Meld, under the Apache License v2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
