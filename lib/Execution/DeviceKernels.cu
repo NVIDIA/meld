@@ -31,33 +31,10 @@ __device__ MeldThreadRows gridRows(int64_t end) { return {globalIndex(), globalS
 /// join table's buckets, is, which `DeviceKernels.cpp` sizes the grid by.
 constexpr int64_t claimRounds = 16;
 
-/// What the block's lanes before this one were given, added up, and what
-/// all of them were given in `total`. Every lane of the block has to call.
-__device__ int64_t blockExclusiveSum(int64_t value, int64_t &total) {
-  __shared__ int64_t perWarp[32];
-  unsigned lane = threadIdx.x & 31;
-  unsigned warp = threadIdx.x >> 5;
-
-  int64_t inclusive = value;
-  for (unsigned offset = 1; offset < 32; offset <<= 1) {
-    int64_t below = __shfl_up_sync(0xffffffffu, inclusive, offset);
-    if (lane >= offset)
-      inclusive += below;
-  }
-  if (lane == 31)
-    perWarp[warp] = inclusive;
-  __syncthreads();
-
-  int64_t before = 0;
-  total = 0;
-  for (unsigned each = 0; each < blockDim.x / 32; ++each) {
-    if (each < warp)
-      before += perWarp[each];
-    total += perWarp[each];
-  }
-  __syncthreads();
-  return before + inclusive - value;
-}
+/// The tile that the kernel's grid gives the calling thread's block, and the
+/// thread's place in the block. `DeviceKernels.cpp` launches one block per
+/// tile.
+__device__ MeldTileThread gridTile() { return {blockIdx.x, threadIdx.x, blockDim.x, claimRounds}; }
 
 } // namespace
 
@@ -77,14 +54,7 @@ __global__ void meld_copy_bits(const uint8_t *from, int64_t fromBit, int64_t row
 
 /// How many of tile `blockIdx.x`'s slots a group took, into `counts`.
 __global__ void meld_count_claims(const uint16_t *claims, int64_t slots, int64_t *counts) {
-  int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x * claimRounds;
-  int64_t taken = 0;
-  for (int64_t round = 0; round < claimRounds; ++round) {
-    int64_t slot = first + round * blockDim.x + threadIdx.x;
-    taken += __syncthreads_count(slot < slots && claims[slot] != 0);
-  }
-  if (threadIdx.x == 0)
-    counts[blockIdx.x] = taken;
+  meldCountClaims<MeldBlockBarrier>(claims, slots, counts, gridTile());
 }
 
 /// The row each slot's group goes to, in slot order from `starts[tile]`,
@@ -93,32 +63,7 @@ __global__ void meld_place_claims(const uint16_t *claims, int64_t slots, const i
                                   int64_t *rows) {
   __shared__ int64_t next;
   __shared__ int32_t perWarp[8];
-  if (threadIdx.x == 0)
-    next = starts[blockIdx.x];
-
-  unsigned lane = threadIdx.x & 31;
-  unsigned warp = threadIdx.x >> 5;
-  int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x * claimRounds;
-  for (int64_t round = 0; round < claimRounds; ++round) {
-    int64_t slot = first + round * blockDim.x + threadIdx.x;
-    bool taken = slot < slots && claims[slot] != 0;
-    unsigned ballot = __ballot_sync(0xffffffffu, taken);
-    if (lane == 0)
-      perWarp[warp] = __popc(ballot);
-    __syncthreads();
-
-    int64_t row = next + __popc(ballot & ((1u << lane) - 1));
-    for (unsigned before = 0; before < warp; ++before)
-      row += perWarp[before];
-    if (slot < slots)
-      rows[slot] = taken ? row : -1;
-    __syncthreads();
-
-    if (threadIdx.x == 0)
-      for (unsigned each = 0; each < blockDim.x / 32; ++each)
-        next += perWarp[each];
-    __syncthreads();
-  }
+  meldPlaceClaims<MeldBlockBarrier>(claims, slots, starts, rows, gridTile(), &next, perWarp);
 }
 
 /// Each taken slot's value of `bytes` bytes, moved to its row.
@@ -160,37 +105,8 @@ __global__ void meld_count_join_rows(MeldJoinFragment fragment, int32_t keyCount
 /// Of tile `blockIdx.x`'s buckets: the rows they hold, the most any one of
 /// them holds and how many hold anything, three words a tile in `sums`.
 __global__ void meld_sum_join_buckets(const int64_t *counts, int64_t buckets, int64_t *sums) {
-  __shared__ unsigned long long held;
-  __shared__ long long most;
-  __shared__ unsigned long long filled;
-  if (threadIdx.x == 0) {
-    held = 0;
-    most = 0;
-    filled = 0;
-  }
-  __syncthreads();
-
-  int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x * claimRounds;
-  unsigned long long lanesHeld = 0;
-  long long lanesMost = 0;
-  unsigned long long lanesFilled = 0;
-  for (int64_t round = 0; round < claimRounds; ++round) {
-    int64_t bucket = first + round * blockDim.x + threadIdx.x;
-    int64_t count = bucket < buckets ? counts[bucket] : 0;
-    lanesHeld += count;
-    lanesMost = count > lanesMost ? count : lanesMost;
-    lanesFilled += count > 0;
-  }
-  atomicAdd(&held, lanesHeld);
-  atomicMax(&most, lanesMost);
-  atomicAdd(&filled, lanesFilled);
-  __syncthreads();
-
-  if (threadIdx.x == 0) {
-    sums[3 * blockIdx.x] = static_cast<int64_t>(held);
-    sums[3 * blockIdx.x + 1] = most;
-    sums[3 * blockIdx.x + 2] = static_cast<int64_t>(filled);
-  }
+  __shared__ MeldSumJoinBucketsScratch scratch;
+  meldSumJoinBuckets<MeldBlockBarrier>(counts, buckets, sums, gridTile(), &scratch);
 }
 
 /// Where each bucket's ids start, from `starts[tile]` for tile
@@ -199,21 +115,8 @@ __global__ void meld_sum_join_buckets(const int64_t *counts, int64_t buckets, in
 /// where it ends.
 __global__ void meld_place_join_buckets(int64_t *counts, int64_t buckets, const int64_t *starts,
                                         int64_t *offsets) {
-  int64_t next = starts[blockIdx.x];
-  int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x * claimRounds;
-  for (int64_t round = 0; round < claimRounds; ++round) {
-    int64_t bucket = first + round * blockDim.x + threadIdx.x;
-    int64_t count = bucket < buckets ? counts[bucket] : 0;
-    int64_t total = 0;
-    int64_t start = next + blockExclusiveSum(count, total);
-    if (bucket < buckets) {
-      offsets[bucket] = start;
-      counts[bucket] = start;
-      if (bucket == buckets - 1)
-        offsets[buckets] = start + count;
-    }
-    next += total;
-  }
+  __shared__ int64_t perWarp[32];
+  meldPlaceJoinBuckets<MeldBlockBarrier>(counts, buckets, starts, offsets, gridTile(), perWarp);
 }
 
 /// Every row of `fragment`, the `index`th, that can pair, its id put in
