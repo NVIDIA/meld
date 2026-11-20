@@ -217,5 +217,5 @@ changed and the same expectations, so that a backend disagreeing with the others
 
 ## Licence
 
-Apache 2.0, in [LICENSE](./LICENSE). Meld adapts code from Apache-2.0-licensed projects, noted at
-the point of use.
+Apache 2.0, in [LICENSE](./LICENSE). Meld adapts code from the LLVM Project and Presto, which is
+listed, with its copyright and licence, in [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).

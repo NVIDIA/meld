@@ -2,7 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from MLIR's out-of-tree standalone example.
+# Adapted from MLIR's out-of-tree standalone example,
+# mlir/examples/standalone/test/lit.cfg.py, which is under this licence:
+#
+# Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-FileCopyrightText: Copyright (c) LLVM Project contributors.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 import os
 
