@@ -11,6 +11,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "meld/Runtime/DeviceFunctions.h"
 #include "meld/Runtime/JoinTable.h"
 
 #include <cstdint>
@@ -22,6 +23,9 @@ __device__ int64_t globalIndex() {
 }
 
 __device__ int64_t globalStride() { return static_cast<int64_t>(gridDim.x) * blockDim.x; }
+
+/// The rows below `end` that the kernel's grid gives the calling thread.
+__device__ MeldThreadRows gridRows(int64_t end) { return {globalIndex(), globalStride(), end}; }
 
 /// The rounds of a block's lanes a tile of a group table's slots, or of a
 /// join table's buckets, is, which `DeviceKernels.cpp` sizes the grid by.
@@ -55,16 +59,6 @@ __device__ int64_t blockExclusiveSum(int64_t value, int64_t &total) {
   return before + inclusive - value;
 }
 
-__device__ bool bitAt(const uint8_t *bits, int64_t index) {
-  return (bits[index >> 3] >> (index & 7)) & 1;
-}
-
-/// Sets a bit of a bitmap other lanes are setting bits of too. The bitmap
-/// is cleared beforehand and padded to a word.
-__device__ void setBit(uint32_t *bits, int64_t index) {
-  atomicOr(bits + (index >> 5), 1u << (index & 31));
-}
-
 } // namespace
 
 extern "C" {
@@ -72,9 +66,7 @@ extern "C" {
 /// `rows` bits from bit `fromBit` of `from`, set at bit `toBit` on of `to`.
 __global__ void meld_copy_bits(const uint8_t *from, int64_t fromBit, int64_t rows, uint32_t *to,
                                int64_t toBit) {
-  for (int64_t row = globalIndex(); row < rows; row += globalStride())
-    if (bitAt(from, fromBit + row))
-      setBit(to, toBit + row);
+  meldCopyBits(from, fromBit, to, toBit, gridRows(rows));
 }
 
 // A group table is compacted in three steps: each block counts the taken
@@ -132,60 +124,27 @@ __global__ void meld_place_claims(const uint16_t *claims, int64_t slots, const i
 /// Each taken slot's value of `bytes` bytes, moved to its row.
 __global__ void meld_gather_values(const uint8_t *from, const int64_t *rows, int64_t slots,
                                    uint8_t *to, int32_t bytes) {
-  for (int64_t slot = globalIndex(); slot < slots; slot += globalStride()) {
-    int64_t row = rows[slot];
-    if (row < 0)
-      continue;
-    switch (bytes) {
-    case 1:
-      to[row] = from[slot];
-      break;
-    case 2:
-      reinterpret_cast<uint16_t *>(to)[row] = reinterpret_cast<const uint16_t *>(from)[slot];
-      break;
-    case 4:
-      reinterpret_cast<uint32_t *>(to)[row] = reinterpret_cast<const uint32_t *>(from)[slot];
-      break;
-    case 8:
-      reinterpret_cast<uint64_t *>(to)[row] = reinterpret_cast<const uint64_t *>(from)[slot];
-      break;
-    default:
-      for (int32_t byte = 0; byte < bytes; ++byte)
-        to[row * bytes + byte] = from[slot * bytes + byte];
-    }
-  }
+  meldGatherValues(from, rows, to, bytes, gridRows(slots));
+}
+
+/// The length of each of the first `rows` string keys, or zero for a NULL
+/// key, into `lengths`.
+__global__ void meld_string_key_lengths(const MeldStringKey *keys, const uint8_t *validity,
+                                        int64_t rows, int32_t *lengths) {
+  meldStringKeyLengths(keys, validity, lengths, gridRows(rows));
+}
+
+/// The bytes of each of the first `rows` string keys, copied to where
+/// `offsets` puts them in `chars`.
+__global__ void meld_copy_string_keys(const MeldStringKey *keys, const int32_t *offsets,
+                                      int64_t rows, uint8_t *chars) {
+  meldCopyStringKeys(keys, offsets, chars, gridRows(rows));
 }
 
 /// Each taken slot's bit, set at its row of `to`, which arrives cleared.
-/// As `MeldStringKey`.
-struct StringKey {
-  const uint8_t *bytes;
-  int32_t length;
-  uint32_t hash;
-};
-
-__global__ void meld_string_key_lengths(const StringKey *keys, const uint8_t *validity,
-                                        int64_t rows, int32_t *lengths) {
-  for (int64_t row = globalIndex(); row < rows; row += globalStride())
-    lengths[row] = validity == nullptr || bitAt(validity, row) ? keys[row].length : 0;
-}
-
-__global__ void meld_copy_string_keys(const StringKey *keys, const int32_t *offsets, int64_t rows,
-                                      uint8_t *chars) {
-  for (int64_t row = globalIndex(); row < rows; row += globalStride()) {
-    int32_t length = offsets[row + 1] - offsets[row];
-    for (int32_t byte = 0; byte < length; ++byte)
-      chars[offsets[row] + byte] = keys[row].bytes[byte];
-  }
-}
-
 __global__ void meld_gather_bits(const uint8_t *from, const int64_t *rows, int64_t slots,
                                  uint32_t *to) {
-  for (int64_t slot = globalIndex(); slot < slots; slot += globalStride()) {
-    int64_t row = rows[slot];
-    if (row >= 0 && bitAt(from, slot))
-      setBit(to, row);
-  }
+  meldGatherBits(from, rows, to, gridRows(slots));
 }
 
 // A join's table, built as `buildJoinTable` builds one: count, scan, scatter.
@@ -195,11 +154,7 @@ __global__ void meld_gather_bits(const uint8_t *from, const int64_t *rows, int64
 __global__ void meld_count_join_rows(MeldJoinFragment fragment, int32_t keyCount,
                                      uint64_t nullSafeKeys, int64_t buckets,
                                      unsigned long long *counts) {
-  for (int64_t row = globalIndex(); row < fragment.rows; row += globalStride()) {
-    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, nullSafeKeys, buckets);
-    if (bucket >= 0)
-      atomicAdd(counts + bucket, 1ull);
-  }
+  meldCountJoinRows(fragment, keyCount, nullSafeKeys, buckets, counts, gridRows(fragment.rows));
 }
 
 /// Of tile `blockIdx.x`'s buckets: the rows they hold, the most any one of
@@ -266,11 +221,8 @@ __global__ void meld_place_join_buckets(int64_t *counts, int64_t buckets, const 
 __global__ void meld_scatter_join_rows(MeldJoinFragment fragment, int64_t index, int32_t keyCount,
                                        uint64_t nullSafeKeys, int64_t buckets,
                                        unsigned long long *next, int64_t *rowIds) {
-  for (int64_t row = globalIndex(); row < fragment.rows; row += globalStride()) {
-    int64_t bucket = meldJoinBucketOfRow(fragment, row, keyCount, nullSafeKeys, buckets);
-    if (bucket >= 0)
-      rowIds[atomicAdd(next + bucket, 1ull)] = meldJoinRowId(index, row);
-  }
+  meldScatterJoinRows(fragment, index, keyCount, nullSafeKeys, buckets, next, rowIds,
+                      gridRows(fragment.rows));
 }
 
 } // extern "C"
