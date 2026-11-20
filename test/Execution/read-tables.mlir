@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem.csv \
 // RUN:   --print-inputs | FileCheck %s
 

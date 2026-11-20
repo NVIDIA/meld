@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // REQUIRES: cuda
 //
 // Decimals on the GPU: read and written, the 128-bit literal among them,

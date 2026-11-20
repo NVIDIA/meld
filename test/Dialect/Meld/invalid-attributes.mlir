@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: meld-opt --split-input-file --verify-diagnostics %s
 
 // Substrait's UNSPECIFIED failure behaviour has no spelling here: a cast that

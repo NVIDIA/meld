@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- TPC-H Q6 in full, which is `tpch-q6.sql` with the date range it leaves
 -- out. The range turns no row away that the discount and the quantity do
 -- not turn away already, so the same number comes out: what it shows is

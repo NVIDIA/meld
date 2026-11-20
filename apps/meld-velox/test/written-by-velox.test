@@ -1,3 +1,7 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # A plan as the Velox half writes one: TPC-H Q6's filter and revenue,
 # grouped by supplier as a partial aggregation, over columns Velox can only
 # ever say may be NULL. Its literals are written as their bits, its four

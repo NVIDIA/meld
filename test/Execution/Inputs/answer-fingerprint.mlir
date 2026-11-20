@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Sums over the answer `gpu-answer-on-device.mlir` writes, which are the
 // same for the same rows in any order. A product of two of its columns, and
 // a sum over the rows a key picks, are different sums for rows whose

@@ -1,3 +1,7 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # A store is read through makeEncodedColumn, which turns away channels that
 # cannot hold the rows they are said to, and a scheme that does not encode
 # the column's type.

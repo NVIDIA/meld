@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Two roots over the same rows of the same table, which is two queries as
 // far as the caches are concerned: the second asks for every fragment
 // column the first one asked for.

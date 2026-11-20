@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Expressions in a projection: a CASE, which arrives as `meld.if_then`, and
 -- a boolean built out of comparisons. Two rows of the file are missing a
 -- value, so the answer is also a statement about three-valued logic: the

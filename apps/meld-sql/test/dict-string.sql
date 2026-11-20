@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Grouping on a column stored as codes. The file says which domain they
 -- came from, so the planner is told the column is text and plans the query
 -- over strings, while what Meld reads and groups is the integers. The

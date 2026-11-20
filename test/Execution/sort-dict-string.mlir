@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Ordering by a column stored as codes. A dictionary numbers a string when
 // it first arrives, so the least code is the string stored first and not
 // the one that sorts first — but the answer is ordered after the codes have

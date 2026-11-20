@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Grouping on two keys, with one of each aggregate Meld lowers. The file
 -- holds a missing quantity in the group keyed (1, 0), which is where `sum`
 -- and `count(*)` have to disagree: one skips the row and the other counts

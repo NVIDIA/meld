@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- A query that reads no column of the table it selects from. DuckDB numbers
 -- the fields of the project as though the scan beneath it produced nothing,
 -- and then writes a scan of the whole table, so the one number in the emit

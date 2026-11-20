@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Plans written for plain columns, run over encoded ones of a few rows to a
 // chunk, so that small inputs span several chunks and fragments start in
 // the middle of a column. Each answer is the one the plan checks plain.

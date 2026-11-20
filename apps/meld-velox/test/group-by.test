@@ -1,3 +1,7 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # A grouped aggregation through the C interface: the groups come back in
 # the order of their keys, as they do from Meld directly.
 

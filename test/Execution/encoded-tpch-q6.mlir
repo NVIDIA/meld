@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // TPC-H Q6 over a lineitem whose every column is encoded agrees with the
 // same lineitem plain, whole or in fragments. Prices are in cents and
 // discounts in percent, so the sum is exact and the answers are compared

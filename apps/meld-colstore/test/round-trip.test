@@ -1,3 +1,7 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # TPC-H Q6 over a store whose four columns are kept encoded, against the
 # same rows read plain from the file they were stored from. The plan reads
 # the columns as they are kept: nothing decodes them on the way in.

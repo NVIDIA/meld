@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: %python -c "print('k,v'); [print(f'{row % 3},{\"\" if row == 6 else 2000000000 - row}') for row in range(7)]" > %t.csv
 // RUN: meld-run %s --table t=%t.csv | FileCheck %s
 // RUN: meld-run %s --table t=%t.csv --chunk-rows 2 --jobs 3 | FileCheck %s

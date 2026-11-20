@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Two tables in the FROM clause and nothing relating them, which DuckDB
 -- plans as Substrait's `CrossRel` and Meld reads as `meld.cross_join`
 -- with no filter over it at all.

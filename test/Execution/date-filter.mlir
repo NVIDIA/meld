@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // A date range, which is the shape TPC-H asks about a shipping date with:
 // closed at the bottom and open at the top, so that two ranges meeting at a
 // day do not both hold it.

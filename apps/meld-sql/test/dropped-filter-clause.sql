@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- A FILTER on an aggregate, which DuckDB's Substrait producer leaves out of
 -- the plan rather than refusing to write one. The plan that comes back is a
 -- valid plan for a different query — the aggregate over every row — so

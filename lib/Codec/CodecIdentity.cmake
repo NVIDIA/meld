@@ -1,3 +1,7 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Writes OUT, defining MELD_CODEC_SOURCE_DIGEST as the SHA-256 of INPUTS,
 # each prefixed by its length. OUT is rewritten only when it changes.
 set(manifest "")

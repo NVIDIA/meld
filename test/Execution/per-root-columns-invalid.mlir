@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Two roots reading the one column of the one table at two types. A table
 // is bound once per name, so there is no file that could answer both: it
 // is the plan that is wrong, and it is said before anything is read.

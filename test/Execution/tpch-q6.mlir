@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // TPC-H Q6, without its date range: filter lineitem, multiply, sum. One
 // number comes out, and it is the same number however the input is split.
 

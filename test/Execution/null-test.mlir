@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: meld-run %s --table t.l=%S/Inputs/null-safe-left.csv | FileCheck %s
 // RUN: meld-run %s --table t.l=%S/Inputs/null-safe-left.csv \
 // RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s

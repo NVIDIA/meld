@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Sums over the answer `gpu-group-by-varchar.mlir` writes, the same for the
 // same rows in any order. The total a key picks out is wrong for keys whose
 // bytes or totals came apart.

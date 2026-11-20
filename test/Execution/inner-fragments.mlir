@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Only the table a root reads first is dealt out between the calls. Every
 // other goes to each call whole, and that it does so for a table of more
 // than one fragment is not shown yet, so such a table is turned away

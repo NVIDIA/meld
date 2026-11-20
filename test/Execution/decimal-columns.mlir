@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Decimal columns read and written as their unscaled values: a price of
 // 17954.55 at scale 2 goes through the unit as 1795455 and comes out as the
 // same digits. A quantity of 9 digits is held in 32 bits, and the literal

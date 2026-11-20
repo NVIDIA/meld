@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 meld.plan version "0.99.0" {
   meld.extension_urn @u3 "https://github.com/substrait-io/substrait/blob/main/extensions/functions_aggregate_generic.yaml"
   meld.extension_urn @u2 "https://github.com/substrait-io/substrait/blob/main/extensions/functions_arithmetic.yaml"

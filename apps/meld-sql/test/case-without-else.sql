@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- The rewrite the FILTER error asks for, which has to produce the number
 -- the FILTER would have. A CASE with no ELSE is NULL where the condition
 -- does not hold, and an aggregate skips NULL, so the two mean the same

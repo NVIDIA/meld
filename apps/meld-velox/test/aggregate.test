@@ -1,3 +1,7 @@
+# Part of Meld, under the Apache License v2.0.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # TPC-H Q6 without its date range, run through the C interface. The answer
 # is the one Meld's own run of the same plan checks for, however the rows
 # are cut into batches and however many calls read them.

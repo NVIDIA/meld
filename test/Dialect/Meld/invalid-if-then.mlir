@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: meld-opt --split-input-file --verify-diagnostics %s
 
 // expected-error @+1 {{'meld.if_then' op expected the condition of clause 0 to be of type i1 or !meld.nullable<i1>, got 'i64'}}

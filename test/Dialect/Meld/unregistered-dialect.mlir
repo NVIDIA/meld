@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Meld's driver registers the dialects Meld writes and the ones it lowers
 // into, and nothing else, so an op from any other dialect is an error rather
 // than something that silently round-trips.

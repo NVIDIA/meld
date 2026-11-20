@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Arrow in and Arrow out, in one piece: the first query writes its result
 -- as Arrow IPC and the second reads that file as a table, so the columns
 -- the second query binds are the ones the first one named and at the types

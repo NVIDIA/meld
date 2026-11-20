@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // A plan's result is Arrow, and Arrow is what a plan reads, so one plan's
 // output is another's input with nothing in between. That is what makes it
 // possible to hand the buffers of one execution unit to the next.

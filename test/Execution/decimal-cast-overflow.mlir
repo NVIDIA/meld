@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: meld-run %s --table t=%S/Inputs/decimal-cast-fits.csv | FileCheck %s
 // RUN: not meld-run %s --table t=%S/Inputs/decimal-cast-overflow-finer.csv 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=OVERFLOW

@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- TPC-H Q6 as a query, over the rows Meld's own `test/Execution/tpch-q6.mlir`
 -- runs its hand-written plan over. The same number has to come out, however
 -- the input is split, and whatever the plan looks like on the way.

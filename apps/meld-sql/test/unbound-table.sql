@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- A table the query reads and no `--table` binds. There is nothing to read
 -- the columns of, so DuckDB never hears of the table and the query fails to
 -- bind, which is the error a reader of the query would expect.

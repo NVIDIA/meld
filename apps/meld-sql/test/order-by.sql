@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Sorting on two keys in opposite directions, then skipping a row and
 -- keeping a few. The file is unsorted on both, so an answer in this order
 -- is one the query produced and not one the file handed over.

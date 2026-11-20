@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- A date range on its own, so that the dates are what decide the answer
 -- rather than riding along with a discount and a quantity that would have
 -- turned the same rows away.

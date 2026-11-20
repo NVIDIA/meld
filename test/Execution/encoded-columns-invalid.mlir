@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // What --encode turns away, over date-filter.mlir and hash-join.mlir.
 
 // RUN: not meld-run %S/date-filter.mlir --table tpch.lineitem=%S/Inputs/lineitem.csv \

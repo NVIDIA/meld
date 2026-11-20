@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Two roots over the same table, each grouping by a dense column of its
 // own: months run from 1 to 12 and quarters from 1 to 4. Neither root
 // says so, and one registration serves both — the range each is sized

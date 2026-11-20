@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- What a query turns into, so that the shape of it is a thing the tests
 -- state rather than a thing only the answer implies. The table named is the
 -- one bound, at the types its file holds; the filter and the projection are

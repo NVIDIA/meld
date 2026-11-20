@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- What a column of codes cannot be asked for yet. Each is refused rather
 -- than answered with the codes, which is the whole of what matters about
 -- them: a query that is not run is one to come back to, and a column of

@@ -1,3 +1,7 @@
+-- Part of Meld, under the Apache License v2.0.
+-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
 -- SELECT DISTINCT, which is a grouping on every column and no aggregate.
 -- The grouping is written as a reference to an expression DuckDB lists
 -- beside the relation rather than inline, and the reference says which

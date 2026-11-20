@@ -1,3 +1,7 @@
+// Part of Meld, under the Apache License v2.0.
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // RUN: not meld-run %s \
 // RUN:   --table w0=%S/Inputs/counting.csv \
 // RUN:   --table w1=%S/Inputs/counting.csv \
