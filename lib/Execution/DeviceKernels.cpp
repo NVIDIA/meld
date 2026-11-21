@@ -101,6 +101,17 @@ int64_t gridFor(int64_t rows) {
 /// lanes.
 class KernelRunner final : public DeviceRunner {
 public:
+  UnitLanes unitLanes() const override { return UnitLanes::Grid; }
+
+  arrow::Result<std::shared_ptr<void>> loadUnits(const std::string &ptx, StringRef card) override {
+    return loadUnitsAsModule(ptx, card);
+  }
+
+  arrow::Status runUnit(void *units, StringRef unit, unsigned gridSize, unsigned blockSize,
+                        ArrayRef<Argument> arguments) override {
+    return launchUnit(units, unit, gridSize, blockSize, arguments);
+  }
+
   arrow::Status runOverRows(StringRef kernel, int64_t rows, ArrayRef<Argument> arguments,
                             void *stream) override {
     return launch(kernel, gridFor(rows), arguments, stream);

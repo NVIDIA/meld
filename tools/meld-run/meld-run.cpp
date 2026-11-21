@@ -208,6 +208,19 @@ private:
 /// the order the run handed it over.
 class ListingRunner : public DeviceRunner {
 public:
+  UnitLanes unitLanes() const override { return defaultDeviceRunner().unitLanes(); }
+
+  arrow::Result<std::shared_ptr<void>> loadUnits(const std::string &ptx, StringRef card) override {
+    work_ += "load units\n";
+    return defaultDeviceRunner().loadUnits(ptx, card);
+  }
+
+  arrow::Status runUnit(void *units, StringRef unit, unsigned gridSize, unsigned blockSize,
+                        ArrayRef<Argument> arguments) override {
+    work_ += "run unit " + unit.str() + ", " + std::to_string(arguments.size()) + " arguments\n";
+    return defaultDeviceRunner().runUnit(units, unit, gridSize, blockSize, arguments);
+  }
+
   arrow::Status runOverRows(StringRef kernel, int64_t rows, ArrayRef<Argument> arguments,
                             void *stream) override {
     list(kernel, rows, "rows", arguments);

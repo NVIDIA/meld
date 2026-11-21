@@ -20,6 +20,7 @@
 #include "meld/Execution/CpuLaunchExecutor.h"
 #include "meld/Execution/CudaDevice.h"
 #include "meld/Execution/CudfRunner.h"
+#include "meld/Execution/DeviceRunner.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Execution/GroupTable.h"
@@ -1229,7 +1230,7 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
       return emitError(module.getLoc()) << opened.status().message();
     compiledPlan.gpuDevice = std::move(*opened);
     auto ptx = compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries,
-                            /*optimise=*/3, options.chooseGroupTable);
+                            /*optimise=*/3, options.chooseGroupTable, deviceRunner().unitLanes());
     if (failed(ptx))
       return failure();
     if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())

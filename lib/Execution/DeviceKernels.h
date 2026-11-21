@@ -20,6 +20,7 @@
 
 #include "meld/Execution/BoundTable.h"
 #include "meld/Execution/DeviceAnswer.h"
+#include "meld/Execution/DeviceRunner.h"
 #include "meld/Runtime/JoinTable.h"
 
 #include "mlir/Support/LLVM.h"
@@ -35,6 +36,16 @@ struct DeviceWork {
   DeviceAllocator *allocator = &defaultDeviceAllocator();
   void *stream = nullptr;
 };
+
+/// The compiled units in `ptx`, linked for the card `card` names and loaded
+/// on it as a module, which is unloaded when what is returned is let go of.
+/// The card's context has to be current.
+arrow::Result<std::shared_ptr<void>> loadUnitsAsModule(const std::string &ptx, StringRef card);
+
+/// Launches kernel `unit` of `module`, which `loadUnitsAsModule` returned,
+/// and waits for it.
+arrow::Status launchUnit(void *module, StringRef unit, unsigned gridSize, unsigned blockSize,
+                         ArrayRef<DeviceRunner::Argument> arguments);
 
 /// `bytes` of cleared device memory, padded to a word.
 arrow::Result<DataBuffer> zeroedOnDevice(const DeviceWork &work, int64_t bytes);

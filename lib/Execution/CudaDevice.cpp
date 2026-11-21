@@ -670,7 +670,7 @@ struct KernelAnswer {
 
 /// Runs `function` over every fragment of `inputs`, writing into
 /// `outputs` and reading its literals from `literals`.
-arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &inputs,
+arrow::Result<KernelAnswer> launch(void *units, StringRef unit, const DeviceFragments &inputs,
                                    const DeviceJoinTables &joins, const DeviceTable &outputs,
                                    int64_t outputCapacity, GpuLaunchShape shape,
                                    ArrayRef<uint8_t> literals, DeviceAllocator &allocator) {
@@ -704,23 +704,19 @@ arrow::Result<KernelAnswer> launch(CUfunction function, const DeviceFragments &i
   CUdeviceptr outputTablePointer = outputTable.address();
   CUdeviceptr writtenRowsPointer = writtenRows.address();
   CUdeviceptr statusPointer = status.address();
-  void *arguments[] = {&start,
-                       &stride,
-                       &fragmentCountsPointer,
-                       &literalPointer,
-                       &inputTablePointer,
-                       &inputRowsPointer,
-                       &joinTablePointer,
-                       &outputTablePointer,
-                       &writtenRowsPointer,
-                       &outputCapacity,
-                       &statusPointer};
-
-  MELD_CUDA_RETURN_NOT_OK(cuLaunchKernel(function, shape.gridSize, 1, 1, shape.blockSize, 1, 1,
-                                         /*sharedMemBytes=*/0, /*stream=*/nullptr, arguments,
-                                         nullptr),
-                          "launch a compiled unit");
-  MELD_CUDA_RETURN_NOT_OK(cuCtxSynchronize(), "finish a launch");
+  DeviceRunner::Argument arguments[] = {{&start, sizeof(start)},
+                                        {&stride, sizeof(stride)},
+                                        {&fragmentCountsPointer, sizeof(fragmentCountsPointer)},
+                                        {&literalPointer, sizeof(literalPointer)},
+                                        {&inputTablePointer, sizeof(inputTablePointer)},
+                                        {&inputRowsPointer, sizeof(inputRowsPointer)},
+                                        {&joinTablePointer, sizeof(joinTablePointer)},
+                                        {&outputTablePointer, sizeof(outputTablePointer)},
+                                        {&writtenRowsPointer, sizeof(writtenRowsPointer)},
+                                        {&outputCapacity, sizeof(outputCapacity)},
+                                        {&statusPointer, sizeof(statusPointer)}};
+  ARROW_RETURN_NOT_OK(
+      deviceRunner().runUnit(units, unit, shape.gridSize, shape.blockSize, arguments));
 
   KernelAnswer answer;
   MELD_CUDA_RETURN_NOT_OK(
@@ -894,7 +890,9 @@ GpuLaunchShape GpuLaunchShape::resolve(int64_t rows) const {
 struct CudaDevice::State {
   CUdevice device = 0;
   CUcontext context = nullptr;
-  CUmodule module = nullptr;
+
+  /// The plan's compiled units, as the runner in use made them ready.
+  std::shared_ptr<void> units;
   int major = 0;
   int minor = 0;
 
@@ -971,8 +969,7 @@ void DeviceFragmentCache::clear() {
 CudaDevice::CudaDevice(std::unique_ptr<State> state) : state(std::move(state)) {}
 
 CudaDevice::~CudaDevice() {
-  if (state->module)
-    cuModuleUnload(state->module);
+  state->units.reset();
   if (state->context)
     cuDevicePrimaryCtxRelease(state->device);
 }
@@ -1029,11 +1026,10 @@ std::string CudaDevice::architecture() const {
   return "sm_" + std::to_string(state->major) + std::to_string(state->minor);
 }
 
-arrow::Status CudaDevice::load(const std::string &ptx) {
-  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
-
+arrow::Result<std::shared_ptr<void>> mlir::meld::loadUnitsAsModule(const std::string &ptx,
+                                                                   StringRef card) {
   // Assembling PTX for a card is the long half of loading a plan onto it, cache it.
-  std::string key = state->uuid + "\n" + ptx;
+  std::string key = card.str() + "\n" + ptx;
 
   std::optional<std::string> cubin;
   {
@@ -1049,8 +1045,33 @@ arrow::Status CudaDevice::load(const std::string &ptx) {
     assembledImages->byPtx.try_emplace(key, *cubin);
   }
 
-  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&state->module, cubin->data()),
-                          "load the compiled plan");
+  CUmodule module = nullptr;
+  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&module, cubin->data()), "load the compiled plan");
+  return std::shared_ptr<void>(module,
+                               [](void *loaded) { cuModuleUnload(static_cast<CUmodule>(loaded)); });
+}
+
+arrow::Status mlir::meld::launchUnit(void *module, StringRef unit, unsigned gridSize,
+                                     unsigned blockSize,
+                                     ArrayRef<DeviceRunner::Argument> arguments) {
+  CUfunction function = nullptr;
+  MELD_CUDA_RETURN_NOT_OK(
+      cuModuleGetFunction(&function, static_cast<CUmodule>(module), unit.str().c_str()),
+      "find a compiled unit");
+  SmallVector<void *, 12> pointers;
+  for (const DeviceRunner::Argument &argument : arguments)
+    pointers.push_back(const_cast<void *>(argument.bytes));
+  MELD_CUDA_RETURN_NOT_OK(cuLaunchKernel(function, gridSize, 1, 1, blockSize, 1, 1,
+                                         /*sharedMemBytes=*/0, /*stream=*/nullptr, pointers.data(),
+                                         nullptr),
+                          "launch a compiled unit");
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSynchronize(), "finish a launch");
+  return arrow::Status::OK();
+}
+
+arrow::Status CudaDevice::load(const std::string &ptx) {
+  MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(state->context), "use a context");
+  ARROW_ASSIGN_OR_RAISE(state->units, deviceRunner().loadUnits(ptx, state->uuid));
   return arrow::Status::OK();
 }
 
@@ -1154,13 +1175,10 @@ CudaLaunchExecutor::runKernel(StringRef kernel, GpuLaunchShape shape, ArrayRef<u
   const CudaDevice::State &card = *state->device->state;
   MELD_CUDA_RETURN_NOT_OK(cuCtxSetCurrent(card.context), "use a context");
 
-  CUfunction function = nullptr;
-  MELD_CUDA_RETURN_NOT_OK(cuModuleGetFunction(&function, card.module, kernel.str().c_str()),
-                          "find a compiled unit");
-
   ARROW_ASSIGN_OR_RAISE(KernelAnswer answer,
-                        launch(function, state->inputs, state->joins, state->outputs.device,
-                               state->capacity, shape, literals, *card.allocator));
+                        launch(card.units.get(), kernel, state->inputs, state->joins,
+                               state->outputs.device, state->capacity, shape, literals,
+                               *card.allocator));
   if (answer.status != meldStatusOk)
     return LaunchIncomplete{answer.status};
 
