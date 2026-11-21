@@ -14,6 +14,7 @@
 
 #include "meld/Execution/BuildSideTable.h"
 #include "meld/Execution/DeviceMemory.h"
+#include "meld/Execution/DeviceRunner.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 #include "meld/Execution/FragmentCache.h"
 #include "meld/Runtime/DeviceRuntime.h"
@@ -132,7 +133,9 @@ arrow::Result<DeviceMemory> DeviceMemory::reserve(int64_t bytes, DeviceAllocator
 /// the last few bits of a bitmap reads nothing undefined.
 arrow::Result<DeviceMemory> DeviceMemory::zeroed(int64_t bytes, DeviceAllocator &allocator) {
   ARROW_ASSIGN_OR_RAISE(DeviceMemory memory, reserve(bytes, allocator));
-  MELD_CUDA_RETURN_NOT_OK(cuMemsetD8(memory.address_, 0, memory.reserved_), "clear a buffer on");
+  ARROW_RETURN_NOT_OK(deviceRunner().clear(reinterpret_cast<void *>(memory.address_),
+                                           memory.reserved_, /*stream=*/nullptr));
+  ARROW_RETURN_NOT_OK(deviceRunner().wait(/*stream=*/nullptr));
   return memory;
 }
 

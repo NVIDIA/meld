@@ -17,6 +17,7 @@
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/BoundTable.h"
 #include "meld/Execution/DeviceAnswer.h"
+#include "meld/Execution/DeviceRunner.h"
 #include "meld/Execution/Dictionary.h"
 #include "meld/Execution/EncodedColumn.h"
 #include "meld/Execution/FragmentCache.h"
@@ -172,6 +173,11 @@ cl::opt<bool> printDeviceMemory("print-device-memory",
                                          "this tool's, as a system Meld runs inside would hand "
                                          "its own, and report what it gave and got back"));
 
+cl::opt<bool> printDeviceWork("print-device-work",
+                              cl::desc("Run on the GPU with a runner of this tool's, as a system "
+                                       "that carries Meld's device work out itself would set, "
+                                       "and list the work the run handed it"));
+
 /// Meld's own memory, counted: how many reservations were asked for and
 /// how many are still out.
 class CountingAllocator : public DeviceAllocator {
@@ -196,6 +202,43 @@ public:
 private:
   int64_t allocations_ = 0;
   int64_t held_ = 0;
+};
+
+/// Meld's own runner, listed: each piece of work a run hands its runner, in
+/// the order the run handed it over.
+class ListingRunner : public DeviceRunner {
+public:
+  arrow::Status runOverRows(StringRef kernel, int64_t rows, ArrayRef<Argument> arguments,
+                            void *stream) override {
+    list(kernel, rows, "rows", arguments);
+    return defaultDeviceRunner().runOverRows(kernel, rows, arguments, stream);
+  }
+
+  arrow::Status runOverTiles(StringRef kernel, int64_t tiles, int64_t tileSlots,
+                             ArrayRef<Argument> arguments, void *stream) override {
+    list(kernel, tiles, ("tiles of " + std::to_string(tileSlots)).c_str(), arguments);
+    return defaultDeviceRunner().runOverTiles(kernel, tiles, tileSlots, arguments, stream);
+  }
+
+  arrow::Status clear(void *memory, int64_t bytes, void *stream) override {
+    work_ += "clear " + std::to_string(bytes) + " bytes\n";
+    return defaultDeviceRunner().clear(memory, bytes, stream);
+  }
+
+  arrow::Status wait(void *stream) override {
+    work_ += "wait\n";
+    return defaultDeviceRunner().wait(stream);
+  }
+
+  std::string report() const { return "device work:\n" + work_; }
+
+private:
+  void list(StringRef kernel, int64_t count, const char *unit, ArrayRef<Argument> arguments) {
+    work_ += "run " + kernel.str() + " over " + std::to_string(count) + " " + unit + ", " +
+             std::to_string(arguments.size()) + " arguments\n";
+  }
+
+  std::string work_;
 };
 #endif
 
@@ -478,6 +521,9 @@ int main(int argc, char **argv) {
   CountingAllocator counted;
   if (printDeviceMemory)
     options.deviceAllocator = &counted;
+  ListingRunner listed;
+  if (printDeviceWork)
+    setDeviceRunner(&listed);
 #endif
   if (buildJoinsFirst) {
     auto built = buildJoinTables(*module, *inputs, tables, dictionaries, options);
@@ -536,6 +582,8 @@ int main(int argc, char **argv) {
 #if MELD_ENABLE_CUDA
   if (printDeviceMemory)
     llvm::outs() << counted.report();
+  if (printDeviceWork)
+    llvm::outs() << listed.report();
 #endif
 
   return 0;
