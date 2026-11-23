@@ -38,6 +38,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/ThreadPool.h"
 
@@ -47,7 +48,9 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1214,28 +1217,71 @@ FailureOr<DeviceAnswer> answerOnDevice(Location loc, CudaDevice &device, const R
 }
 #endif
 
-FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictionaries,
-                                    const RunOptions &options) {
-  CompiledPlan compiledPlan;
+/// What a plan lowered to: its code, and the literal buffers that make the
+/// code this plan's.
+struct LoweredPlan {
+  std::shared_ptr<JitEngine> engine;
+  std::string ptx;
+  std::vector<LiteralBuffer> literals;
+};
+
+/// The plans lowered so far, by what their lowering read. Lowering a plan
+/// costs far more than running it over a batch, and a plan is run over
+/// every batch of its query.
+struct LoweredPlanCache {
+  std::mutex mutex;
+  llvm::StringMap<std::shared_ptr<const LoweredPlan>> byPlan;
+};
+
+llvm::ManagedStatic<LoweredPlanCache> loweredPlans;
+
+/// Everything lowering `module` reads, or nothing for a plan with
+/// dictionaries, which are not keyed.
+std::optional<std::string> loweredPlanKey(ModuleOp module, const DictionaryMap &dictionaries,
+                                          const RunOptions &options, StringRef architecture) {
+  if (!dictionaries.empty())
+    return std::nullopt;
+  std::string key;
+  llvm::raw_string_ostream stream(key);
+  stream << targetName(options.target) << ' ' << architecture;
+  // The runner in use can be changed, and how a unit's lanes are found is
+  // in the code lowered for it.
+  if (options.target == Target::Gpu)
+    stream << ' ' << static_cast<int>(deviceRunner().unitLanes());
+  stream << '\n';
+  module.walk([&](AggregateOp aggregateOp) {
+    stream << (options.chooseGroupTable ? options.chooseGroupTable(aggregateOp) : "-") << '\n';
+  });
+  module.print(stream, OpPrintingFlags().assumeVerified());
+  return key;
+}
+
+FailureOr<std::shared_ptr<const LoweredPlan>> lowerPlan(ModuleOp module,
+                                                        const DictionaryMap &dictionaries,
+                                                        const RunOptions &options,
+                                                        StringRef architecture) {
+  auto key = loweredPlanKey(module, dictionaries, options, architecture);
+  if (key) {
+    std::lock_guard<std::mutex> held(loweredPlans->mutex);
+    auto cached = loweredPlans->byPlan.find(*key);
+    if (cached != loweredPlans->byPlan.end())
+      return cached->second;
+  }
+
+  auto lowered = std::make_shared<LoweredPlan>();
   if (options.target == Target::Cpu) {
     auto compiled =
         JitEngine::compile(module, &dictionaries, /*optimise=*/3, options.chooseGroupTable);
     if (failed(compiled))
       return failure();
-    compiledPlan.engine = std::move(*compiled);
+    lowered->engine = std::move(*compiled);
   } else {
 #if MELD_ENABLE_CUDA
-    auto opened = CudaDevice::open(options.device, options.deviceAllocator);
-    if (!opened.ok())
-      return emitError(module.getLoc()) << opened.status().message();
-    compiledPlan.gpuDevice = std::move(*opened);
-    auto ptx = compileToPtx(module, compiledPlan.gpuDevice->architecture(), &dictionaries,
-                            /*optimise=*/3, options.chooseGroupTable, deviceRunner().unitLanes());
+    auto ptx = compileToPtx(module, architecture, &dictionaries, /*optimise=*/3,
+                            options.chooseGroupTable, deviceRunner().unitLanes());
     if (failed(ptx))
       return failure();
-    if (arrow::Status status = compiledPlan.gpuDevice->load(*ptx); !status.ok())
-      return emitError(module.getLoc()) << status.message();
-    compiledPlan.gpuLaunchShape = GpuLaunchShape{options.blockSize, options.gridSize};
+    lowered->ptx = std::move(*ptx);
 #else
     llvm_unreachable("an unavailable target was reported as available");
 #endif
@@ -1244,7 +1290,40 @@ FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictio
   // After the lowering, which is what settles the slots. The code that
   // came back may have been compiled for another plan; this buffer is
   // what makes it this one's.
-  compiledPlan.literals = literalBuffersOf(module);
+  lowered->literals = literalBuffersOf(module);
+
+  if (!key)
+    return std::shared_ptr<const LoweredPlan>(std::move(lowered));
+  std::lock_guard<std::mutex> held(loweredPlans->mutex);
+  return loweredPlans->byPlan.try_emplace(*key, std::move(lowered)).first->second;
+}
+
+FailureOr<CompiledPlan> compilePlan(ModuleOp module, const DictionaryMap &dictionaries,
+                                    const RunOptions &options) {
+  CompiledPlan compiledPlan;
+  std::string architecture;
+#if MELD_ENABLE_CUDA
+  if (options.target == Target::Gpu) {
+    auto opened = CudaDevice::open(options.device, options.deviceAllocator);
+    if (!opened.ok())
+      return emitError(module.getLoc()) << opened.status().message();
+    compiledPlan.gpuDevice = std::move(*opened);
+    compiledPlan.gpuLaunchShape = GpuLaunchShape{options.blockSize, options.gridSize};
+    architecture = compiledPlan.gpuDevice->architecture();
+  }
+#endif
+
+  auto lowered = lowerPlan(module, dictionaries, options, architecture);
+  if (failed(lowered))
+    return failure();
+  compiledPlan.engine = (*lowered)->engine;
+#if MELD_ENABLE_CUDA
+  if (compiledPlan.gpuDevice) {
+    if (arrow::Status status = compiledPlan.gpuDevice->load((*lowered)->ptx); !status.ok())
+      return emitError(module.getLoc()) << status.message();
+  }
+#endif
+  compiledPlan.literals = (*lowered)->literals;
   return compiledPlan;
 }
 
