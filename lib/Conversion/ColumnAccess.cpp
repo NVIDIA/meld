@@ -102,8 +102,28 @@ func::FuncOp ColumnAccess::storeBitFunc() {
           Value mask = builder_.create<arith::ShLIOp>(loc_, context_.oneOf(i32), shift);
           Value bits = builder_.create<arith::SelectOp>(loc_, value, mask, context_.zeroOf(i32));
 
-          builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
-                                             LLVM::AtomicOrdering::monotonic);
+          // A launch only ever sets bits, so where the word has the bit
+          // already, or there is no bit to set, the atomic is skipped. Many
+          // rows of a group set the same bit of a word 32 slots share.
+          Value word = builder_.create<LLVM::LoadOp>(loc_, i32, wordPointer, /*alignment=*/4,
+                                                     /*isVolatile=*/false,
+                                                     /*isNonTemporal=*/false,
+                                                     /*isInvariant=*/false,
+                                                     /*isInvariantGroup=*/false,
+                                                     LLVM::AtomicOrdering::monotonic);
+          Value unset = builder_.create<arith::AndIOp>(
+              loc_, bits,
+              builder_.create<arith::XOrIOp>(
+                  loc_, word, context_.constantOf(builder_.getIntegerAttr(i32, -1))));
+          Value needed = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, unset,
+                                                        context_.zeroOf(i32));
+          auto ifOp = builder_.create<scf::IfOp>(loc_, needed, /*withElseRegion=*/false);
+          {
+            OpBuilder::InsertionGuard guard(builder_);
+            builder_.setInsertionPointToStart(ifOp.thenBlock());
+            builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, wordPointer, bits,
+                                               LLVM::AtomicOrdering::monotonic);
+          }
           builder_.create<func::ReturnOp>(loc_);
           return;
         }

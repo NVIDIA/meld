@@ -66,6 +66,11 @@ using ClaimRef = cuda::atomic_ref<MeldSlotClaim, cuda::thread_scope_device>;
 MELD_RT bool takeSlot(const MeldGroupTable &table, int64_t slot) {
   MeldSlotClaim *claim = static_cast<MeldSlotClaim *>(table.claims) + slot;
 
+  // Most rows meet a slot some group holds already, which a load tells
+  // without the atomic taking a slot costs.
+  if (ClaimRef{*claim}.load(cuda::memory_order_acquire) == slotReady)
+    return false;
+
   // One indivisible step that both takes the slot and says it is taken, so
   // that two lanes cannot both believe they took it.
   if (atomicCAS(claim, slotEmpty, slotFilling) == slotEmpty)
