@@ -899,13 +899,15 @@ arrow::Result<std::string> linkForDevice(const std::string &ptx) {
   return assembleForCurrentCard(modules);
 }
 
-/// The key is PTX combined with the card itself (not the kind of card).
-struct CubinCache {
+/// The plans loaded onto cards, keyed by the card itself (not the kind of
+/// card) and the PTX. A module stays loaded for the life of the process;
+/// it goes with the card's primary context.
+struct ModuleCache {
   std::mutex mutex;
-  llvm::StringMap<std::string> byPtx;
+  llvm::StringMap<CUmodule> byPtx;
 };
 
-llvm::ManagedStatic<CubinCache> assembledImages;
+llvm::ManagedStatic<ModuleCache> loadedModules;
 
 } // namespace
 
@@ -1098,27 +1100,28 @@ arrow::Result<std::string> mlir::meld::assembleForCurrentCard(ArrayRef<PtxModule
 
 arrow::Result<std::shared_ptr<void>> mlir::meld::loadUnitsAsModule(const std::string &ptx,
                                                                    StringRef card) {
-  // Assembling PTX for a card is the long half of loading a plan onto it, cache it.
+  // Assembling PTX for a card and loading the image both take milliseconds,
+  // which a plan run once per batch would pay every batch.
   std::string key = card.str() + "\n" + ptx;
-
-  std::optional<std::string> cubin;
+  // The cache holds the module, so what a run is handed does not unload it.
+  auto lent = [](CUmodule module) { return std::shared_ptr<void>(module, [](void *) {}); };
   {
-    std::lock_guard<std::mutex> held(assembledImages->mutex);
-    auto cached = assembledImages->byPtx.find(key);
-    if (cached != assembledImages->byPtx.end())
-      cubin = cached->second;
+    std::lock_guard<std::mutex> held(loadedModules->mutex);
+    auto cached = loadedModules->byPtx.find(key);
+    if (cached != loadedModules->byPtx.end())
+      return lent(cached->second);
   }
 
-  if (!cubin) {
-    ARROW_ASSIGN_OR_RAISE(cubin, linkForDevice(ptx));
-    std::lock_guard<std::mutex> held(assembledImages->mutex);
-    assembledImages->byPtx.try_emplace(key, *cubin);
-  }
-
+  ARROW_ASSIGN_OR_RAISE(std::string cubin, linkForDevice(ptx));
   CUmodule module = nullptr;
-  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&module, cubin->data()), "load the compiled plan");
-  return std::shared_ptr<void>(module,
-                               [](void *loaded) { cuModuleUnload(static_cast<CUmodule>(loaded)); });
+  MELD_CUDA_RETURN_NOT_OK(cuModuleLoadData(&module, cubin.data()), "load the compiled plan");
+
+  std::lock_guard<std::mutex> held(loadedModules->mutex);
+  auto [entry, inserted] = loadedModules->byPtx.try_emplace(key, module);
+  // Another run loaded the same plan meanwhile; theirs is the one kept.
+  if (!inserted)
+    MELD_CUDA_RETURN_NOT_OK(cuModuleUnload(module), "unload a plan loaded twice");
+  return lent(entry->second);
 }
 
 arrow::Status mlir::meld::launchUnit(void *module, StringRef unit, unsigned gridSize,
