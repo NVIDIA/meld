@@ -120,6 +120,12 @@ struct RunOptions {
   /// own: the hash table rounds it up to a power of two.
   int64_t groupTableSlots = 0;
 
+  /// The groups a grouped unit is expected to meet over all the tables it
+  /// is run over, as the caller estimates them, or zero for no estimate.
+  /// A launch's table starts with room for as many of them as its rows can
+  /// hold, where that is more than it would start with otherwise.
+  int64_t expectedGroups = 0;
+
   GroupTableChooser chooseGroupTable = alwaysGroupTable(openAddressingGroupTableKind);
 
   /// How many bytes of fragment columns to keep in this machine's memory,

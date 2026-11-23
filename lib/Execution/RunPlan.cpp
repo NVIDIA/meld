@@ -242,6 +242,9 @@ struct CompiledUnit {
   int64_t groupTableSlots = 0;
   StringRef groupTable;
 
+  /// What `RunOptions::expectedGroups` estimated, or nothing.
+  int64_t expectedGroups = 0;
+
   /// The columns the unit groups by, as the tables they were read from
   /// describe them, which is what a group table is told about its keys.
   SmallVector<std::shared_ptr<arrow::Field>> keyFields;
@@ -341,9 +344,10 @@ runOverRoomEnough(const CompiledUnit &unit, const Launch &launch, int64_t lanes,
       return arrow::Status::NotImplemented(
           targetName(target).str(), " puts no group table of kind '", unit.groupTable.str(), "'");
 
-    ARROW_ASSIGN_OR_RAISE(std::unique_ptr<GroupTableSizing> sizing,
-                          allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit),
-                                                unit.groupTableSlots, unit.keyFields}));
+    ARROW_ASSIGN_OR_RAISE(
+        std::unique_ptr<GroupTableSizing> sizing,
+        allocator->sizingFor({launch.drivingRows(), mostGroupsOf(launch, unit),
+                              unit.groupTableSlots, unit.keyFields, unit.expectedGroups}));
     for (;;) {
       ARROW_ASSIGN_OR_RAISE(auto answered, attempt(sizing->slots(), sizing->probeLimit()));
 
@@ -491,6 +495,7 @@ FailureOr<CompiledUnit> compiledUnitOf(const CompiledPlan &plan, unsigned index,
   CompiledUnit unit;
   unit.aggregation = aggregation;
   unit.groupTableSlots = options.groupTableSlots;
+  unit.expectedGroups = options.expectedGroups;
   if (index < plan.literals.size())
     unit.literals = plan.literals[index];
 

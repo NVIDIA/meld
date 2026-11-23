@@ -105,6 +105,9 @@ struct GroupTableDemand {
   /// The columns being grouped by, for a table whose size is a fact
   /// about them rather than a guess from the rows.
   GroupKeyFields keyFields;
+
+  /// What `RunOptions::expectedGroups` estimated, or nothing.
+  int64_t expectedGroups = 0;
 };
 
 /// How big a table of one kind is made, and how much bigger after one

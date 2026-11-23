@@ -45,19 +45,24 @@ int64_t mostSlotsFor(int64_t groups) {
 }
 
 /// The slots a table over `rows` rows starts with: a tenth of them, with
-/// a floor under it.
-int64_t slotsToStartWith(int64_t rows) {
+/// a floor under it, or room for the groups expected among them where
+/// that is more.
+int64_t slotsToStartWith(int64_t rows, int64_t expectedGroups) {
   // Below this a table is not worth shrinking.
   constexpr int64_t smallestTable = 4096;
 
-  return std::min(rounded(std::max(rows / 10, smallestTable)), mostSlotsFor(rows));
+  int64_t guessed = rounded(std::max(rows / 10, smallestTable));
+  if (expectedGroups > 0)
+    guessed = std::max(guessed, mostSlotsFor(std::min(expectedGroups, rows)));
+  return std::min(guessed, mostSlotsFor(rows));
 }
 
 } // namespace
 
 HashTableSizing::HashTableSizing(const GroupTableDemand &demand)
     : mostSlots_(demand.mostGroups < 0 ? mostSlotsThereAre : mostSlotsFor(demand.mostGroups)),
-      slots_(std::min(demand.asked > 0 ? rounded(demand.asked) : slotsToStartWith(demand.rows),
+      slots_(std::min(demand.asked > 0 ? rounded(demand.asked)
+                                       : slotsToStartWith(demand.rows, demand.expectedGroups),
                       mostSlots_)) {}
 
 /// Far enough that linear probing only walks a table out when it is
