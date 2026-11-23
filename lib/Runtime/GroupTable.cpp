@@ -233,12 +233,22 @@ MELD_RT void fillSlot(const MeldGroupTable &table, int64_t slot, const uint64_t 
 /// Nothing orders against it: the host reads it once the launch is over.
 MELD_RT void report(MeldStatus *status, MeldStatus code) { atomicCAS(status, meldStatusOk, code); }
 
+/// Whether some lane has reported already. Relaxed: the status publishes
+/// nothing beside it, and a lane that reads it late only probes longer.
+MELD_RT bool reported(MeldStatus *status) {
+  return cuda::atomic_ref<MeldStatus, cuda::thread_scope_device>{*status}.load(
+             cuda::memory_order_relaxed) != meldStatusOk;
+}
+
 #else
 
 MELD_RT void report(MeldStatus *status, MeldStatus code) {
   if (*status == meldStatusOk)
     *status = code;
 }
+
+/// Whether this thread has reported already, its table being its own.
+MELD_RT bool reported(MeldStatus *status) { return *status != meldStatusOk; }
 
 #endif
 
@@ -250,6 +260,11 @@ MELD_RT int64_t slotFor(const MeldGroupTable &table, MeldStatus *status, const u
                         uint64_t nulls, const uint64_t *measures) {
   // Linear probing: from where the hash lands, walk on while the slots are
   // taken by other groups.
+  //
+  // A walk this long is a table filling up. One another lane found full is
+  // grown and the launch run again, so nothing this lane does is kept.
+  constexpr int64_t longWalk = 16;
+
   int64_t mask = table.slots - 1;
   int64_t slot = hashSlot(table, keys);
   for (int64_t step = 0; step < table.probeLimit; ++step, slot = (slot + 1) & mask) {
@@ -264,6 +279,9 @@ MELD_RT int64_t slotFor(const MeldGroupTable &table, MeldStatus *status, const u
 
     if (keysMatch(table, slot, keys, nulls))
       return slot;
+
+    if (step >= longWalk && reported(status))
+      return meldNoGroupSlot;
   }
 
   report(status, meldStatusGroupTableFull);
