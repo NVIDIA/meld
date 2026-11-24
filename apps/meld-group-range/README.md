@@ -47,8 +47,10 @@ Meld already compiles for both machines.
 
 ## What it does not do
 
-One key, which has to be a non-negative integer inside the range, and
-admitting no NULL. The chooser sends anything else to `open-addressing`.
+One key, which has to be a non-negative integer inside the range. Its type may admit
+NULL, as a column's often does while holding none, but a row whose key is
+NULL stops the query the way a key outside the range does. The chooser
+sends anything else to `open-addressing`.
 
 The range is not guessed and never grows. A key outside the range stops the
 query, because a wider table would not be this table.

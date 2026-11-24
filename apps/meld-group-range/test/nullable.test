@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A key whose type admits NULL, over a column that holds none: the range
+# table groups it as it would any other.
+# RUN: meld-group-range-run %S/Inputs/nullable-monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 | FileCheck %s
+
+# RUN: %if cuda %{ meld-group-range-run %S/Inputs/nullable-monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales.csv \
+# RUN:   --range o_month=1:12 --target gpu | FileCheck %s %}
+
+# CHECK:      month:
+# CHECK:      1,
+# CHECK-NEXT: 3,
+# CHECK-NEXT: 12
+# CHECK:      total:
+# CHECK:      275,
+# CHECK-NEXT: 160,
+# CHECK-NEXT: 75
+
+# A NULL key is in no range, and stops the query as a key outside it does.
+# RUN: not meld-group-range-run %S/Inputs/nullable-monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales-null-month.csv \
+# RUN:   --range o_month=1:12 2>&1 | FileCheck %s --check-prefix=NULL
+
+# RUN: %if cuda %{ not meld-group-range-run %S/Inputs/nullable-monthly.mlir \
+# RUN:   --table sales=%S/Inputs/monthly-sales-null-month.csv \
+# RUN:   --range o_month=1:12 --target gpu 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NULL %}
+
+# NULL: had no room for the groups the launch met

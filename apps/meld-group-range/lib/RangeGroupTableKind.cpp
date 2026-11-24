@@ -19,6 +19,7 @@
 
 #include "meld/Config.h"
 #include "meld/Conversion/GroupTableKind.h"
+#include "meld/Dialect/Meld/IR/MeldTypes.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -78,7 +79,12 @@ public:
     // The slot is the key counted from the bottom of the range. A key below
     // it wraps to a very large number, which is outside the table the same
     // way a key above it is, and the claim rejects both with one comparison.
+    // A NULL is in no range, so it is sent past the end of the table too.
     Value slot = builder.create<arith::SubIOp>(loc, word, low_);
+    if (keys.front().nullable()) {
+      Value pastTheEnd = builder.create<arith::ConstantOp>(loc, builder.getI64IntegerAttr(-1));
+      slot = builder.create<arith::SelectOp>(loc, keys.front().isNull, pastTheEnd, slot);
+    }
 
     auto callOp = builder.create<LLVM::CallOp>(
         loc, claim_, ValueRange{table_, site_.status(), slot, keyWords_, keyNulls, identities_});
@@ -106,13 +112,15 @@ public:
 
   std::unique_ptr<GroupTableSlots> open(GroupTableSite &site) const override {
     // A slot is an offset into a dense key range, so there is one key and
-    // it is a number. A key admitting NULL is a type of its own and so is
-    // turned down here too, which is as it should be: a NULL is not a
-    // number and is in no range of them.
+    // it is a number. One admitting NULL is taken too, a column often
+    // admitting NULL that holds none, and a row whose key is NULL stops the
+    // query the way a key outside the range does.
     if (site.keyColumns() != 1)
       return refuse(site, "groups by " + Twine(site.keyColumns()) + " keys");
 
     Type key = site.fieldTypes().front();
+    if (auto nullable = dyn_cast<NullableType>(key))
+      key = nullable.getValueType();
     if (!isa<IntegerType>(key)) {
       std::string what;
       llvm::raw_string_ostream(what) << "groups by a key of type " << key;
