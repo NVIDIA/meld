@@ -1252,7 +1252,22 @@ std::optional<std::string> loweredPlanKey(ModuleOp module, const DictionaryMap &
   module.walk([&](AggregateOp aggregateOp) {
     stream << (options.chooseGroupTable ? options.chooseGroupTable(aggregateOp) : "-") << '\n';
   });
-  module.print(stream, OpPrintingFlags().assumeVerified());
+  if (options.planKey.empty()) {
+    module.print(stream, OpPrintingFlags().assumeVerified());
+    return key;
+  }
+
+  // The text says what the caller wrote, and the run has since put beside
+  // it the scheme each encoded column is read through.
+  stream << options.planKey;
+  module.walk([&](NamedTableOp scanOp) {
+    if (Attribute schemes = scanOp->getAttr(codec::CodecDialect::getSchemesAttrName()))
+      stream << '\n' << schemes;
+  });
+  module.walk([&](codec::SchemeOp schemeOp) {
+    stream << '\n';
+    schemeOp->print(stream, OpPrintingFlags().assumeVerified());
+  });
   return key;
 }
 

@@ -128,6 +128,13 @@ struct RunOptions {
 
   GroupTableChooser chooseGroupTable = alwaysGroupTable(openAddressingGroupTableKind);
 
+  /// The text the module was parsed from, which the code compiled for it is
+  /// kept by in place of the module printed, with the schemes the run binds
+  /// its encoded columns by; or empty for the module to be printed. A caller
+  /// running one plan over many batches has the text already, and printing
+  /// the module costs more than running it over a small batch.
+  std::string planKey;
+
   /// How many bytes of fragment columns to keep in this machine's memory,
   /// and how many on each card. Nothing leaves each cache the default it
   /// picks for itself, a share of the memory it holds in; zero is a cache
