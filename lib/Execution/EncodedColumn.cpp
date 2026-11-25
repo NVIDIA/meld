@@ -225,6 +225,8 @@ bool encodesAsInteger(const arrow::DataType &type) {
   case arrow::Type::TIME32:
   case arrow::Type::TIME64:
   case arrow::Type::DURATION:
+  case arrow::Type::DECIMAL32:
+  case arrow::Type::DECIMAL64:
     return true;
   default:
     return false;
@@ -245,6 +247,8 @@ bool widensFrom(const arrow::DataType &type) {
   case arrow::Type::TIME32:
   case arrow::Type::TIME64:
   case arrow::Type::DURATION:
+  case arrow::Type::DECIMAL32:
+  case arrow::Type::DECIMAL64:
     return true;
   default:
     return false;

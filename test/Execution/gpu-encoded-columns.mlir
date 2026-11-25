@@ -28,6 +28,19 @@
 // RUN:   --encode tpch.lineitem.l_extendedprice=key \
 // RUN:   --encode tpch.lineitem.l_discount=key | FileCheck %S/tpch-q6.mlir
 
+// Decimals of 64 bits, as the i64s that hold their unscaled values and as
+// i32s they are sign-extended from.
+// RUN: meld-run %S/decimal-aggregate.mlir --target gpu --chunk-rows 3 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_extendedprice=key \
+// RUN:   --encode tpch.lineitem.l_discount=key | FileCheck %S/decimal-aggregate.mlir
+// RUN: meld-run %S/decimal-aggregate.mlir --target gpu --chunk-rows 3 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_extendedprice=signed \
+// RUN:   --encode tpch.lineitem.l_discount=signed | FileCheck %S/decimal-aggregate.mlir
+
 // Rows come back in no order, so this counts the pairs.
 // RUN: meld-run %S/hash-join.mlir --target gpu --chunk-rows 2 \
 // RUN:   --table tpch.orders=%S/Inputs/orders.csv \

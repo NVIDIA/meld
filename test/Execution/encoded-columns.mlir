@@ -38,6 +38,20 @@
 // RUN:   --encode tpch.lineitem.l_extendedprice=key \
 // RUN:   --encode tpch.lineitem.l_discount=key | FileCheck %S/tpch-q6.mlir
 
+// Decimals, as the integers that hold their unscaled values: of 64 bits with
+// a NULL among them and of 32 with one, each at its own width, and one of 64
+// bits stored as an i32 it is sign-extended from.
+// RUN: meld-run %S/decimal-aggregate.mlir --chunk-rows 3 --jobs 4 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_extendedprice=key \
+// RUN:   --encode tpch.lineitem.l_discount=key | FileCheck %S/decimal-aggregate.mlir
+// RUN: meld-run %S/decimal-columns.mlir --chunk-rows 3 --jobs 4 \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem.csv \
+// RUN:   --codec-schemes %S/Inputs/small-chunk-schemes.mlir \
+// RUN:   --encode tpch.lineitem.l_extendedprice=signed \
+// RUN:   --encode tpch.lineitem.l_quantity=signed | FileCheck %S/decimal-columns.mlir
+
 // A join's probe side, whose deltas are stored a value per row.
 // RUN: meld-run %S/hash-join.mlir --chunk-rows 2 --jobs 1 \
 // RUN:   --table tpch.orders=%S/Inputs/orders.csv \
