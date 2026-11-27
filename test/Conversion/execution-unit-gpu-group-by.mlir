@@ -53,17 +53,18 @@
 // has nobody to set its bit.
 // CHECK: call @meld_store_bit(%{{.*}}, %[[SLOT]], %[[ANSWERS]])
 
-// A least of two floats is the same one atomic, folding an infinity for a
-// row it does not count. Which least it is matters: `fminimum` is the
-// NaN-propagating one, the fold the loop over rows does, so a NaN
-// anywhere in a group is the group's answer whichever of the two folded
-// it. A card has no such instruction and the backend spells one out of a
-// compare and exchange, which is its business and not the unit's.
-// CHECK-LABEL: func.func private @meld_fold_group_fminimum_nullable_f64
+// A least of two floats is the same one atomic, folding a NaN for a row
+// it does not count. Which least it is matters: `fmin` is the one ignoring
+// NaN, the fold the loop over rows does, so a NaN orders above every
+// number whichever of the two folded it, and a NaN is what the least
+// starts at, not an infinity, so a group of NaNs answers one. A card has
+// no such instruction and the backend spells one out of a compare and
+// exchange, which is its business and not the unit's.
+// CHECK-LABEL: func.func private @meld_fold_group_fmin_nullable_f64
 // CHECK-SAME: %[[VALUE:[^:]*]]: f64, %[[COUNTS:[^:]*]]: i1, %{{[^:]*}}: i1)
-// CHECK: %[[INFINITY:.*]] = arith.constant 0x7FF0000000000000 : f64
-// CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[INFINITY]] : f64
-// CHECK: llvm.atomicrmw fminimum %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, f64
+// CHECK: %[[NAN:.*]] = arith.constant 0x7FF8000000000000 : f64
+// CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[NAN]] : f64
+// CHECK: llvm.atomicrmw fmin %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, f64
 
 // A sum differs only in the atomic and the identity: adding zero leaves a
 // running total as it was, which is what a NULL is to do to it.
@@ -100,7 +101,7 @@
 // not one; a measure over a column that does not counts it always.
 // CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %{{.*}} : i1
 // CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[SUM]], %[[GROUP]], %{{.*}}, %[[COUNTED]], %{{.*}})
-// CHECK: call @meld_fold_group_fminimum_nullable_f64(%{{.*}}, %[[LEAST]], %[[GROUP]], %{{.*}}, %{{.*}}, %{{.*}})
+// CHECK: call @meld_fold_group_fmin_nullable_f64(%{{.*}}, %[[LEAST]], %[[GROUP]], %{{.*}}, %{{.*}}, %{{.*}})
 // CHECK: call @meld_fold_group_min_nullable_i32(%{{.*}}, %[[PART]], %[[GROUP]], %{{.*}}, %[[ALWAYS]], %[[ALWAYS]])
 
 // The second sum is the first sum's function again, at another column:

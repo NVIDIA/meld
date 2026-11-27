@@ -55,6 +55,11 @@ public:
 };
 
 /// MIN and MAX, which part ways only over which way they compare.
+///
+/// A NaN orders above every number, as it does in DuckDB, Presto and
+/// Spark: the greatest of values with a NaN among them is the NaN, and the
+/// least is a NaN only where every value is one. The greatest is then the
+/// NaN-propagating maximum and the least the NaN-ignoring minimum.
 class ExtremeFold : public AggregateFold {
 public:
   explicit ExtremeFold(bool wantLeast) : wantLeast_(wantLeast) {}
@@ -63,9 +68,15 @@ public:
 
   Value identity(EmitSite &site, Type payload) const override {
     OpBuilder &builder = site.builder();
-    if (auto floatType = dyn_cast<FloatType>(payload))
+    if (auto floatType = dyn_cast<FloatType>(payload)) {
+      // A least starts at a NaN rather than an infinity, since the minimum
+      // ignoring NaN passes over it: a group whose values are all NaN
+      // answers one, where starting at an infinity would answer that.
+      const llvm::fltSemantics &semantics = floatType.getFloatSemantics();
       return site.constantOf(builder.getFloatAttr(
-          floatType, APFloat::getInf(floatType.getFloatSemantics(), /*Negative=*/!wantLeast_)));
+          floatType, wantLeast_ ? APFloat::getQNaN(semantics)
+                                : APFloat::getInf(semantics, /*Negative=*/true)));
+    }
 
     auto intType = cast<IntegerType>(payload);
     APInt far = wantLeast_ ? APInt::getSignedMaxValue(intType.getWidth())
@@ -83,7 +94,7 @@ public:
       Location loc = site.loc();
       against =
           isa<FloatType>(running.getType())
-              ? (wantLeast_ ? builder.create<arith::MinimumFOp>(loc, running, value).getResult()
+              ? (wantLeast_ ? builder.create<arith::MinNumFOp>(loc, running, value).getResult()
                             : builder.create<arith::MaximumFOp>(loc, running, value).getResult())
               : (wantLeast_ ? builder.create<arith::MinSIOp>(loc, running, value).getResult()
                             : builder.create<arith::MaxSIOp>(loc, running, value).getResult());
@@ -95,9 +106,8 @@ public:
   }
 
   std::optional<LLVM::AtomicBinOp> atomicFold(Type payload) const override {
-    // NB: Use the NaN-propagating extremes for floating point numbers.
     if (isa<FloatType>(payload))
-      return wantLeast_ ? LLVM::AtomicBinOp::fminimum : LLVM::AtomicBinOp::fmaximum;
+      return wantLeast_ ? LLVM::AtomicBinOp::fmin : LLVM::AtomicBinOp::fmaximum;
     return wantLeast_ ? LLVM::AtomicBinOp::min : LLVM::AtomicBinOp::max;
   }
 

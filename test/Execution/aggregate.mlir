@@ -26,6 +26,23 @@
 // CHECK: largest:
 // CHECK: 41
 
+// A NaN orders above every number: it is the greatest wherever it is, and
+// the least passes over it. The quantities of lineitem-nan.csv are
+// 10, NaN, -4, 7, 7, NULL, NULL, -9, -3, NaN.
+//
+// RUN: meld-run %s --table t=%S/Inputs/lineitem-nan.csv | FileCheck %s --check-prefix=NAN
+// RUN: meld-run %s --table t=%S/Inputs/lineitem-nan.csv --chunk-rows 1 --jobs 4 \
+// RUN:   | FileCheck %s --check-prefix=NAN
+
+// NAN: rows:
+// NAN: 8
+// NAN: total:
+// NAN: nan
+// NAN: smallest:
+// NAN: -9
+// NAN: largest:
+// NAN: nan
+
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
   meld.function @count in @arithmetic "count:fp64"

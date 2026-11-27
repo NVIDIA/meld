@@ -185,12 +185,12 @@
 // COUNTED-NEXT: 2
 // COUNTED-NEXT: ]
 
-// A NaN is the group's answer at both ends, which is the one thing that
-// tells the folds apart: the card's atomic least is the NaN-propagating
-// one and so is the CPU's, and the answer is the same as the CPU test
-// makes for the same input. Lanes reach a slot in whatever order they
-// reach it, so a NaN has to be the answer whether it arrived first or
-// last.
+// A NaN orders above every number, which is the one thing that tells the
+// folds apart: the card's atomic least is the one ignoring NaN and so is
+// the CPU's, and the answer is the same as the CPU test makes for the
+// same input. Lanes reach a slot in whatever order they reach it, so a
+// NaN has to be passed over by the least and be the greatest whether it
+// arrived first or last.
 //
 // RUN: meld-run %S/group-by-extremes.mlir --target gpu \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-nan.csv \
@@ -203,16 +203,18 @@
 // RUN:   | FileCheck %s --check-prefix=NAN
 
 // NAN:      cheapest:
-// NAN:      nan,
+// NAN:      -4,
 // NAN-NEXT: 7,
 // NAN-NEXT: null,
-// NAN-NEXT: -9
+// NAN-NEXT: -9,
+// NAN-NEXT: nan
 
 // NAN:      dearest:
 // NAN:      nan,
 // NAN-NEXT: 7,
 // NAN-NEXT: null,
-// NAN-NEXT: -3
+// NAN-NEXT: -3,
+// NAN-NEXT: nan
 
 // A missing key is a group like any other here too: what a lane hands the
 // runtime is the key and a bit saying it is NULL, and the bit is part of

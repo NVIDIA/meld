@@ -55,10 +55,12 @@
 // CHECK-NEXT: 9,
 // CHECK-NEXT: -2
 
-// A NaN is not a missing value, and it is not a value a least or a
-// greatest can pass over either: a NaN anywhere in a group is what the
-// group answers, at both ends. The same input again with one of the first
-// group's quantities a NaN, which is the only group it changes.
+// A NaN is not a missing value: it orders above every number, so a NaN
+// anywhere in a group is the group's greatest, and its least only where
+// every value is one. The same input again with one of the first group's
+// quantities a NaN, which changes only that group's greatest, and with a
+// last group whose one quantity is a NaN, which a least starting at an
+// infinity would answer with the infinity.
 //
 // How the rows fall into chunks must not change the answer, and this is
 // the case that would let it: the fold a call of the unit does and the fold
@@ -73,16 +75,18 @@
 // RUN:   --chunk-rows 1 --jobs 4 | FileCheck %s --check-prefix=NAN
 
 // NAN:      cheapest:
-// NAN:      nan,
+// NAN:      -4,
 // NAN-NEXT: 7,
 // NAN-NEXT: null,
-// NAN-NEXT: -9
+// NAN-NEXT: -9,
+// NAN-NEXT: nan
 
 // NAN:      dearest:
 // NAN:      nan,
 // NAN-NEXT: 7,
 // NAN-NEXT: null,
-// NAN-NEXT: -3
+// NAN-NEXT: -3,
+// NAN-NEXT: nan
 
 // The part numbers are untouched, so a NaN stayed in the measure it
 // arrived in rather than spreading across the group's row.
@@ -90,7 +94,8 @@
 // NAN:      3,
 // NAN-NEXT: 2,
 // NAN-NEXT: 5,
-// NAN-NEXT: -6
+// NAN-NEXT: -6,
+// NAN-NEXT: 4
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"

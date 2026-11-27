@@ -26,13 +26,16 @@ struct AddFold {
   }
 };
 
-/// The lesser or the greater of the two, propagating NaN and negative
-/// zero.
+/// The lesser or the greater of the two, ordering a NaN above every number
+/// and a negative zero below a positive one.
 template <bool IsMin> struct ExtremeFold {
   template <typename CType> CType operator()(CType running, CType value) const {
     if constexpr (std::is_floating_point_v<CType>) {
-      if (std::isnan(running) || std::isnan(value))
-        return std::numeric_limits<CType>::quiet_NaN();
+      if (std::isnan(running) || std::isnan(value)) {
+        if (!IsMin)
+          return std::numeric_limits<CType>::quiet_NaN();
+        return std::isnan(running) ? value : running;
+      }
       if (running == 0 && value == 0)
         return std::signbit(running) == IsMin ? running : value;
     }

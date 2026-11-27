@@ -132,7 +132,7 @@ void GroupEmitter::foldGroupAtomically(const Accumulator &accumulator, unsigned 
 
 // Resulting function signature, where the name says which atomic folds and
 // whether the measure admits NULL:
-//   @meld_fold_group_fminimum_nullable_f64(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
+//   @meld_fold_group_fmaximum_nullable_f64(%arg0: !llvm.ptr, %arg1: index, %arg2: index,
 //                                          %arg3: f64, %arg4: i1, %arg5: i1)
 //
 // Whether the row counts and whether the measure has an answer are two
