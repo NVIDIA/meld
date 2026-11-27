@@ -37,6 +37,17 @@ struct DeviceWork {
   void *stream = nullptr;
 };
 
+/// One module of PTX to assemble, and what adding it is called in a failure.
+struct PtxModule {
+  const char *ptx;
+  const char *name;
+};
+
+/// The image of `modules`, assembled and linked for the card the current
+/// context is on, which a module is loaded from. nvJitLink assembles them
+/// where the build has it, and the driver otherwise.
+arrow::Result<std::string> assembleForCurrentCard(ArrayRef<PtxModule> modules);
+
 /// The compiled units in `ptx`, linked for the card `card` names and loaded
 /// on it as a module, which is unloaded when what is returned is let go of.
 /// The card's context has to be current.

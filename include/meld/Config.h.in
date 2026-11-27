@@ -28,6 +28,11 @@
 /// what lets a kernel call it. This needs nvcc, at build time only.
 #cmakedefine01 MELD_ENABLE_DEVICE_RUNTIME
 
+/// Whether PTX is assembled for the GPU by nvJitLink, from the toolkit that
+/// compiled the device runtime, rather than by the driver, which refuses
+/// PTX newer than itself.
+#cmakedefine01 MELD_ENABLE_NVJITLINK
+
 /// Whether relations can be run through cuDF's own kernels.
 #cmakedefine01 MELD_ENABLE_CUDF
 

@@ -79,8 +79,11 @@ arrow::Result<CUfunction> kernelNamed(const char *name) {
     LoadedKernels &kernels = loaded();
     std::lock_guard<std::mutex> held(kernels.mutex);
     CUmodule &found = kernels.modules[context];
-    if (!found)
-      ARROW_RETURN_NOT_OK(check(cuModuleLoadData(&found, kernelsPtx), "load Meld's kernels"));
+    if (!found) {
+      ARROW_ASSIGN_OR_RAISE(std::string image,
+                            assembleForCurrentCard({{kernelsPtx, "assemble Meld's kernels"}}));
+      ARROW_RETURN_NOT_OK(check(cuModuleLoadData(&found, image.data()), "load Meld's kernels"));
+    }
     module = found;
   }
   CUfunction function = nullptr;

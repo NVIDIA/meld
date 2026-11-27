@@ -114,6 +114,12 @@ if(MELD_ENABLE_CUDA)
   target_link_libraries(MLIRMeldExecution PUBLIC ${MELD_CUDA_DRIVER_LIBRARY})
 endif()
 
+if(MELD_ENABLE_NVJITLINK)
+  target_include_directories(MLIRMeldExecution SYSTEM
+    PRIVATE ${MELD_NVJITLINK_INCLUDE_DIR})
+  target_link_libraries(MLIRMeldExecution PUBLIC ${MELD_NVJITLINK_LIBRARY})
+endif()
+
 if(MELD_ENABLE_CUDF)
   # libcudf's own dependencies are named but not located: it looks for
   # them beside itself and nowhere else, which is not where a wheel puts

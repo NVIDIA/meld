@@ -174,6 +174,35 @@ cmake_dependent_option(MELD_ENABLE_DEVICE_RUNTIME
   "Compile Meld's runtime for the GPU as well as the host"
   ON "MELD_ENABLE_CUDA;MELD_NVCC_EXECUTABLE" OFF)
 
+# nvcc writes PTX of its own toolkit's version, and the driver assembles
+# PTX only up to the version of the toolkit it shipped with: a driver older
+# than nvcc refuses the runtime. nvJitLink is the toolkit's own assembler
+# and linker as a library, so with it the PTX is assembled where it was
+# written and the driver is handed a finished image, which any driver of
+# the same major version loads. It is looked for in nvcc's toolkit and
+# nowhere else, since another toolkit's would refuse newer PTX just as the
+# driver does. Without it, the driver links as before.
+if(MELD_NVCC_EXECUTABLE)
+  get_filename_component(MELD_NVCC_ROOT "${MELD_NVCC_EXECUTABLE}" DIRECTORY)
+  get_filename_component(MELD_NVCC_ROOT "${MELD_NVCC_ROOT}" DIRECTORY)
+  find_library(MELD_NVJITLINK_LIBRARY
+    NAMES nvJitLink
+    HINTS ${MELD_NVCC_ROOT}
+    PATH_SUFFIXES lib64 lib targets/x86_64-linux/lib targets/sbsa-linux/lib
+    NO_DEFAULT_PATH
+    DOC "Path to nvJitLink, from the toolkit of MELD_NVCC_EXECUTABLE")
+  find_path(MELD_NVJITLINK_INCLUDE_DIR
+    NAMES nvJitLink.h
+    HINTS ${MELD_NVCC_ROOT}
+    PATH_SUFFIXES include targets/x86_64-linux/include targets/sbsa-linux/include
+    NO_DEFAULT_PATH
+    DOC "Path to nvJitLink's header, from the toolkit of MELD_NVCC_EXECUTABLE")
+endif()
+
+cmake_dependent_option(MELD_ENABLE_NVJITLINK
+  "Assemble PTX for the GPU with nvcc's toolkit rather than the driver"
+  ON "MELD_ENABLE_DEVICE_RUNTIME;MELD_NVJITLINK_LIBRARY;MELD_NVJITLINK_INCLUDE_DIR" OFF)
+
 # cuDF's config file expects the targets it was built against to be there
 # already and does not go looking for them, so they are found first. None
 # of this is required: a build that cannot find them simply has no cuDF
@@ -220,6 +249,7 @@ endif()
 message(STATUS "Compiling plans to PTX: ${MELD_ENABLE_NVPTX}")
 message(STATUS "Running plans on a GPU: ${MELD_ENABLE_CUDA}")
 message(STATUS "Meld's runtime on a GPU: ${MELD_ENABLE_DEVICE_RUNTIME}")
+message(STATUS "Assembling PTX with nvJitLink: ${MELD_ENABLE_NVJITLINK}")
 message(STATUS "Running relations through cuDF: ${MELD_ENABLE_CUDF}")
 
 configure_file(

@@ -61,7 +61,7 @@ What is there:
   that how the input was split decides nothing about the answer. Compiled code is kept by the text
   of the units it was compiled from, so a plan that lowers to units already compiled in this
   process runs that code rather than compiling it again — the machine code on a CPU, and on a GPU
-  both the PTX and the image the driver assembles from it;
+  both the PTX and the image assembled from it;
 - the values a query is written with left out of the code that uses them. Compiling a plan answers
   with a buffer of its literals as well as its units, and a unit loads each value once, above its
   loops, from the offset it was compiled with. Every literal goes this way, a date filtered on and
@@ -115,8 +115,10 @@ but the table underneath is shared where the CPU's is not. A CPU thread has its 
 itself and pays nothing for company it does not have: it takes a slot by setting a bit, and folds a
 measure by reading it, folding and writing it back. Every lane of a launch reaches into the one
 table, so a slot there is taken with a single atomic and a measure folded with another. The runtime
-is compiled a second time for that, to device PTX, and linked into the plan by the driver when it is
-loaded.
+is compiled a second time for that, to device PTX, and linked into the plan when it is loaded: by
+nvJitLink from the toolkit whose `nvcc` compiled it, where the build finds one there, and by the
+driver otherwise. The driver assembles PTX only up to its own toolkit's version, so a build without
+nvJitLink needs a driver at least as new as that `nvcc`.
 
 Three kinds of machine build Meld and pass its tests: one with no GPU, one with a GPU but no cuDF,
 and one with both. `MELD_ENABLE_NVPTX`, `MELD_ENABLE_CUDA` and `MELD_ENABLE_CUDF` are each detected

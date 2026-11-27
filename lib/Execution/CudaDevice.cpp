@@ -30,6 +30,9 @@
 #include <arrow/api.h>
 
 #include <cuda.h>
+#if MELD_ENABLE_NVJITLINK
+#include <nvJitLink.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -804,15 +807,10 @@ std::shared_ptr<arrow::RecordBatch> toRecordBatch(LaunchOutputs &outputs, int64_
   return arrow::RecordBatch::Make(schema, rows, std::move(arrays));
 }
 
-/// Assembles `ptx` for the card the current context is on and answers the
-/// image the driver made of it, which is what a module is loaded from.
-arrow::Result<std::string> linkForDevice(const std::string &ptx) {
-  // A plan does not arrive alone: what it calls rather than carries is
-  // Meld's runtime, compiled for the device at build time and linked
-  // against it here. The driver's own linker does it, so both sides stay
-  // PTX until the card they will run on is known, which is now.
-  const auto runtime = deviceRuntimePtx();
-
+#if !MELD_ENABLE_NVJITLINK
+/// The image of `modules`, linked by the driver for the card the current
+/// context is on.
+arrow::Result<std::string> linkWithDriver(ArrayRef<PtxModule> modules) {
   // Room for the driver to say why, which it will not otherwise: a link
   // that cannot resolve a call reports a plain error code and keeps the
   // name of the symbol to itself.
@@ -825,17 +823,14 @@ arrow::Result<std::string> linkForDevice(const std::string &ptx) {
                           "start linking a plan");
   auto closeLink = llvm::make_scope_exit([&] { cuLinkDestroy(link); });
 
-  auto add = [&](const char *image, const char *name) {
+  for (const PtxModule &module : modules) {
     // The driver reads the image but does not take it, and everything
     // handed over here outlives the link below.
-    return check(cuLinkAddData(link, CU_JIT_INPUT_PTX, const_cast<char *>(image),
-                               std::strlen(image) + 1, name, 0, nullptr, nullptr),
-                 name);
-  };
-
-  ARROW_RETURN_NOT_OK(add(ptx.c_str(), "add the compiled plan"));
-  for (const char *module : runtime)
-    ARROW_RETURN_NOT_OK(add(module, "add Meld's runtime"));
+    MELD_CUDA_RETURN_NOT_OK(cuLinkAddData(link, CU_JIT_INPUT_PTX, const_cast<char *>(module.ptx),
+                                          std::strlen(module.ptx) + 1, module.name, 0, nullptr,
+                                          nullptr),
+                            module.name);
+  }
 
   void *cubin = nullptr;
   size_t cubinBytes = 0;
@@ -845,6 +840,63 @@ arrow::Result<std::string> linkForDevice(const std::string &ptx) {
   // The link owns what it answers with until it is destroyed, which is on
   // the way out of here, so the image is taken rather than pointed at.
   return std::string(static_cast<const char *>(cubin), cubinBytes);
+}
+#endif // !MELD_ENABLE_NVJITLINK
+
+#if MELD_ENABLE_NVJITLINK
+/// The image of `modules`, linked by nvJitLink for `architecture`.
+arrow::Result<std::string> linkWithNvJitLink(ArrayRef<PtxModule> modules,
+                                             const std::string &architecture) {
+  std::string arch = "-arch=" + architecture;
+  const char *options[] = {arch.c_str()};
+  nvJitLinkHandle link = nullptr;
+  if (nvJitLinkCreate(&link, std::size(options), options) != NVJITLINK_SUCCESS)
+    return arrow::Status::ExecutionError("could not start linking a plan for ", architecture);
+  auto closeLink = llvm::make_scope_exit([&] { nvJitLinkDestroy(&link); });
+
+  // nvJitLink says why in a log of its own, which is read back on failure.
+  auto failed = [&](const char *what) {
+    std::string errors;
+    if (size_t bytes = 0; nvJitLinkGetErrorLogSize(link, &bytes) == NVJITLINK_SUCCESS && bytes) {
+      errors.resize(bytes);
+      if (nvJitLinkGetErrorLog(link, errors.data()) != NVJITLINK_SUCCESS)
+        errors.clear();
+      while (!errors.empty() && (errors.back() == '\0' || errors.back() == '\n'))
+        errors.pop_back();
+    }
+    return arrow::Status::ExecutionError("could not ", what, " for ", architecture,
+                                         errors.empty() ? "" : ": ", errors);
+  };
+
+  for (const PtxModule &module : modules) {
+    if (nvJitLinkAddData(link, NVJITLINK_INPUT_PTX, module.ptx, std::strlen(module.ptx) + 1,
+                         module.name) != NVJITLINK_SUCCESS)
+      return failed(module.name);
+  }
+  if (nvJitLinkComplete(link) != NVJITLINK_SUCCESS)
+    return failed("link a plan");
+
+  size_t cubinBytes = 0;
+  if (nvJitLinkGetLinkedCubinSize(link, &cubinBytes) != NVJITLINK_SUCCESS)
+    return failed("read back a linked plan");
+  std::string cubin(cubinBytes, '\0');
+  if (nvJitLinkGetLinkedCubin(link, cubin.data()) != NVJITLINK_SUCCESS)
+    return failed("read back a linked plan");
+  return cubin;
+}
+#endif // MELD_ENABLE_NVJITLINK
+
+/// Assembles `ptx` for the card the current context is on and answers the
+/// image made of it, which is what a module is loaded from.
+arrow::Result<std::string> linkForDevice(const std::string &ptx) {
+  // A plan does not arrive alone: what it calls rather than carries is
+  // Meld's runtime, compiled for the device at build time and linked
+  // against it here, so both sides stay PTX until the card they will run
+  // on is known, which is now.
+  SmallVector<PtxModule> modules = {{ptx.c_str(), "add the compiled plan"}};
+  for (const char *module : deviceRuntimePtx())
+    modules.push_back({module, "add Meld's runtime"});
+  return assembleForCurrentCard(modules);
 }
 
 /// The key is PTX combined with the card itself (not the kind of card).
@@ -1024,6 +1076,24 @@ arrow::Result<std::unique_ptr<CudaDevice>> CudaDevice::open(int ordinal,
 
 std::string CudaDevice::architecture() const {
   return "sm_" + std::to_string(state->major) + std::to_string(state->minor);
+}
+
+arrow::Result<std::string> mlir::meld::assembleForCurrentCard(ArrayRef<PtxModule> modules) {
+#if MELD_ENABLE_NVJITLINK
+  CUdevice device = 0;
+  int major = 0;
+  int minor = 0;
+  MELD_CUDA_RETURN_NOT_OK(cuCtxGetDevice(&device), "find the current context's GPU");
+  MELD_CUDA_RETURN_NOT_OK(
+      cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
+      "ask a GPU what it is");
+  MELD_CUDA_RETURN_NOT_OK(
+      cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device),
+      "ask a GPU what it is");
+  return linkWithNvJitLink(modules, "sm_" + std::to_string(major) + std::to_string(minor));
+#else
+  return linkWithDriver(modules);
+#endif
 }
 
 arrow::Result<std::shared_ptr<void>> mlir::meld::loadUnitsAsModule(const std::string &ptx,
