@@ -478,3 +478,37 @@ meld.plan version "0.99.0" {
     meld.yield %p : !meld.relation<i64>
   }
 }
+
+// -----
+
+// A narrower integer is lowered with a check where a value that does not fit
+// fails the run. Where it would answer NULL instead, it is refused.
+meld.plan version "0.99.0" {
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
+    %p = meld.project %t {
+    ^bb0(%x: i32):
+      // expected-error @+1 {{no lowering for a cast from 'i32' to '!meld.nullable<i8>'}}
+      %narrowed = meld.cast %x : i32 to !meld.nullable<i8> failure return_null
+      meld.yield %narrowed : !meld.nullable<i8>
+    } : !meld.relation<!meld.nullable<i8>>
+    meld.yield %p : !meld.relation<!meld.nullable<i8>>
+  }
+}
+
+// -----
+
+// A narrower integer is lowered with a check where a value that does not fit
+// fails the run. Where it would answer NULL instead, it is refused.
+meld.plan version "0.99.0" {
+  meld.root names ["x"] {
+    %t = meld.named_table ["t"] columns ["x"] : !meld.relation<i32>
+    %p = meld.project %t {
+    ^bb0(%x: i32):
+      // expected-error @+1 {{no lowering for a cast from 'i32' to '!meld.nullable<i8>'}}
+      %narrowed = meld.cast %x : i32 to !meld.nullable<i8> failure return_null
+      meld.yield %narrowed : !meld.nullable<i8>
+    } : !meld.relation<!meld.nullable<i8>>
+    meld.yield %p : !meld.relation<!meld.nullable<i8>>
+  }
+}

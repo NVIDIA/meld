@@ -681,9 +681,19 @@ FailureOr<FieldValue> RowExpressionEmitter::emitCast(CastOp castOp) {
     auto fromFloat = dyn_cast<FloatType>(from);
     auto toFloat = dyn_cast<FloatType>(to);
 
-    if (fromInt && toInt && toInt.getWidth() > fromInt.getWidth())
+    if (fromInt && toInt && toInt.getWidth() > fromInt.getWidth()) {
       payload = builder_.create<arith::ExtSIOp>(loc_, to, payload);
-    else if (fromInt && toFloat)
+    } else if (fromInt && toInt && toInt.getWidth() > 1 &&
+               castOp.getFailure() == CastFailureBehavior::Error) {
+      // Each row is checked: a value that does not come back from the
+      // narrower type unchanged did not fit it, and is reported as an
+      // overflow.
+      payload = builder_.create<arith::TruncIOp>(loc_, to, input.payload);
+      Value restored = builder_.create<arith::ExtSIOp>(loc_, from, payload);
+      reportOverflow(
+          builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, restored, input.payload),
+          {input});
+    } else if (fromInt && toFloat)
       payload = builder_.create<arith::SIToFPOp>(loc_, to, payload);
     else if (fromFloat && toFloat && toFloat.getWidth() > fromFloat.getWidth())
       payload = builder_.create<arith::ExtFOp>(loc_, to, payload);
