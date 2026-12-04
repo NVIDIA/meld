@@ -217,7 +217,9 @@ struct DeviceAnswer {
 /// `runPlan` on the GPU target, leaving every root's answer on the card
 /// for a caller whose next step is there too. A unit that groups has its
 /// groups packed on the card, in the order of the slots they took rather
-/// than the order of their keys the host answers in.
+/// than the order of their keys the host answers in. The work that wrote
+/// the answers is finished by the time it returns, so a caller may read
+/// them on a stream of its own straight away.
 FailureOr<std::vector<DeviceAnswer>>
 runPlanForDeviceResult(ModuleOp module, const PlanInputs &inputs,
                        const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
