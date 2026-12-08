@@ -14,6 +14,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include <limits>
+
 using namespace mlir;
 using namespace mlir::meld;
 
@@ -596,13 +598,26 @@ FailureOr<FieldValue> RowExpressionEmitter::emitExtract(const Call &call) {
     fatal("'extract' names the part of the date it takes first");
   if (*component != "YEAR")
     return call.emitError() << "no lowering for 'extract' of " << *component;
+  // DuckDB holds its infinities as the last day a date holds and its
+  // negation, and the year of either is NULL.
+  if (!call.resultNullable)
+    return call.emitError() << "'extract' of YEAR answers NULL for an infinite date, so it "
+                               "answers a type admitting NULL";
 
+  Value days = call.operands[0];
   Type i64 = builder_.getI64Type();
   LLVM::LLVMFuncOp callee =
       context_.runtimeFunction("meld_year_of_date", i64, {builder_.getI32Type()});
-  Value year =
-      builder_.create<LLVM::CallOp>(loc_, callee, ValueRange{call.operands[0]}).getResult();
-  return withStrictNullFlag(call, year);
+  Value year = builder_.create<LLVM::CallOp>(loc_, callee, ValueRange{days}).getResult();
+  auto isDay = [&](int32_t day) -> Value {
+    return builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, days,
+                                          context_.constantOf(builder_.getI32IntegerAttr(day)));
+  };
+  constexpr int32_t infinity = std::numeric_limits<int32_t>::max();
+  Value infinite = builder_.create<arith::OrIOp>(loc_, isDay(infinity), isDay(-infinity));
+  FieldValue result = withStrictNullFlag(call, year);
+  result.isNull = builder_.create<arith::OrIOp>(loc_, result.isNull, infinite);
+  return result;
 }
 
 FailureOr<FieldValue> RowExpressionEmitter::emitCall(CallOp callOp) {

@@ -17,6 +17,8 @@
 // And the year a date falls in, which the runtime's device half finds.
 // RUN: meld-run %S/extract-year.mlir --target gpu --chunk-rows 2 \
 // RUN:   --table tpch.orders=%S/Inputs/order-dates.csv | FileCheck %S/extract-year.mlir
+// RUN: meld-run %S/extract-year-infinite.mlir --target gpu --chunk-rows 2 \
+// RUN:   --table tpch.orders=%S/Inputs/order-dates.csv | FileCheck %S/extract-year-infinite.mlir
 
 // The order of the GPU's additions decides the sum's last bits.
 // CHECK: shipped: double
