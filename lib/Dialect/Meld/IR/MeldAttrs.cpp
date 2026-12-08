@@ -16,6 +16,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Format.h"
 
+#include <cstdlib>
 #include <limits>
 
 using namespace mlir;
@@ -91,18 +92,27 @@ bool isDigits(StringRef text, unsigned count) {
 } // namespace
 
 std::optional<int32_t> mlir::meld::daysFromIsoDate(StringRef text) {
-  if (text.size() != 10 || text[4] != '-' || text[7] != '-')
+  // ISO 8601's expanded years: a year before 1 BC is signed, and one past
+  // 9999 takes the digits it needs, as the days a date holds reach either.
+  bool negative = text.consume_front("-");
+  if (text.size() < 10 || text[text.size() - 6] != '-' || text[text.size() - 3] != '-')
     return std::nullopt;
 
-  StringRef yearText = text.substr(0, 4), monthText = text.substr(5, 2),
-            dayText = text.substr(8, 2);
-  if (!isDigits(yearText, 4) || !isDigits(monthText, 2) || !isDigits(dayText, 2))
+  StringRef yearText = text.drop_back(6), monthText = text.take_back(5).take_front(2),
+            dayText = text.take_back(2);
+  // Nine digits are past any year the days reach, and few enough that the
+  // count of them cannot overflow before it is checked.
+  if (yearText.size() < 4 || yearText.size() > 9 || !isDigits(yearText, yearText.size()) ||
+      (yearText.size() > 4 && yearText[0] == '0') || !isDigits(monthText, 2) ||
+      !isDigits(dayText, 2))
     return std::nullopt;
 
   CivilDate date;
   if (yearText.getAsInteger(10, date.year) || monthText.getAsInteger(10, date.month) ||
       dayText.getAsInteger(10, date.day))
     return std::nullopt;
+  if (negative)
+    date.year = -date.year;
 
   // A day the month does not have is a date that does not exist, and the
   // calendar would otherwise roll it into the next month.
@@ -119,8 +129,10 @@ std::optional<int32_t> mlir::meld::daysFromIsoDate(StringRef text) {
 std::string mlir::meld::isoDateFromDays(int32_t days) {
   CivilDate date = civilFromDays(days);
   std::string text;
-  llvm::raw_string_ostream(text) << llvm::format(
-      "%04lld-%02u-%02u", static_cast<long long>(date.year), date.month, date.day);
+  llvm::raw_string_ostream(text) << (date.year < 0 ? "-" : "")
+                                 << llvm::format("%04lld-%02u-%02u",
+                                                 static_cast<long long>(std::abs(date.year)),
+                                                 date.month, date.day);
   return text;
 }
 

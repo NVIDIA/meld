@@ -63,6 +63,30 @@
 
 // -----
 
+// A day past the last one a date holds,
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '5881580-07-12'}}
+%a = meld.literal #meld.date<"5881580-07-12">
+
+// -----
+
+// And one before the first.
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '-5877641-06-22'}}
+%a = meld.literal #meld.date<"-5877641-06-22">
+
+// -----
+
+// A year of more than four digits is written with no zeros before it, so
+// that each date has one spelling.
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '01994-01-01'}}
+%a = meld.literal #meld.date<"01994-01-01">
+
+// -----
+
+// expected-error @+1 {{expected a date of the form YYYY-MM-DD, got '994-01-01'}}
+%a = meld.literal #meld.date<"994-01-01">
+
+// -----
+
 // A decimal is rounded to fit no type: one with more digits than its
 // precision is no value of it.
 // expected-error @+1 {{'123.45' has more digits than !meld.decimal<4, 2> holds}}

@@ -52,6 +52,19 @@ module @dates {
   // The leap day a year the calendar's hundred-year rule skips does have.
   // CHECK: meld.literal #meld.date<"2000-02-29">
   %leap = meld.literal #meld.date<"2000-02-29">
+  // The last day a date holds and its negation, which DuckDB reads as the
+  // infinities, and the first day, one before that: a year past 9999 takes
+  // the digits it needs, and one before 1 BC is signed.
+  // CHECK: meld.literal #meld.date<"5881580-07-11">
+  %last = meld.literal #meld.date<"5881580-07-11">
+  // CHECK: meld.literal #meld.date<"-5877641-06-24">
+  %negated = meld.literal #meld.date<"-5877641-06-24">
+  // CHECK: meld.literal #meld.date<"-5877641-06-23">
+  %first = meld.literal #meld.date<"-5877641-06-23">
+  // CHECK: meld.literal #meld.date<"-0001-12-31">
+  %bc = meld.literal #meld.date<"-0001-12-31">
+  // CHECK: meld.literal #meld.date<"0000-01-01">
+  %zero = meld.literal #meld.date<"0000-01-01">
 }
 
 // A decimal is written as its precision and its value, with as many digits
