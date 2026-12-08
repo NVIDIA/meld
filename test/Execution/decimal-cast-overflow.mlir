@@ -42,7 +42,7 @@
 // CHECK: -3.00
 // CHECK: 9999999999999.00
 
-// OVERFLOW: error: an arithmetic came to more than its result holds
+// OVERFLOW: error: arithmetic overflow
 
 meld.plan version "0.99.0" {
   meld.root names ["finer", "narrower", "counted"] {

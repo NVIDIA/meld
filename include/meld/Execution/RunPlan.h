@@ -232,11 +232,9 @@ runPlanForDeviceResult(ModuleOp module, const PlanInputs &inputs,
                        const llvm::StringMap<BoundTable> &tables, const DictionaryMap &dictionaries,
                        const RunOptions &options);
 
-/// What a run fails with where an arithmetic came to more than its result
-/// holds: an error of the query rather than of Meld, for the caller
-/// to raise as it raises its own.
-inline constexpr llvm::StringLiteral overflowError =
-    "an arithmetic came to more than its result holds";
+/// What a run fails with on an arithmetic overflow: an error of the query
+/// rather than of Meld, for the caller to raise as it raises its own.
+inline constexpr llvm::StringLiteral overflowError = "arithmetic overflow";
 
 /// Builds every join's table over `tables`, which need bind only the build
 /// sides, for later runs binding the same tables to take as

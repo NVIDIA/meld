@@ -41,7 +41,7 @@
 // CHECK: 2.75
 // CHECK: 123456789012345678901234567890123455.78
 
-// OVERFLOW: error: an arithmetic came to more than its result holds
+// OVERFLOW: error: arithmetic overflow
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic
