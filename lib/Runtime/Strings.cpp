@@ -16,12 +16,28 @@ MELD_RT int32_t meld_compare_strings(const uint8_t *lhs, int32_t lhsLength, cons
   return lhsLength < rhsLength ? -1 : lhsLength > rhsLength ? 1 : 0;
 }
 
-// Bytes are matched left to right, and a `%` is first taken to stand for
-// nothing. When the bytes after it stop matching, the last `%` met is made
-// to stand for one byte more and the match resumes after it. Only the last
-// one ever needs to give: whatever an earlier `%` would take, the later one
-// can take instead, so a pattern of any number of them is matched in time
-// proportional to the bytes times the pattern, with no stack.
+/// Whether `byte` starts a character rather than continuing one.
+MELD_RT static bool startsCharacter(uint8_t byte) { return (byte & 0xC0) != 0x80; }
+
+/// The byte after the character starting at byte `at` of the `length` at
+/// `text`.
+MELD_RT static int32_t afterCharacter(const uint8_t *text, int32_t length, int32_t at) {
+  do
+    ++at;
+  while (at < length && !startsCharacter(text[at]));
+  return at;
+}
+
+// Bytes are matched left to right, but for a `_`, which stands for one
+// character, and a `%`, which is first taken to stand for nothing. When the
+// bytes after it stop matching, the last `%` met is made to stand for one
+// character more and the match resumes after it. Only the last one ever
+// needs to give: whatever an earlier `%` would take, the later one can take
+// instead, so a pattern of any number of them is matched in time
+// proportional to the bytes times the pattern, with no stack. Every other
+// byte of the pattern is matched as it is, which matches whole characters
+// where the match starts at one, as a character's first byte is never one
+// that continues another.
 MELD_RT int32_t meld_like(const uint8_t *text, int32_t length, const uint8_t *pattern,
                           int32_t patternLength) {
   int32_t at = 0, patternAt = 0;
@@ -30,13 +46,15 @@ MELD_RT int32_t meld_like(const uint8_t *text, int32_t length, const uint8_t *pa
     if (patternAt < patternLength && pattern[patternAt] == '%') {
       lastPercent = patternAt++;
       resumeAt = at;
-    } else if (patternAt < patternLength &&
-               (pattern[patternAt] == '_' || pattern[patternAt] == text[at])) {
+    } else if (patternAt < patternLength && pattern[patternAt] == '_') {
+      at = afterCharacter(text, length, at);
+      ++patternAt;
+    } else if (patternAt < patternLength && pattern[patternAt] == text[at]) {
       ++at;
       ++patternAt;
     } else if (lastPercent >= 0) {
       patternAt = lastPercent + 1;
-      at = ++resumeAt;
+      at = resumeAt = afterCharacter(text, length, resumeAt);
     } else {
       return 0;
     }
@@ -57,9 +75,6 @@ MELD_RT int32_t meld_contains(const uint8_t *text, int32_t length, const uint8_t
   }
   return 0;
 }
-
-/// Whether `byte` starts a character rather than continuing one.
-MELD_RT static bool startsCharacter(uint8_t byte) { return (byte & 0xC0) != 0x80; }
 
 /// The byte character `character` of the `length` at `text` starts at, or
 /// `length` when there are not that many.

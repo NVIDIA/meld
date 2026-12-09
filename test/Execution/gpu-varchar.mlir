@@ -40,9 +40,9 @@
 // LIKE: green:
 // LIKE: 64
 // LIKE: one_between:
-// LIKE: 128
+// LIKE: 2176
 // LIKE: any_between:
-// LIKE: 384
+// LIKE: 6528
 
 // SUBSTRING: country:
 // SUBSTRING: 135

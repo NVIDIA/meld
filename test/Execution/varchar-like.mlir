@@ -8,8 +8,8 @@
 
 // The string matches TPC-H asks for: Q13's LIKE '%special%requests%', and
 // the prefix, suffix and substring DuckDB makes of Q14's 'PROMO%', Q2's
-// '%BRASS' and Q9's '%green%'. `_` stands for one byte, and `%` for any
-// run of them, none included.
+// '%BRASS' and Q9's '%green%'. `_` stands for one character, of one byte
+// or several, and `%` for any run of them, none included.
 //
 // Every key is a power of two, so the sum of the keys a match keeps says
 // which rows it kept:
@@ -18,8 +18,8 @@
 //   starts with PROMO     8 + 32         the whole of "PROMO" too
 //   ends with BRASS       8 + 512
 //   contains green        64
-//   'a_c'                 128            not "ac"
-//   'a%c'                 128 + 256
+//   'a_c'                 128 + 2048     not "ac", nor "a日本c"
+//   'a%c'                 128 + 256 + 2048 + 4096
 //
 // Row 16's comment is NULL, which matches nothing.
 
@@ -33,9 +33,9 @@
 // CHECK: green:
 // CHECK: 64
 // CHECK: one_between:
-// CHECK: 128
+// CHECK: 2176
 // CHECK: any_between:
-// CHECK: 384
+// CHECK: 6528
 
 meld.plan version "0.99.0" {
   meld.extension_urn @string
