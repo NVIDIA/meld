@@ -14,6 +14,7 @@
 
 #include "meld/Config.h"
 #include "meld/Dialect/Codec/IR/CodecOps.h"
+#include "meld/Execution/ArrowCompute.h"
 #include "meld/Execution/ArrowTable.h"
 #include "meld/Execution/BoundTable.h"
 #include "meld/Execution/DeviceAnswer.h"
@@ -44,6 +45,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 
 #include <thread>
 
@@ -158,6 +160,11 @@ cl::opt<bool> buildJoinsFirst("build-joins-first",
 #if MELD_ENABLE_CUDA
 cl::opt<int> device("device", cl::desc("The GPU the gpu target runs on, as the driver numbers it"),
                     cl::value_desc("n"), cl::init(0));
+
+cl::opt<bool> wideStringOffsets("wide-string-offsets",
+                                cl::desc("Bind the strings read through 64-bit offsets, as a "
+                                         "caller holding more bytes of them than 32-bit ones "
+                                         "reach would"));
 
 cl::opt<bool> deviceInputs("device-inputs",
                            cl::desc("Copy the tables read to the GPU before running, as a "
@@ -304,6 +311,22 @@ private:
   llvm::StringMap<int32_t> codes_;
 };
 
+/// `table` with each string column's offsets 64-bit rather than 32-bit.
+arrow::Result<std::shared_ptr<arrow::Table>>
+widenStringOffsets(std::shared_ptr<arrow::Table> table) {
+  ARROW_RETURN_NOT_OK(initializeCompute());
+  for (int index = 0; index < table->num_columns(); ++index) {
+    std::shared_ptr<arrow::Field> field = table->field(index);
+    if (field->type()->id() != arrow::Type::STRING)
+      continue;
+    ARROW_ASSIGN_OR_RAISE(arrow::Datum widened,
+                          arrow::compute::Cast(table->column(index), arrow::large_utf8()));
+    ARROW_ASSIGN_OR_RAISE(table, table->SetColumn(index, field->WithType(arrow::large_utf8()),
+                                                  widened.chunked_array()));
+  }
+  return table;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -439,6 +462,16 @@ int main(int argc, char **argv) {
 
     if (printInputs)
       llvm::outs() << name << " = " << (*table)->ToString() << "\n";
+
+    if (wideStringOffsets) {
+      auto widened = widenStringOffsets(*table);
+      if (!widened.ok()) {
+        llvm::errs() << "meld-run: could not widen the string offsets of table '" << name
+                     << "': " << widened.status().message() << "\n";
+        return 1;
+      }
+      table = std::move(widened);
+    }
 
     auto bound = BoundTable::fromArrow(**table);
     if (!bound.ok()) {

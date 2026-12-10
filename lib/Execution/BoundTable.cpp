@@ -7,12 +7,14 @@
 
 #include "meld/Execution/BoundTable.h"
 
+#include "meld/Execution/ArrowCompute.h"
 #include "meld/Support/Fatal.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
 
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 #include <arrow/util/bit_util.h>
 #include <arrow/util/bitmap_ops.h>
 
@@ -119,6 +121,9 @@ arrow::Result<BoundTable> BoundTable::fromArrow(const arrow::Table &table) {
   for (int index = 0; index < table.num_columns(); ++index) {
     BoundColumn column;
     column.field = table.field(index);
+    // A string column is one whatever its offsets are wide enough to reach.
+    if (column.field->type()->id() == arrow::Type::LARGE_STRING)
+      column.field = column.field->WithType(arrow::utf8());
     for (const auto &array : table.column(index)->chunks()) {
       const arrow::ArrayData &data = *array->data();
       ColumnChunk chunk;
@@ -126,8 +131,10 @@ arrow::Result<BoundTable> BoundTable::fromArrow(const arrow::Table &table) {
       chunk.offset = data.offset;
       if (data.buffers.size() > 1)
         chunk.values = DataBuffer::host(data.buffers[1]);
-      if (data.type->id() == arrow::Type::STRING)
+      if (data.type->id() == arrow::Type::STRING || data.type->id() == arrow::Type::LARGE_STRING)
         chunk.channels.push_back(EncodedChannel{DataBuffer::host(data.buffers[2])});
+      if (data.type->id() == arrow::Type::LARGE_STRING)
+        chunk.offsetBytes = sizeof(int64_t);
       // Arrow leaves the bitmap out when nothing is NULL, and so does a
       // chunk.
       if (!data.buffers.empty() && data.buffers[0] && array->null_count() != 0)
@@ -163,9 +170,18 @@ arrow::Result<std::shared_ptr<arrow::Table>> BoundTable::toArrow() const {
       arrow::BufferVector buffers{wrap(chunk.validity), wrap(chunk.values)};
       for (const EncodedChannel &channel : chunk.channels)
         buffers.push_back(wrap(channel.buffer));
-      chunks.push_back(arrow::MakeArray(
-          arrow::ArrayData::Make(column.field->type(), chunk.rows, std::move(buffers),
-                                 chunk.validity.present() ? chunk.nullCount : 0, chunk.offset)));
+      bool wide = chunk.offsetBytes == sizeof(int64_t);
+      std::shared_ptr<arrow::Array> array = arrow::MakeArray(arrow::ArrayData::Make(
+          wide ? arrow::large_utf8() : column.field->type(), chunk.rows, std::move(buffers),
+          chunk.validity.present() ? chunk.nullCount : 0, chunk.offset));
+      // Arrow's chunks of one column are all of its one type.
+      if (wide) {
+        ARROW_RETURN_NOT_OK(initializeCompute());
+        ARROW_ASSIGN_OR_RAISE(arrow::Datum narrowed,
+                              arrow::compute::Cast(array, column.field->type()));
+        array = narrowed.make_array();
+      }
+      chunks.push_back(std::move(array));
     }
     if (chunks.empty()) {
       ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> empty,
@@ -206,7 +222,10 @@ arrow::Status mlir::meld::checkBound(const BoundTable &table) {
         return arrow::Status::Invalid("column '", name, "' has ", chunk.validity.bytes,
                                       " bytes of validity, fewer than its rows need");
       if (column.field->type()->id() == arrow::Type::STRING) {
-        int64_t needed = (end + 1) * static_cast<int64_t>(sizeof(int32_t));
+        if (chunk.offsetBytes != sizeof(int32_t) && chunk.offsetBytes != sizeof(int64_t))
+          return arrow::Status::Invalid("column '", name, "' has offsets of ", chunk.offsetBytes,
+                                        " bytes, not of 4 or 8");
+        int64_t needed = (end + 1) * chunk.offsetBytes;
         if (chunk.rows > 0 && chunk.values.bytes < needed)
           return arrow::Status::Invalid("column '", name, "' has ", chunk.values.bytes,
                                         " bytes of offsets, not the ", needed, " its rows need");

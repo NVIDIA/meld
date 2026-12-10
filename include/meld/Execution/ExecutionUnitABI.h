@@ -62,6 +62,12 @@ namespace mlir::meld {
 /// order, each in `codec::channelBuffersOf` order. Its fragments start at a
 /// chunk boundary.
 ///
+/// A string column's values are its 32-bit offsets, and two buffers of its
+/// own follow the last pair the same way: its bytes, and its 64-bit offsets,
+/// null where the offsets are 32-bit ones. A column whose bytes run past
+/// where 32-bit offsets reach has 64-bit ones, and no values pointer; which
+/// a fragment has is the fragment's to say, not the unit's.
+///
 /// `inputRows` has one row count per fragment, in the same order, because
 /// nothing about a fragment's buffers says how far they run.
 ///

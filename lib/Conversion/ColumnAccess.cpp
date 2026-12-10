@@ -372,6 +372,7 @@ func::FuncOp ColumnAccess::loadStringFunc(bool nullable) {
   std::string name = nullable ? "meld_load_string_nullable" : "meld_load_string";
 
   Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
   Type i8 = builder_.getI8Type();
   Type indexType = builder_.getIndexType();
   Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
@@ -385,23 +386,43 @@ func::FuncOp ColumnAccess::loadStringFunc(bool nullable) {
         Value column = entry->getArgument(1);
         Value bytesBuffer = entry->getArgument(2);
         Value row = entry->getArgument(3);
+        Value next = builder_.create<arith::AddIOp>(loc_, row, context_.constantIndex(1));
 
-        // Row `row` runs from its offset to the next one's.
-        Value offsets = valuesPointer(table, column);
-        auto offsetAt = [&](Value at) -> Value {
-          Value element = builder_.create<LLVM::GEPOp>(loc_, pointer, i32, offsets,
-                                                       ValueRange{context_.asOffset(at)});
-          return builder_.create<LLVM::LoadOp>(loc_, i32, element);
-        };
-        Value start = offsetAt(row);
-        Value end = offsetAt(builder_.create<arith::AddIOp>(loc_, row, context_.constantIndex(1)));
+        // Row `row` runs from its offset to the next one's, which are 64-bit
+        // where the buffer after the bytes is there, and 32-bit otherwise.
+        Value wide = loadBufferPointer(
+            table, builder_.create<arith::AddIOp>(loc_, bytesBuffer, context_.constantIndex(1)));
+        Value isWide = builder_.create<LLVM::ICmpOp>(loc_, LLVM::ICmpPredicate::ne, wide,
+                                                     builder_.create<LLVM::ZeroOp>(loc_, pointer));
+        auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i64, i64}, isWide,
+                                               /*withElseRegion=*/true);
+        {
+          OpBuilder::InsertionGuard guard(builder_);
+          auto offsetsAt = [&](Value offsets, Type element, bool extend) {
+            SmallVector<Value> bounds;
+            for (Value at : {row, next}) {
+              Value address = builder_.create<LLVM::GEPOp>(loc_, pointer, element, offsets,
+                                                           ValueRange{context_.asOffset(at)});
+              Value offset = builder_.create<LLVM::LoadOp>(loc_, element, address);
+              bounds.push_back(extend ? builder_.create<arith::ExtSIOp>(loc_, i64, offset)
+                                      : offset);
+            }
+            builder_.create<scf::YieldOp>(loc_, bounds);
+          };
+          builder_.setInsertionPointToStart(ifOp.thenBlock());
+          offsetsAt(wide, i64, false);
+          builder_.setInsertionPointToStart(ifOp.elseBlock());
+          offsetsAt(valuesPointer(table, column), i32, true);
+        }
+        Value start = ifOp.getResult(0);
+        Value end = ifOp.getResult(1);
 
+        // One string is shorter than 32-bit offsets reach, wherever it starts.
         Value bytes = loadBufferPointer(table, bytesBuffer);
-        Value first = builder_.create<LLVM::GEPOp>(
-            loc_, pointer, i8, bytes,
-            ValueRange{builder_.create<arith::ExtSIOp>(loc_, builder_.getI64Type(), start)});
-        SmallVector<Value> answer{
-            context_.stringView(first, builder_.create<arith::SubIOp>(loc_, end, start))};
+        Value first = builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bytes, ValueRange{start});
+        SmallVector<Value> answer{context_.stringView(
+            first, builder_.create<arith::TruncIOp>(
+                       loc_, i32, builder_.create<arith::SubIOp>(loc_, end, start)))};
         if (nullable)
           answer.push_back(isNullAt(table, column, row));
         builder_.create<func::ReturnOp>(loc_, answer);

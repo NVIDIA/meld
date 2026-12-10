@@ -52,7 +52,8 @@ struct FragmentColumn {
   /// Absent when no row is NULL.
   DataBuffer validity;
   /// An encoded column's channels, rebased to the fragment's first chunk,
-  /// or a string column's bytes, which its offsets reach from the start.
+  /// or a string column's bytes, which its offsets reach from the start,
+  /// and its 64-bit offsets, absent where they are 32-bit ones in `values`.
   std::vector<DataBuffer> channels;
 };
 

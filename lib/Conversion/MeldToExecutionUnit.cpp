@@ -632,15 +632,16 @@ FailureOr<SmallVector<UnitEmitter::ColumnReading>> UnitEmitter::readingOf(NamedT
     readings[column].scheme = scheme;
   }
 
-  // After every column's pair, a string's bytes the same as an encoded
-  // column's channels.
+  // After every column's pair, a string's bytes and 64-bit offsets the same
+  // as an encoded column's channels.
   int64_t next = fieldTypes.size() * ExecutionUnitABI::pointersPerColumn;
   for (auto [reading, fieldType] : llvm::zip_equal(readings, fieldTypes)) {
     if (reading.scheme) {
       reading.firstBuffer = next;
       next += codec::channelBuffersOf(reading.scheme).size();
     } else if (isa<VarcharType>(valueTypeOf(fieldType))) {
-      reading.firstBuffer = next++;
+      reading.firstBuffer = next;
+      next += 2;
     }
   }
   return readings;

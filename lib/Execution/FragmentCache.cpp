@@ -236,13 +236,20 @@ arrow::Result<FragmentColumn> encodedAt(const BoundColumn &column, const ColumnC
 
 /// The rows `rows` from `row` of `chunk`'s string column: its offsets and
 /// validity from that row, and all of its bytes, which the offsets reach
-/// from the start.
+/// from the start. 32-bit offsets are its values, and 64-bit ones the
+/// channel after its bytes, as `ExecutionUnitABI` has a unit read them.
 arrow::Result<FragmentColumn> stringsAt(const ColumnChunk &chunk, int64_t row, int64_t rows,
                                         DeviceAllocator *deviceMemory) {
   int64_t start = chunk.offset + row;
+  DataBuffer offsets = chunk.values.from(start * chunk.offsetBytes);
   FragmentColumn sliced;
-  sliced.values = chunk.values.from(start * static_cast<int64_t>(sizeof(int32_t)));
   sliced.channels.push_back(chunk.channels.front().buffer);
+  if (chunk.offsetBytes == sizeof(int32_t)) {
+    sliced.values = std::move(offsets);
+    sliced.channels.emplace_back();
+  } else {
+    sliced.channels.push_back(std::move(offsets));
+  }
   ARROW_ASSIGN_OR_RAISE(sliced.validity, validityAt(chunk, start, rows, deviceMemory));
   return sliced;
 }

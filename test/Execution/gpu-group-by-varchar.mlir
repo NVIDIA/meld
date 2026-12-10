@@ -5,10 +5,14 @@
 //
 // String keys on the GPU: thousands of groups, some NULL, gathered into a
 // strings column on the card, or brought back to the host, and across a
-// table that has to grow.
+// table that has to grow, read through 64-bit offsets as well as 32-bit
+// ones.
 //
 // RUN: %python -c "print('l_suppkey,l_quantity'); [print(('' if row % 97 == 0 else 'supplier#' + str(row % 3000)) + ',' + str(row % 50)) for row in range(20000)]" > %t.csv
 // RUN: meld-run %S/group-by-varchar.mlir --target gpu \
+// RUN:   --table tpch.lineitem=%S/Inputs/lineitem-string-flags.csv \
+// RUN:   | FileCheck %S/group-by-varchar.mlir
+// RUN: meld-run %S/group-by-varchar.mlir --target gpu --chunk-rows 3 --wide-string-offsets \
 // RUN:   --table tpch.lineitem=%S/Inputs/lineitem-string-flags.csv \
 // RUN:   | FileCheck %S/group-by-varchar.mlir
 // RUN: meld-run %s --target gpu --table tpch.lineitem=%t.csv -o %t.host.arrow

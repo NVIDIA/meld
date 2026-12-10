@@ -5,9 +5,12 @@
 // RUN:   | FileCheck %s
 // RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-string-flags.csv \
 // RUN:   --chunk-rows 3 --jobs 4 | FileCheck %s
+// RUN: meld-run %s --table tpch.lineitem=%S/Inputs/lineitem-string-flags.csv \
+// RUN:   --chunk-rows 3 --jobs 4 --wide-string-offsets | FileCheck %s
 
 // Q1's grouping by two strings. NULL is a group of its own, and two flags
 // differing only in their last byte past the first eight are two groups.
+// The strings' offsets may be 64-bit as well as 32-bit.
 
 // CHECK:      flag:
 // CHECK:      "A",

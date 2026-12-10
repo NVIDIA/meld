@@ -76,6 +76,9 @@ struct ColumnChunk {
   /// Absent for an encoded chunk. A string column's offsets, of which there
   /// is one more than there are rows.
   DataBuffer values;
+  /// The bytes of each of a string chunk's offsets: 4, or 8 for one whose
+  /// bytes run past where 32-bit offsets reach.
+  int64_t offsetBytes = sizeof(int32_t);
   /// Absent when no row is NULL.
   DataBuffer validity;
   /// Negative where unknown. A device chunk with validity bound to a run
@@ -117,11 +120,13 @@ struct BoundTable {
   bool onDevice() const;
   bool encoded() const;
 
-  /// `table`'s buffers, uncopied.
+  /// `table`'s buffers, uncopied. A `large_utf8` column is bound as a string
+  /// column with 64-bit offsets.
   static arrow::Result<BoundTable> fromArrow(const arrow::Table &table);
 
-  /// The plain host columns as an Arrow table, uncopied. Fails on an
-  /// encoded or device column.
+  /// The plain host columns as an Arrow table, uncopied but for the strings
+  /// of a chunk with 64-bit offsets, which are narrowed to 32-bit ones.
+  /// Fails on an encoded or device column, or on strings too long to narrow.
   arrow::Result<std::shared_ptr<arrow::Table>> toArrow() const;
 };
 

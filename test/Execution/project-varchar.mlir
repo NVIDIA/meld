@@ -4,9 +4,12 @@
 // RUN: meld-run %s --table tpch.customer=%S/Inputs/customer-phones.csv | FileCheck %s
 // RUN: meld-run %s --table tpch.customer=%S/Inputs/customer-phones.csv \
 // RUN:   --chunk-rows 3 --jobs 4 | FileCheck %s
+// RUN: meld-run %s --table tpch.customer=%S/Inputs/customer-phones.csv \
+// RUN:   --chunk-rows 3 --jobs 4 --wide-string-offsets | FileCheck %s
 
 // A unit answering strings as rows: a column as it was read and a
-// substring of it. Row 8 is dropped.
+// substring of it. Row 8 is dropped. The strings' offsets may be 64-bit as
+// well as 32-bit.
 
 // CHECK:      phone:
 // CHECK:      "13-761-547-5974"
