@@ -35,4 +35,6 @@ target_include_directories(MeldGroupRange
 target_include_directories(MeldGroupRange SYSTEM PRIVATE
   $<TARGET_PROPERTY:MLIRMeldExecution,INTERFACE_INCLUDE_DIRECTORIES>)
 
-add_subdirectory(test)
+if(MELD_INCLUDE_TESTS)
+  add_subdirectory(test)
+endif()
