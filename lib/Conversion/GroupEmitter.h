@@ -81,6 +81,10 @@ private:
   Value packWords(Value buffer, ArrayRef<FieldValue> values) override {
     return keys_.pack(buffer, values);
   }
+  bool shared() override { return context_.onGpu(); }
+  void storeField(int64_t column, Value slot, FieldValue value) override {
+    columns_.storeField(outputTable_, column, outputFieldTypes_[column], slot, value);
+  }
   LLVM::LLVMFuncOp runtimeFunction(StringRef name, Type result, ArrayRef<Type> arguments) override {
     return context_.runtimeFunction(name, result, arguments);
   }

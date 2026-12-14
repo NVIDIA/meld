@@ -51,6 +51,11 @@
 /// compare and exchange.
 using MeldSlotClaim = uint16_t;
 
+/// What a shared table's claim word holds once its slot is a group's, with
+/// the keys there to be compared against. Emitted code that takes a slot
+/// without the runtime, where no lane ever compares keys, writes this.
+inline constexpr MeldSlotClaim meldSlotReady = 2;
+
 /// The table a grouped unit fills in, as the runtime that allocated it
 /// describes it. A unit is handed this and passes it back unread.
 struct MeldGroupTable {

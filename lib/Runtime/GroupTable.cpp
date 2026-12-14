@@ -35,7 +35,7 @@ enum : MeldSlotClaim {
   /// an answer.
   slotFilling = 1,
   /// Taken, with the keys there to be compared against.
-  slotReady = 2,
+  slotReady = meldSlotReady,
 };
 
 #if defined(__CUDA_ARCH__)

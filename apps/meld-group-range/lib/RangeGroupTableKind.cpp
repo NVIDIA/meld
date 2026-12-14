@@ -11,6 +11,13 @@
 // here that a card could not run, and the device half of this table is
 // only a question of where the memory comes from.
 //
+// Unless the claim has nothing to do. A slot here is its key's and no
+// other's, so no lane ever compares keys, and where every measure starts
+// at zero — which a card's buffers arrive cleared to — there is nothing to
+// fill in before the slot is anybody else's either. Taking it is then a
+// store of the key and of the claim, which every lane of the group may
+// make and all make the same.
+//
 //===----------------------------------------------------------------------===//
 
 #include "RangeTable.h"
@@ -22,7 +29,11 @@
 #include "meld/Dialect/Meld/IR/MeldTypes.h"
 #include "meld/Execution/ExecutionUnitABI.h"
 
+#include "meld/Runtime/GroupTable.h"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
@@ -73,6 +84,26 @@ public:
     Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
     claim_ = site_.runtimeFunction("meld_group_claim", i64,
                                    {pointer, pointer, i64, pointer, i64, pointer});
+
+    // A table a thread has to itself is in memory nobody cleared.
+    claimFree_ =
+        site_.shared() && llvm::all_of(site_.measureIdentities(), [](Value identity) {
+          return matchPattern(identity, m_Zero()) || matchPattern(identity, m_PosZeroFloat());
+        });
+    if (claimFree_) {
+      // The claims and how many slots there are, out of the descriptor
+      // `MeldGroupTable` is.
+      auto descriptor = LLVM::LLVMStructType::getLiteral(
+          builder.getContext(),
+          {pointer, builder.getI32Type(), builder.getI32Type(), pointer, i64, i64});
+      auto field = [&](int32_t index, Type type) {
+        Value at = builder.create<LLVM::GEPOp>(site_.loc(), pointer, descriptor, table_,
+                                               ArrayRef<LLVM::GEPArg>{0, index});
+        return builder.create<LLVM::LoadOp>(site_.loc(), type, at).getResult();
+      };
+      claims_ = field(3, pointer);
+      slots_ = field(4, i64);
+    }
   }
 
   GroupSlot emitSlotOf(ArrayRef<FieldValue> keys) override {
@@ -97,18 +128,64 @@ public:
       slot = builder.create<arith::SelectOp>(loc, keys.front().isNull, pastTheEnd, slot);
     }
 
-    auto callOp = builder.create<LLVM::CallOp>(
-        loc, claim_, ValueRange{table_, site_.status(), slot, keyWords_, keyNulls, identities_});
+    auto claim = [&] {
+      return builder
+          .create<LLVM::CallOp>(
+              loc, claim_,
+              ValueRange{table_, site_.status(), slot, keyWords_, keyNulls, identities_})
+          .getResult();
+    };
+    Type keyType = site_.fieldTypes().front();
+    if (auto nullable = dyn_cast<NullableType>(keyType))
+      keyType = nullable.getValueType();
+    Value taken;
+    if (claimFree_ && key.getType() == keyType) {
+      // A slot outside the table goes to the runtime, which says so.
+      Value inside = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, slot, slots_);
+      auto ifOp = builder.create<scf::IfOp>(loc, i64, inside, /*withElseRegion=*/true);
+      OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPointToStart(ifOp.thenBlock());
+      takeWithoutClaiming(slot, key);
+      builder.create<scf::YieldOp>(loc, slot);
+      builder.setInsertionPointToStart(ifOp.elseBlock());
+      builder.create<scf::YieldOp>(loc, claim());
+      taken = ifOp.getResult(0);
+    } else {
+      taken = claim();
+    }
 
-    Value found = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, callOp.getResult(),
-                                                site_.zeroOf(i64));
-    Value index =
-        builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), callOp.getResult());
+    Value found =
+        builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, taken, site_.zeroOf(i64));
+    Value index = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), taken);
     return {index, found};
   }
 
 private:
+  /// Makes `slot`, inside the table, the group of `key`: the key written,
+  /// and the claim saying the slot is taken for the scan-out to find.
+  void takeWithoutClaiming(Value slot, Value key) {
+    OpBuilder &builder = site_.builder();
+    Location loc = site_.loc();
+    Value index = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), slot);
+    site_.storeField(0, index, FieldValue{key, Value()});
+
+    Type pointer = LLVM::LLVMPointerType::get(builder.getContext());
+    Type claimType = builder.getIntegerType(8 * sizeof(MeldSlotClaim));
+    Value at = builder.create<LLVM::GEPOp>(loc, pointer, claimType, claims_, ValueRange{slot});
+    builder.create<LLVM::StoreOp>(
+        loc, site_.constantOf(builder.getIntegerAttr(claimType, meldSlotReady)), at,
+        /*alignment=*/sizeof(MeldSlotClaim), /*isVolatile=*/false, /*isNonTemporal=*/false,
+        /*isInvariantGroup=*/false, LLVM::AtomicOrdering::monotonic);
+  }
+
   GroupTableSite &site_;
+
+  /// Whether the table is a card's and every measure starts at zero, which
+  /// is what lets a slot be taken without the runtime; and then the claims
+  /// and how many slots there are, read above the loops.
+  bool claimFree_ = false;
+  Value claims_;
+  Value slots_;
 
   Value table_;
   Value keyWords_;

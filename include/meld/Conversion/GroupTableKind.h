@@ -85,6 +85,16 @@ public:
   /// pointer and length, and answers the mask of which of them are NULL.
   virtual Value packWords(Value buffer, ArrayRef<FieldValue> values) = 0;
 
+  /// Whether every lane of a launch reaches into the one table, as on a
+  /// card, rather than a thread having its own. A shared table's claims
+  /// are a `MeldSlotClaim` a slot, and one a thread has to itself a bit.
+  virtual bool shared() = 0;
+
+  /// Writes `value` into column `column` at `slot`, its validity bit
+  /// included, the way the unit's machine writes a bit other lanes may be
+  /// writing beside it.
+  virtual void storeField(int64_t column, Value slot, FieldValue value) = 0;
+
   /// A declaration of one of the runtime's functions, added to the module
   /// the first time it is asked for.
   virtual LLVM::LLVMFuncOp runtimeFunction(StringRef name, Type result,
