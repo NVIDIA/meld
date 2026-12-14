@@ -61,6 +61,7 @@ int64_t slotsToStartWith(int64_t rows, int64_t expectedGroups) {
 
 HashTableSizing::HashTableSizing(const GroupTableDemand &demand)
     : mostSlots_(demand.mostGroups < 0 ? mostSlotsThereAre : mostSlotsFor(demand.mostGroups)),
+      everyRow_(mostSlotsFor(demand.rows)),
       slots_(std::min(demand.asked > 0 ? rounded(demand.asked)
                                        : slotsToStartWith(demand.rows, demand.expectedGroups),
                       mostSlots_)) {}
@@ -77,10 +78,17 @@ int64_t HashTableSizing::probeLimit() const {
 }
 
 bool HashTableSizing::grow() {
+  // A launch that filled its table ran over every row for nothing, which
+  // costs as much as the run that fits, so a guess that was low is not
+  // tried again a little higher: the next table has room for every row
+  // the launch reads, and doubles past that only where a join pairs them.
+  //
   // Doubled only where doubling stays under the ceiling, which also keeps
   // it a number: `mostSlots_` is at most half of what an int64 has room
   // for, so twice anything below it is still one.
   int64_t wider = slots_ >= mostSlots_ / 2 ? mostSlots_ : std::min(rounded(slots_ * 2), mostSlots_);
+  if (slots_ < everyRow_)
+    wider = std::max(wider, std::min(everyRow_, mostSlots_));
   if (wider <= slots_)
     return false;
   slots_ = wider;

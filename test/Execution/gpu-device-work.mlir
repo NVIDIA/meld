@@ -19,18 +19,20 @@
 // RUN:   | FileCheck %s --check-prefix=JOIN
 
 // The groups are counted a tile at a time, the counts read back and added
-// up, each group given its row, and each column gathered to those rows.
+// up, each group given its row, and each column gathered to those rows. The
+// first table is too small for the 6000 groups, so the one they land in has
+// room for every one of the 20000 rows.
 // GROUPS:      device work:
 // GROUPS-NEXT: load units
 // GROUPS:      run unit {{.*}}, 11 arguments
-// GROUPS:      run meld_count_claims over 2 tiles of 4096, 3 arguments
+// GROUPS:      run meld_count_claims over 16 tiles of 4096, 3 arguments
 // GROUPS-NEXT: wait
 // GROUPS-NEXT: wait
-// GROUPS-NEXT: run meld_place_claims over 2 tiles of 4096, 4 arguments
-// GROUPS-NEXT: run meld_gather_values over 8192 rows, 5 arguments
+// GROUPS-NEXT: run meld_place_claims over 16 tiles of 4096, 4 arguments
+// GROUPS-NEXT: run meld_gather_values over 65536 rows, 5 arguments
 // GROUPS-NEXT: clear 768 bytes
-// GROUPS-NEXT: run meld_gather_bits over 8192 rows, 4 arguments
-// GROUPS:      run meld_gather_values over 8192 rows, 5 arguments
+// GROUPS-NEXT: run meld_gather_bits over 65536 rows, 4 arguments
+// GROUPS:      run meld_gather_values over 65536 rows, 5 arguments
 // GROUPS:      wait
 // GROUPS-NOT:  run
 

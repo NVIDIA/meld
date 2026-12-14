@@ -22,7 +22,9 @@ namespace mlir::meld {
 /// How big a hash table is made, and how much bigger after one turns out
 /// too small. Shared by the table on this machine's cores and the one on
 /// a card: the slot a hash lands in is its low bits either way, so both
-/// want a power of two, and both grow by doubling until the groups fit.
+/// want a power of two. A table that turns out too small grows at once to
+/// room for every row the launch reads being its own group, and by doubling
+/// past that, which a join's pairs can still outgrow.
 ///
 /// Low to start with on purpose: a slot is a row of the answer in every
 /// column, so sizing for every row being its own group spends twice the
@@ -40,6 +42,8 @@ private:
   /// The table this one cannot be grown past, which is of the groups
   /// there can be rather than of the rows.
   int64_t mostSlots_;
+  /// Room for every row the launch reads being its own group.
+  int64_t everyRow_;
   int64_t slots_;
 };
 
