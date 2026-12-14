@@ -120,24 +120,29 @@
 // every lane of a launch runs the same code.
 // CHECK-NOT: meld_group_compact
 
-// Folded by warp, which is the default, the lanes folding into one slot
-// at once find each other by it: a lane with no slot keys on -1, so it
-// meets only others with none. Whether a group has an answer is one vote
-// among them, taken before the lanes add up what they bring, in rounds for
-// as long as any lane still has a peer to take in. Only the lowest lane of
-// each slot folds, with the functions a lane folding alone calls, and what
-// it folds counts.
+// Folded by warp, which is the default, the lanes with the same keys find
+// each other by them, and only the lowest asks the table for their slot,
+// which it hands the rest; a lane the table had no room for gets -1. The
+// lanes on one slot are then the lanes with the same keys. Whether a group
+// has an answer is one vote among them, taken before the lanes add up what
+// they bring, in rounds for as long as any lane still has a peer to take
+// in. Only the lowest lane of each slot folds, with the functions a lane
+// folding alone calls, and what it folds counts.
 // WARP-LABEL: func.func @meld_unit_0(
-// WARP: %[[FOUND:.*]] = llvm.call @meld_group_slot(
-// WARP: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %{{.*}} : i64
-// WARP: %[[KEY:.*]] = arith.select %[[HAS_SLOT]], %{{.*}}, %{{.*}} : i64
 // WARP: %[[MASK:.*]] = llvm.call_intrinsic "llvm.nvvm.activemask"() : () -> i32
-// WARP: %[[PEERS:.*]] = nvvm.match.sync any %[[MASK]], %[[KEY]] : i64 -> i32
+// WARP: %[[MATCHED:.*]] = nvvm.match.sync any %[[MASK]], %{{.*}} : i64 -> i32
+// WARP: %[[PEERS:.*]] = arith.andi %[[MASK]], %[[MATCHED]] : i32
+// WARP: %[[LEADER:.*]] = "llvm.intr.cttz"(%[[PEERS]])
+// WARP: scf.if %{{.*}} -> (i64) {
+// WARP: llvm.call @meld_group_slot(
+// WARP: } else {
+// WARP: nvvm.shfl.sync idx %[[MASK]], %{{.*}}, %[[LEADER]]
+// WARP-NOT: nvvm.match.sync
 // WARP: nvvm.vote.sync ballot %[[MASK]]
 // WARP: scf.while
 // WARP: nvvm.vote.sync any %[[MASK]]
 // WARP: nvvm.shfl.sync idx %[[MASK]]
-// WARP: %[[LOWEST:.*]] = "llvm.intr.cttz"(%[[PEERS]])
+// WARP: "llvm.intr.cttz"(%[[PEERS]])
 // WARP: scf.if
 // WARP: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %true, %{{.*}})
 // WARP-NOT: call @meld_fold_group

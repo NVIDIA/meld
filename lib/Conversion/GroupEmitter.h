@@ -103,7 +103,16 @@ private:
   /// Folds a row into its group the way `GroupFolds::Warp` says: the lanes
   /// of the warp on the same slot add up what they bring, and the lowest
   /// of them folds the total in.
-  void emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments);
+  void emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments, Value mask = Value(),
+                     Value peers = Value());
+
+  /// The slot of `keys` as the lanes of the warp holding the same keys
+  /// find it together: the lowest of them asks the table and the rest are
+  /// told. Only keys whose bits are their value can be matched like that.
+  static bool matchesByBits(ArrayRef<FieldValue> keys);
+  /// `mask` and `peers` are what `emitWarpFolds` would otherwise work out
+  /// again: lanes with the same keys are the lanes on the same slot.
+  GroupSlot emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers);
 
   /// `value` as the lane `source` of the lanes in `mask` holds it.
   Value shuffleFrom(Value mask, Value value, Value source);

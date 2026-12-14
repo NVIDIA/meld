@@ -72,9 +72,11 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
     return failure();
 
   // A row the table had no room for folds into nothing.
-  GroupSlot found = slots_->emitSlotOf(*keys);
+  Value mask, peers;
+  GroupSlot found = warpFolds_ && matchesByBits(*keys) ? emitSharedSlotOf(*keys, mask, peers)
+                                                       : slots_->emitSlotOf(*keys);
   if (warpFolds_) {
-    emitWarpFolds(found, *arguments);
+    emitWarpFolds(found, *arguments, mask, peers);
     return success();
   }
   auto ifOp = builder_.create<scf::IfOp>(loc_, found.found);
@@ -313,7 +315,8 @@ Value GroupEmitter::shuffleFrom(Value mask, Value value, Value source) {
 //
 // Every lane that came this far takes part, which is whatever the warp has
 // active here: rows a filter dropped, or lanes out of rows, are elsewhere.
-void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments) {
+void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments, Value mask,
+                                 Value peers) {
   Type i1 = builder_.getI1Type();
   Type i32 = builder_.getI32Type();
   Type i64 = builder_.getI64Type();
@@ -341,14 +344,16 @@ void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments
     answers.push_back(aggregates_.measureHasAnswer(accumulator, argument));
     operations.push_back(*accumulator.fold->atomicFold(accumulator.payload));
   }
-  Value slot = builder_.create<arith::IndexCastOp>(loc_, i64, found.index);
-  Value key = builder_.create<arith::SelectOp>(loc_, found.found, slot,
-                                               context_.constantOf(builder_.getI64IntegerAttr(-1)));
-  Value mask = builder_
-                   .create<LLVM::CallIntrinsicOp>(
-                       loc_, i32, builder_.getStringAttr("llvm.nvvm.activemask"), ValueRange{})
-                   .getResult(0);
-  Value peers = builder_.create<NVVM::MatchSyncOp>(loc_, i32, mask, key, NVVM::MatchSyncKind::any);
+  if (!peers) {
+    Value slot = builder_.create<arith::IndexCastOp>(loc_, i64, found.index);
+    Value key = builder_.create<arith::SelectOp>(
+        loc_, found.found, slot, context_.constantOf(builder_.getI64IntegerAttr(-1)));
+    mask = builder_
+               .create<LLVM::CallIntrinsicOp>(
+                   loc_, i32, builder_.getStringAttr("llvm.nvvm.activemask"), ValueRange{})
+               .getResult(0);
+    peers = builder_.create<NVVM::MatchSyncOp>(loc_, i32, mask, key, NVVM::MatchSyncKind::any);
+  }
   Value lane = builder_.create<NVVM::LaneIdOp>(loc_, i32);
   Value one = i32Constant(1);
   Value below =
@@ -430,4 +435,75 @@ void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments
                                              found.index, whileOp.getResult(2 + index),
                                              context_.constantTrue(), answers[index]});
   }
+}
+
+//===----------------------------------------------------------------------===//
+// Slots a warp looks up together
+//===----------------------------------------------------------------------===//
+
+bool GroupEmitter::matchesByBits(ArrayRef<FieldValue> keys) {
+  return llvm::all_of(keys, [](const FieldValue &key) {
+    return isa<IntegerType, FloatType>(key.payload.getType());
+  });
+}
+
+// Lanes with the same keys share a group, so asking the table once for all
+// of them is as good as asking for each, and leaves the others nothing to
+// contend over. Keys arrive canonical and a NULL's payload is zero, so two
+// rows have the same keys exactly when their bits and NULL flags agree.
+GroupSlot GroupEmitter::emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers) {
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  mask = builder_
+             .create<LLVM::CallIntrinsicOp>(
+                 loc_, i32, builder_.getStringAttr("llvm.nvvm.activemask"), ValueRange{})
+             .getResult(0);
+  peers = mask;
+  auto matchOn = [&](Value word) {
+    Value matched =
+        builder_.create<NVVM::MatchSyncOp>(loc_, i32, mask, word, NVVM::MatchSyncKind::any);
+    peers = builder_.create<arith::AndIOp>(loc_, peers, matched);
+  };
+  for (const FieldValue &key : keys) {
+    Value payload = key.payload;
+    unsigned bits = payload.getType().getIntOrFloatBitWidth();
+    Type bitsType = builder_.getIntegerType(bits);
+    if (isa<FloatType>(payload.getType()))
+      payload = builder_.create<arith::BitcastOp>(loc_, bitsType, payload);
+    for (unsigned at = 0; at < bits; at += 64) {
+      Value piece = payload;
+      if (at)
+        piece = builder_.create<arith::ShRUIOp>(
+            loc_, piece, context_.constantOf(builder_.getIntegerAttr(bitsType, at)));
+      if (bits > 64)
+        piece = builder_.create<arith::TruncIOp>(loc_, i64, piece);
+      else if (bits < 64)
+        piece = builder_.create<arith::ExtUIOp>(loc_, i64, piece);
+      matchOn(piece);
+    }
+    if (key.nullable())
+      matchOn(builder_.create<arith::ExtUIOp>(loc_, i32, key.isNull));
+  }
+
+  Value lane = builder_.create<NVVM::LaneIdOp>(loc_, i32);
+  Value lowest =
+      builder_.create<LLVM::CountTrailingZerosOp>(loc_, i32, peers, builder_.getBoolAttr(false));
+  Value leads = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, lane, lowest);
+  Value none = context_.constantOf(builder_.getI64IntegerAttr(-1));
+  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i64}, leads, /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(ifOp.thenBlock());
+    GroupSlot asked = slots_->emitSlotOf(keys);
+    Value index = builder_.create<arith::IndexCastOp>(loc_, i64, asked.index);
+    builder_.create<scf::YieldOp>(
+        loc_, ValueRange{builder_.create<arith::SelectOp>(loc_, asked.found, index, none)});
+    builder_.setInsertionPointToStart(ifOp.elseBlock());
+    builder_.create<scf::YieldOp>(loc_, ValueRange{none});
+  }
+
+  Value slot = shuffleFrom(mask, ifOp.getResult(0), lowest);
+  Value found =
+      builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge, slot, context_.zeroOf(i64));
+  return {builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), slot), found};
 }
