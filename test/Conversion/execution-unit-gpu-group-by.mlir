@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// RUN: meld-opt %s --meld-to-execution-unit=target=gpu | FileCheck %s
+// RUN: meld-opt %s --meld-to-execution-unit="target=gpu group-folds=lane" | FileCheck %s
+// RUN: meld-opt %s --meld-to-execution-unit=target=gpu | FileCheck %s --check-prefix=WARP
 
 // One table in memory every lane of a launch can reach, which is the same
 // table a CPU thread builds and the same runtime call that finds a row's
@@ -118,6 +119,29 @@
 // one pass over the whole of it that has to happen exactly once, and
 // every lane of a launch runs the same code.
 // CHECK-NOT: meld_group_compact
+
+// Folded by warp, which is the default, the lanes folding into one slot
+// at once find each other by it: a lane with no slot keys on -1, so it
+// meets only others with none. Whether a group has an answer is one vote
+// among them, taken before the lanes add up what they bring, in rounds for
+// as long as any lane still has a peer to take in. Only the lowest lane of
+// each slot folds, with the functions a lane folding alone calls, and what
+// it folds counts.
+// WARP-LABEL: func.func @meld_unit_0(
+// WARP: %[[FOUND:.*]] = llvm.call @meld_group_slot(
+// WARP: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %{{.*}} : i64
+// WARP: %[[KEY:.*]] = arith.select %[[HAS_SLOT]], %{{.*}}, %{{.*}} : i64
+// WARP: %[[MASK:.*]] = llvm.call_intrinsic "llvm.nvvm.activemask"() : () -> i32
+// WARP: %[[PEERS:.*]] = nvvm.match.sync any %[[MASK]], %[[KEY]] : i64 -> i32
+// WARP: nvvm.vote.sync ballot %[[MASK]]
+// WARP: scf.while
+// WARP: nvvm.vote.sync any %[[MASK]]
+// WARP: nvvm.shfl.sync idx %[[MASK]]
+// WARP: %[[LOWEST:.*]] = "llvm.intr.cttz"(%[[PEERS]])
+// WARP: scf.if
+// WARP: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %true, %{{.*}})
+// WARP-NOT: call @meld_fold_group
+// WARP: call @meld_fold_group_fmin_nullable_f64
 
 meld.plan version "0.99.0" {
   meld.extension_urn @arithmetic "urn:arithmetic"
