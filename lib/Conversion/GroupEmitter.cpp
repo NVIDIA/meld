@@ -53,7 +53,13 @@ LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFiel
 
   // A table that will not serve this unit has already said why.
   slots_ = kind->open(*this);
-  return success(slots_ != nullptr);
+  if (!slots_)
+    return failure();
+
+  // A table addressed by key finds a slot as cheaply as the cache would.
+  if (context_.onGpu() && !context_.lanesAreExternal() && name == openAddressingGroupTableKind)
+    prepareSlotCache();
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -73,8 +79,8 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
 
   // A row the table had no room for folds into nothing.
   Value mask, peers;
-  GroupSlot found = warpFolds_ && matchesByBits(*keys) ? emitSharedSlotOf(*keys, mask, peers)
-                                                       : slots_->emitSlotOf(*keys);
+  GroupSlot found =
+      warpFolds_ && matchesByBits(*keys) ? emitSharedSlotOf(*keys, mask, peers) : slotOf(*keys);
   if (warpFolds_) {
     emitWarpFolds(found, *arguments, mask, peers);
     return success();
@@ -494,7 +500,7 @@ GroupSlot GroupEmitter::emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask,
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    GroupSlot asked = slots_->emitSlotOf(keys);
+    GroupSlot asked = slotOf(keys);
     Value index = builder_.create<arith::IndexCastOp>(loc_, i64, asked.index);
     builder_.create<scf::YieldOp>(
         loc_, ValueRange{builder_.create<arith::SelectOp>(loc_, asked.found, index, none)});
@@ -506,4 +512,285 @@ GroupSlot GroupEmitter::emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask,
   Value found =
       builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge, slot, context_.zeroOf(i64));
   return {builder_.create<arith::IndexCastOp>(loc_, builder_.getIndexType(), slot), found};
+}
+
+//===----------------------------------------------------------------------===//
+// The block's cache of slots
+//
+// Few groups and many rows is a table whose every row walks the runtime's
+// probe to a slot a hundred rows of the block have found already. So a
+// block keeps, in shared memory, the slots its lanes have found by the
+// words of their keys, and a row whose keys it has skips the table.
+//
+// An entry is written once, by the lane that takes it, and never again:
+// empty, being written, then ready for the rest of the launch. The lane
+// that writes it got the slot from the table, so it saw the slot filled
+// in; it publishes the entry with a release, and a lane reading it ready
+// with an acquire sees what that lane saw. Both at the scope of the block,
+// which is all that shares the entry, and costs nothing like the device's.
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+constexpr int64_t slotCacheEntryBits = 7;
+constexpr int64_t slotCacheEntries = int64_t{1} << slotCacheEntryBits;
+constexpr int64_t slotCacheMostWords = 8;
+constexpr int32_t slotCacheEmpty = 0;
+constexpr int32_t slotCacheWriting = 1;
+constexpr int32_t slotCacheReady = 2;
+constexpr unsigned sharedAddressSpace = 3;
+constexpr StringLiteral blockScope = "block";
+
+} // namespace
+
+GroupSlot GroupEmitter::slotOf(ArrayRef<FieldValue> keys) {
+  return cacheWords_ ? emitCachedSlotOf(keys) : slots_->emitSlotOf(keys);
+}
+
+void GroupEmitter::prepareSlotCache() {
+  // A word a string, beside its length, and a word or two a number; and
+  // one more for which keys are NULL.
+  int64_t words = 1;
+  for (int32_t key = 0; key < keyColumns(); ++key) {
+    Type payload = context_.payloadType(outputFieldTypes_[key]);
+    if (isa<LLVM::LLVMStructType>(payload))
+      words += 2;
+    else if (auto integer = dyn_cast<IntegerType>(payload))
+      words += (integer.getWidth() + 63) / 64;
+    else if (auto floating = dyn_cast<FloatType>(payload); floating && floating.getWidth() <= 64)
+      words += 1;
+    else
+      return;
+  }
+  if (words > slotCacheMostWords)
+    return;
+  cacheWords_ = words;
+
+  MLIRContext *mlirContext = builder_.getContext();
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  Operation *symbolTableOp =
+      SymbolTable::getNearestSymbolTable(builder_.getInsertionBlock()->getParentOp());
+  auto global = [&](StringRef name, Type element, int64_t count) -> Value {
+    auto globalOp = SymbolTable::lookupSymbolIn(symbolTableOp, name);
+    if (!globalOp) {
+      OpBuilder::InsertionGuard guard(builder_);
+      builder_.setInsertionPointToStart(&symbolTableOp->getRegion(0).front());
+      globalOp = builder_.create<LLVM::GlobalOp>(
+          loc_, LLVM::LLVMArrayType::get(element, count), /*isConstant=*/false,
+          LLVM::Linkage::Internal, name, Attribute(), /*alignment=*/8, sharedAddressSpace);
+    }
+    return builder_.create<LLVM::AddressOfOp>(loc_, cast<LLVM::GlobalOp>(globalOp));
+  };
+  cacheStates_ = global("meld_slot_cache_states", i32, slotCacheEntries);
+  cacheSlots_ = global("meld_slot_cache_slots", i64, slotCacheEntries);
+  cacheKeys_ =
+      global(("meld_slot_cache_keys_" + Twine(words)).str(), i64, slotCacheEntries * words);
+
+  // Shared memory arrives holding whatever the last block left, so every
+  // entry starts empty, and no lane reads one before all of them are.
+  Type index = builder_.getIndexType();
+  auto asIndex = [&](Value value) {
+    return builder_.create<arith::IndexCastUIOp>(loc_, index, value);
+  };
+  auto forOp =
+      builder_.create<scf::ForOp>(loc_, asIndex(builder_.create<NVVM::ThreadIdXOp>(loc_, i32)),
+                                  context_.constantIndex(slotCacheEntries),
+                                  asIndex(builder_.create<NVVM::BlockDimXOp>(loc_, i32)));
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(forOp.getBody());
+    Value at = builder_.create<arith::IndexCastOp>(loc_, i64, forOp.getInductionVar());
+    Value state = builder_.create<LLVM::GEPOp>(
+        loc_, LLVM::LLVMPointerType::get(mlirContext, sharedAddressSpace), i32, cacheStates_,
+        ValueRange{at});
+    builder_.create<LLVM::StoreOp>(
+        loc_, context_.constantOf(builder_.getI32IntegerAttr(slotCacheEmpty)), state);
+  }
+  builder_.create<NVVM::Barrier0Op>(loc_);
+}
+
+Value GroupEmitter::stringWord(Value view) {
+  Type i8 = builder_.getI8Type();
+  Type i64 = builder_.getI64Type();
+  Type index = builder_.getIndexType();
+  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Value bytes = builder_.create<LLVM::ExtractValueOp>(loc_, view, ArrayRef<int64_t>{0});
+  Value length = builder_.create<LLVM::ExtractValueOp>(loc_, view, ArrayRef<int64_t>{1});
+  if (length.getType() != i64)
+    length = builder_.create<arith::ExtUIOp>(loc_, i64, length);
+  Value eight = context_.constantI64(8);
+  Value read = builder_.create<arith::MinUIOp>(loc_, length, eight);
+  auto forOp = builder_.create<scf::ForOp>(
+      loc_, context_.constantIndex(0), builder_.create<arith::IndexCastUIOp>(loc_, index, read),
+      context_.constantIndex(1), ValueRange{context_.constantI64(0)});
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(forOp.getBody());
+  Value at = builder_.create<arith::IndexCastUIOp>(loc_, i64, forOp.getInductionVar());
+  Value byte = builder_.create<LLVM::LoadOp>(
+      loc_, i8, builder_.create<LLVM::GEPOp>(loc_, pointer, i8, bytes, ValueRange{at}));
+  Value shifted =
+      builder_.create<arith::ShLIOp>(loc_, builder_.create<arith::ExtUIOp>(loc_, i64, byte),
+                                     builder_.create<arith::MulIOp>(loc_, at, eight));
+  builder_.create<scf::YieldOp>(
+      loc_, ValueRange{builder_.create<arith::OrIOp>(loc_, forOp.getRegionIterArg(0), shifted)});
+  return forOp.getResult(0);
+}
+
+std::optional<SmallVector<Value>> GroupEmitter::cacheWordsOf(ArrayRef<FieldValue> keys,
+                                                             Value &cacheable) {
+  Type i64 = builder_.getI64Type();
+  Value zero = context_.constantI64(0);
+  SmallVector<Value> words;
+  Value nulls = zero;
+  cacheable = context_.constantTrue();
+  for (auto [position, key] : llvm::enumerate(keys)) {
+    // A NULL's payload is whatever the row held, so it is not compared: a
+    // NULL's words are zero and its bit in the last word says it is one.
+    auto unlessNull = [&](Value word) {
+      return key.nullable() ? builder_.create<arith::SelectOp>(loc_, key.isNull, zero, word) : word;
+    };
+    Value payload = key.payload;
+    if (isa<LLVM::LLVMStructType>(payload.getType())) {
+      Value length = builder_.create<LLVM::ExtractValueOp>(loc_, payload, ArrayRef<int64_t>{1});
+      if (length.getType() != i64)
+        length = builder_.create<arith::ExtUIOp>(loc_, i64, length);
+      Value fits = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ule, length,
+                                                  context_.constantI64(8));
+      if (key.nullable())
+        fits = builder_.create<arith::OrIOp>(loc_, fits, key.isNull);
+      cacheable = builder_.create<arith::AndIOp>(loc_, cacheable, fits);
+      words.push_back(unlessNull(stringWord(payload)));
+      words.push_back(unlessNull(length));
+    } else if (payload.getType().isIntOrFloat()) {
+      unsigned bits = payload.getType().getIntOrFloatBitWidth();
+      Type bitsType = builder_.getIntegerType(bits);
+      if (isa<FloatType>(payload.getType()))
+        payload = builder_.create<arith::BitcastOp>(loc_, bitsType, payload);
+      for (unsigned at = 0; at < bits; at += 64) {
+        Value piece = payload;
+        if (at)
+          piece = builder_.create<arith::ShRUIOp>(
+              loc_, piece, context_.constantOf(builder_.getIntegerAttr(bitsType, at)));
+        if (bits > 64)
+          piece = builder_.create<arith::TruncIOp>(loc_, i64, piece);
+        else if (bits < 64)
+          piece = builder_.create<arith::ExtUIOp>(loc_, i64, piece);
+        words.push_back(unlessNull(piece));
+      }
+    } else {
+      return std::nullopt;
+    }
+    if (key.nullable())
+      nulls = builder_.create<arith::OrIOp>(
+          loc_, nulls,
+          builder_.create<arith::ShLIOp>(loc_,
+                                         builder_.create<arith::ExtUIOp>(loc_, i64, key.isNull),
+                                         context_.constantI64(static_cast<int64_t>(position))));
+  }
+  words.push_back(nulls);
+  if (static_cast<int64_t>(words.size()) != cacheWords_)
+    return std::nullopt;
+  return words;
+}
+
+GroupSlot GroupEmitter::emitCachedSlotOf(ArrayRef<FieldValue> keys) {
+  Value cacheable;
+  auto words = cacheWordsOf(keys, cacheable);
+  if (!words)
+    return slots_->emitSlotOf(keys);
+
+  MLIRContext *mlirContext = builder_.getContext();
+  Type i1 = builder_.getI1Type();
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  Type index = builder_.getIndexType();
+  Type shared = LLVM::LLVMPointerType::get(mlirContext, sharedAddressSpace);
+  auto i32Constant = [&](int32_t value) {
+    return context_.constantOf(builder_.getI32IntegerAttr(value));
+  };
+
+  // Which entry: the words mixed, and the top bits of the mix.
+  Value hash = context_.constantI64(0);
+  Value golden =
+      context_.constantOf(builder_.getI64IntegerAttr(static_cast<int64_t>(0x9E3779B97F4A7C15ull)));
+  for (Value word : *words)
+    hash = builder_.create<arith::MulIOp>(loc_, builder_.create<arith::XOrIOp>(loc_, hash, word),
+                                          golden);
+  Value entry =
+      builder_.create<arith::ShRUIOp>(loc_, hash, context_.constantI64(64 - slotCacheEntryBits));
+  Value firstWord = builder_.create<arith::MulIOp>(loc_, entry, context_.constantI64(cacheWords_));
+  auto wordAt = [&](int64_t word) -> Value {
+    Value at = builder_.create<arith::AddIOp>(loc_, firstWord, context_.constantI64(word));
+    return builder_.create<LLVM::GEPOp>(loc_, shared, i64, cacheKeys_, ValueRange{at});
+  };
+  Value statePointer =
+      builder_.create<LLVM::GEPOp>(loc_, shared, i32, cacheStates_, ValueRange{entry});
+  Value slotPointer =
+      builder_.create<LLVM::GEPOp>(loc_, shared, i64, cacheSlots_, ValueRange{entry});
+
+  Value state = builder_.create<LLVM::LoadOp>(
+      loc_, i32, statePointer, /*alignment=*/4, /*isVolatile=*/false, /*isNonTemporal=*/false,
+      /*isInvariant=*/false, /*isInvariantGroup=*/false, LLVM::AtomicOrdering::acquire, blockScope);
+  Value ready = builder_.create<arith::AndIOp>(
+      loc_, cacheable,
+      builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, state,
+                                     i32Constant(slotCacheReady)));
+
+  // An entry's words are only there to compare once it is ready.
+  auto compare = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, ready, /*withElseRegion=*/true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(compare.thenBlock());
+    Value same = context_.constantTrue();
+    for (auto [at, word] : llvm::enumerate(*words)) {
+      Value held = builder_.create<LLVM::LoadOp>(loc_, i64, wordAt(static_cast<int64_t>(at)));
+      same = builder_.create<arith::AndIOp>(
+          loc_, same, builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, held, word));
+    }
+    builder_.create<scf::YieldOp>(loc_, ValueRange{same});
+    builder_.setInsertionPointToStart(compare.elseBlock());
+    builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
+  }
+
+  auto lookup = builder_.create<scf::IfOp>(loc_, TypeRange{index, i1}, compare.getResult(0), true);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(lookup.thenBlock());
+    Value slot = builder_.create<LLVM::LoadOp>(loc_, i64, slotPointer);
+    builder_.create<scf::YieldOp>(loc_,
+                                  ValueRange{builder_.create<arith::IndexCastOp>(loc_, index, slot),
+                                             context_.constantTrue()});
+
+    builder_.setInsertionPointToStart(lookup.elseBlock());
+    GroupSlot asked = slots_->emitSlotOf(keys);
+
+    // Only an empty entry is taken, and only by one lane: one that lost it,
+    // or found it taken by other keys, leaves it be.
+    Value learn = builder_.create<arith::AndIOp>(
+        loc_, builder_.create<arith::AndIOp>(loc_, cacheable, asked.found),
+        builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, state,
+                                       i32Constant(slotCacheEmpty)));
+    auto learnOp = builder_.create<scf::IfOp>(loc_, learn);
+    {
+      OpBuilder::InsertionGuard learning(builder_);
+      builder_.setInsertionPointToStart(learnOp.thenBlock());
+      auto exchange = builder_.create<LLVM::AtomicCmpXchgOp>(
+          loc_, statePointer, i32Constant(slotCacheEmpty), i32Constant(slotCacheWriting),
+          LLVM::AtomicOrdering::monotonic, LLVM::AtomicOrdering::monotonic, blockScope);
+      Value took = builder_.create<LLVM::ExtractValueOp>(loc_, exchange, ArrayRef<int64_t>{1});
+      auto takeOp = builder_.create<scf::IfOp>(loc_, took);
+      builder_.setInsertionPointToStart(takeOp.thenBlock());
+      for (auto [at, word] : llvm::enumerate(*words))
+        builder_.create<LLVM::StoreOp>(loc_, word, wordAt(static_cast<int64_t>(at)));
+      builder_.create<LLVM::StoreOp>(
+          loc_, builder_.create<arith::IndexCastOp>(loc_, i64, asked.index), slotPointer);
+      builder_.create<LLVM::StoreOp>(loc_, i32Constant(slotCacheReady), statePointer,
+                                     /*alignment=*/4, /*isVolatile=*/false,
+                                     /*isNonTemporal=*/false, /*isInvariantGroup=*/false,
+                                     LLVM::AtomicOrdering::release, blockScope);
+    }
+    builder_.create<scf::YieldOp>(loc_, ValueRange{asked.index, asked.found});
+  }
+  return {lookup.getResult(0), lookup.getResult(1)};
 }

@@ -114,6 +114,28 @@ private:
   /// again: lanes with the same keys are the lanes on the same slot.
   GroupSlot emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers);
 
+  /// The slot of `keys`, through the block's cache of slots where the unit
+  /// keeps one and from the table where it does not.
+  GroupSlot slotOf(ArrayRef<FieldValue> keys);
+
+  /// Lays out the block's cache of slots in shared memory and clears it,
+  /// where every key fits in words the cache can compare. Above the loops,
+  /// where every lane of the block passes.
+  void prepareSlotCache();
+
+  /// The slot of `keys` as the block's cache has it, and from the table,
+  /// which the cache then learns, where it has not.
+  GroupSlot emitCachedSlotOf(ArrayRef<FieldValue> keys);
+
+  /// The words that say exactly which group `keys` name, as the cache
+  /// compares them, or nothing where they are not the words it was laid
+  /// out for. `cacheable` says whether this row's keys fit in them: a
+  /// string longer than a word does not.
+  std::optional<SmallVector<Value>> cacheWordsOf(ArrayRef<FieldValue> keys, Value &cacheable);
+
+  /// A string of up to a word, its bytes in a word.
+  Value stringWord(Value view);
+
   /// `value` as the lane `source` of the lanes in `mask` holds it.
   Value shuffleFrom(Value mask, Value value, Value source);
 
@@ -149,6 +171,13 @@ private:
   /// Whether rows fold the way `GroupFolds::Warp` says, which takes every
   /// measure's fold having arithmetic to add two lanes' worth up with.
   bool warpFolds_ = false;
+
+  /// The block's cache of slots: each entry's state, the slot it names, and
+  /// the words of its keys, `cacheWords_` an entry. No words, no cache.
+  Value cacheStates_;
+  Value cacheSlots_;
+  Value cacheKeys_;
+  int64_t cacheWords_ = 0;
 };
 
 } // namespace mlir::meld

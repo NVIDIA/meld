@@ -75,6 +75,9 @@
 // CHECK: %[[FOLDED:.*]] = arith.select %[[COUNTS]], %[[VALUE]], %[[FZERO]] : f64
 // CHECK: llvm.atomicrmw fadd %{{.*}}, %[[FOLDED]] monotonic : !llvm.ptr, f64
 
+// CHECK-DAG: llvm.mlir.global internal @meld_slot_cache_states() {addr_space = 3 : i32, alignment = 8 : i64} : !llvm.array<128 x i32>
+// CHECK-DAG: llvm.mlir.global internal @meld_slot_cache_slots() {addr_space = 3 : i32, alignment = 8 : i64} : !llvm.array<128 x i64>
+// CHECK-DAG: llvm.mlir.global internal @meld_slot_cache_keys_2() {addr_space = 3 : i32, alignment = 8 : i64} : !llvm.array<256 x i64>
 // CHECK: llvm.func @meld_group_slot(!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64
 
 // CHECK-LABEL: func.func @meld_unit_0(
@@ -88,32 +91,44 @@
 // CHECK-DAG: %[[FREIGHT:.*]] = arith.constant 4 : index
 // CHECK-DAG: %[[LINES:.*]] = arith.constant 5 : index
 
+// A block keeps the slots its lanes have found in shared memory, by the
+// words of their keys, and clears it above the loops before any lane reads
+// it. A row reads its entry with an acquire at the block's scope and asks
+// the table only where the entry is not its keys'. A lane that asked takes
+// an empty entry and publishes what the table told it with a release.
+// CHECK-DAG: %[[STATES:.*]] = llvm.mlir.addressof @meld_slot_cache_states : !llvm.ptr<3>
+// CHECK: nvvm.barrier0
+// CHECK: llvm.load %{{.*}} atomic syncscope("block") acquire
+// CHECK: %[[LOOKUP:.*]]:2 = scf.if %{{.*}} -> (index, i1) {
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(
 
 // A table full of other groups has no slot for this row, and says so with
 // a slot that is no slot: every fold of the row is skipped, the same as on
 // the CPU, because nothing of a launch that outgrew its table is kept.
 // CHECK: %[[HAS_SLOT:.*]] = arith.cmpi sge, %[[FOUND]], %{{.*}} : i64
-// CHECK: %[[GROUP:.*]] = arith.index_cast %[[FOUND]] : i64 to index
-// CHECK: scf.if %[[HAS_SLOT]] {
+// CHECK: %[[ASKED:.*]] = arith.index_cast %[[FOUND]] : i64 to index
+// CHECK: llvm.cmpxchg %{{.*}} syncscope("block") monotonic monotonic : !llvm.ptr<3>, i32
+// CHECK: llvm.store %{{.*}} atomic syncscope("block") release
+// CHECK: scf.yield %[[ASKED]], %[[HAS_SLOT]] : index, i1
+// CHECK: scf.if %[[LOOKUP]]#1 {
 
 // One call a measure, all of them into the slot the row's keys came to. A
 // measure over a column that admits NULL counts the row when the value is
 // not one; a measure over a column that does not counts it always.
 // CHECK: %[[COUNTED:.*]] = arith.xori %{{.*}}, %{{.*}} : i1
-// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[SUM]], %[[GROUP]], %{{.*}}, %[[COUNTED]], %{{.*}})
-// CHECK: call @meld_fold_group_fmin_nullable_f64(%{{.*}}, %[[LEAST]], %[[GROUP]], %{{.*}}, %{{.*}}, %{{.*}})
-// CHECK: call @meld_fold_group_min_nullable_i32(%{{.*}}, %[[PART]], %[[GROUP]], %{{.*}}, %[[ALWAYS]], %[[ALWAYS]])
+// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[SUM]], %[[LOOKUP]]#0, %{{.*}}, %[[COUNTED]], %{{.*}})
+// CHECK: call @meld_fold_group_fmin_nullable_f64(%{{.*}}, %[[LEAST]], %[[LOOKUP]]#0, %{{.*}}, %{{.*}}, %{{.*}})
+// CHECK: call @meld_fold_group_min_nullable_i32(%{{.*}}, %[[PART]], %[[LOOKUP]]#0, %{{.*}}, %[[ALWAYS]], %[[ALWAYS]])
 
 // The second sum is the first sum's function again, at another column:
 // what the two measures differ in is all in the call.
-// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[FREIGHT]], %[[GROUP]], %{{.*}}, %{{.*}}, %{{.*}})
+// CHECK: call @meld_fold_group_fadd_nullable_f64(%{{.*}}, %[[FREIGHT]], %[[LOOKUP]]#0, %{{.*}}, %{{.*}}, %{{.*}})
 
 // The count over the same column as the sum and the least: it folds a one
 // rather than the value, and the two bits it is handed differ. The row
 // counts only if the value is there; the answer is there either way.
 // CHECK: %[[COUNTS:.*]] = arith.xori %{{.*}}, %{{.*}} : i1
-// CHECK: call @meld_fold_group_add_nullable_i64(%{{.*}}, %[[LINES]], %[[GROUP]], %{{.*}}, %[[COUNTS]], %[[ALWAYS]])
+// CHECK: call @meld_fold_group_add_nullable_i64(%{{.*}}, %[[LINES]], %[[LOOKUP]]#0, %{{.*}}, %[[COUNTS]], %[[ALWAYS]])
 
 // The table goes back to the host as the launch left it. Squeezing it is
 // one pass over the whole of it that has to happen exactly once, and
