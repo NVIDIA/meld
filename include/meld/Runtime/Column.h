@@ -91,6 +91,68 @@ MELD_RT inline bool meldIsValid(const MeldColumn &column, int64_t slot) {
   return column.validity == nullptr || meldBitAt(column.validity, slot);
 }
 
+/// The value `bytes` wide at `at`, in the low bits of a word and zero
+/// above them, or of a 128-bit value its low word. A value sits at a
+/// multiple of its width in a buffer aligned at least that far, so one of a
+/// width a card moves in one access is loaded in one: a copy of a width
+/// only known when it runs is otherwise a byte at a time, which on a card
+/// is a load each.
+MELD_RT inline uint64_t meldLoadWord(const uint8_t *at, int32_t bytes) {
+  switch (bytes) {
+  case 1:
+    return *at;
+  case 2: {
+    uint16_t value;
+    std::memcpy(&value, __builtin_assume_aligned(at, 2), 2);
+    return value;
+  }
+  case 4: {
+    uint32_t value;
+    std::memcpy(&value, __builtin_assume_aligned(at, 4), 4);
+    return value;
+  }
+  case 8:
+  case 16: {
+    uint64_t value;
+    std::memcpy(&value, __builtin_assume_aligned(at, 8), 8);
+    return value;
+  }
+  default: {
+    uint64_t word = 0;
+    std::memcpy(&word, at, static_cast<size_t>(bytes < 8 ? bytes : 8));
+    return word;
+  }
+  }
+}
+
+/// Writes the low `bytes` of `words` at `at`, one access where the width
+/// allows, as `meldLoadWord` reads them.
+MELD_RT inline void meldStoreWords(uint8_t *at, int32_t bytes, const uint64_t *words) {
+  switch (bytes) {
+  case 1:
+    *at = static_cast<uint8_t>(words[0]);
+    return;
+  case 2: {
+    auto value = static_cast<uint16_t>(words[0]);
+    std::memcpy(__builtin_assume_aligned(at, 2), &value, 2);
+    return;
+  }
+  case 4: {
+    auto value = static_cast<uint32_t>(words[0]);
+    std::memcpy(__builtin_assume_aligned(at, 4), &value, 4);
+    return;
+  }
+  case 8:
+    std::memcpy(__builtin_assume_aligned(at, 8), words, 8);
+    return;
+  case 16:
+    std::memcpy(__builtin_assume_aligned(at, 16), words, 16);
+    return;
+  default:
+    std::memcpy(at, words, static_cast<size_t>(bytes));
+  }
+}
+
 /// A slot's value, in the low bits of a word and zero above them, or of a
 /// 128-bit value its low word. Meld targets little-endian machines only, so
 /// a value's bytes are the low bytes of the word, which is also how the
@@ -98,11 +160,8 @@ MELD_RT inline bool meldIsValid(const MeldColumn &column, int64_t slot) {
 MELD_RT inline uint64_t meldWordAt(const MeldColumn &column, int64_t slot) {
   if (column.bytes == 0)
     return meldBitAt(static_cast<const uint8_t *>(column.values), slot) ? 1 : 0;
-
-  uint64_t word = 0;
-  std::memcpy(&word, static_cast<const uint8_t *>(column.values) + slot * column.bytes,
-              static_cast<size_t>(column.bytes < 8 ? column.bytes : 8));
-  return word;
+  return meldLoadWord(static_cast<const uint8_t *>(column.values) + slot * column.bytes,
+                      column.bytes);
 }
 
 MELD_RT inline void meldWriteWord(const MeldColumn &column, int64_t slot, uint64_t word) {
@@ -110,9 +169,8 @@ MELD_RT inline void meldWriteWord(const MeldColumn &column, int64_t slot, uint64
     meldSetBitTo(static_cast<uint8_t *>(column.values), slot, word != 0);
     return;
   }
-
-  std::memcpy(static_cast<uint8_t *>(column.values) + slot * column.bytes, &word,
-              static_cast<size_t>(column.bytes));
+  const uint64_t words[2] = {word, 0};
+  meldStoreWords(static_cast<uint8_t *>(column.values) + slot * column.bytes, column.bytes, words);
 }
 
 /// How many words a value of the column is handed over in: one, or two
@@ -125,8 +183,7 @@ MELD_RT inline void meldWriteWords(const MeldColumn &column, int64_t slot, const
     meldWriteWord(column, slot, words[0]);
     return;
   }
-  std::memcpy(static_cast<uint8_t *>(column.values) + slot * column.bytes, words,
-              static_cast<size_t>(column.bytes));
+  meldStoreWords(static_cast<uint8_t *>(column.values) + slot * column.bytes, column.bytes, words);
 }
 
 /// Copies the value at slot `from` over the one at slot `to`.

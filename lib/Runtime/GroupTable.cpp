@@ -186,7 +186,10 @@ MELD_RT bool keysMatch(const MeldGroupTable &table, int64_t slot, const uint64_t
       if (storedNull)
         continue;
       MeldStringKey stored;
-      std::memcpy(&stored, static_cast<const uint8_t *>(column.values) + slot * sizeof(stored),
+      std::memcpy(&stored,
+                  __builtin_assume_aligned(static_cast<const uint8_t *>(column.values) +
+                                               slot * sizeof(stored),
+                                           alignof(MeldStringKey)),
                   sizeof(stored));
       uint64_t lengthAndHash = static_cast<uint32_t>(stored.length) | uint64_t{stored.hash} << 32;
       if (lengthAndHash != *keys ||
