@@ -62,6 +62,20 @@ enum class UnitLanes {
   External,
 };
 
+/// How the lanes of a GPU unit fold rows into the groups of a grouped
+/// aggregation. Only a GPU unit asks: a CPU thread folds alone.
+enum class GroupFolds {
+  /// Every lane folds each of its rows into its group's slot with its own
+  /// atomics.
+  Lane,
+
+  /// The lanes of a warp that are folding into the same slot at once add
+  /// up what they bring among themselves first, and one of them folds the
+  /// total. Few groups mean many lanes on one slot, which this saves the
+  /// atomics of; many mean a lane alone on its slot, which costs a vote.
+  Warp,
+};
+
 /// Replaces each `meld.root` with the function that computes it: one loop
 /// over the rows of the root's scan, with its filters and projections fused
 /// into the body. See `meld/Execution/ExecutionUnitABI.h` for how the
@@ -76,7 +90,8 @@ enum class UnitLanes {
 /// thread's `first` and `stride` as the `start` and `stride` arguments.
 std::unique_ptr<Pass> createConvertMeldToExecutionUnitPass(
     UnitTarget target = UnitTarget::Cpu, const DictionaryMap *dictionaries = nullptr,
-    GroupTableChooser chooseGroupTable = {}, UnitLanes lanes = UnitLanes::Grid);
+    GroupTableChooser chooseGroupTable = {}, UnitLanes lanes = UnitLanes::Grid,
+    GroupFolds groupFolds = GroupFolds::Warp);
 
 } // namespace meld
 } // namespace mlir

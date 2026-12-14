@@ -8,7 +8,9 @@
 #include "GroupEmitter.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 
 #include "llvm/ADT/STLExtras.h"
 
@@ -44,6 +46,11 @@ LogicalResult GroupEmitter::prepare(Value outputTable, ArrayRef<Type> outputFiel
   if (!kind)
     return aggregateOp->emitError() << "no group table of kind '" << name << "'";
 
+  warpFolds_ = context_.foldsGroupsByWarp() &&
+               llvm::all_of(aggregates_.accumulators(), [&](const Accumulator &accumulator) {
+                 return combines(*accumulator.fold->atomicFold(accumulator.payload));
+               });
+
   // A table that will not serve this unit has already said why.
   slots_ = kind->open(*this);
   return success(slots_ != nullptr);
@@ -66,6 +73,10 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
 
   // A row the table had no room for folds into nothing.
   GroupSlot found = slots_->emitSlotOf(*keys);
+  if (warpFolds_) {
+    emitWarpFolds(found, *arguments);
+    return success();
+  }
   auto ifOp = builder_.create<scf::IfOp>(loc_, found.found);
   OpBuilder::InsertionGuard guard(builder_);
   builder_.setInsertionPointToStart(ifOp.thenBlock());
@@ -206,4 +217,217 @@ void GroupEmitter::addInTwoWords(Value at, Value value) {
   builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::add, highAt,
                                      builder_.create<arith::AddIOp>(loc_, high, carried),
                                      LLVM::AtomicOrdering::monotonic);
+}
+
+//===----------------------------------------------------------------------===//
+// Folds a warp adds up first
+//===----------------------------------------------------------------------===//
+
+bool GroupEmitter::combines(LLVM::AtomicBinOp operation) {
+  switch (operation) {
+  case LLVM::AtomicBinOp::add:
+  case LLVM::AtomicBinOp::fadd:
+  case LLVM::AtomicBinOp::min:
+  case LLVM::AtomicBinOp::max:
+  case LLVM::AtomicBinOp::umin:
+  case LLVM::AtomicBinOp::umax:
+  case LLVM::AtomicBinOp::fmin:
+  case LLVM::AtomicBinOp::fmax:
+  case LLVM::AtomicBinOp::fminimum:
+  case LLVM::AtomicBinOp::fmaximum:
+    return true;
+  default:
+    return false;
+  }
+}
+
+Value GroupEmitter::combine(LLVM::AtomicBinOp operation, Value left, Value right) {
+  switch (operation) {
+  case LLVM::AtomicBinOp::add:
+    return builder_.create<arith::AddIOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::fadd:
+    return builder_.create<arith::AddFOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::min:
+    return builder_.create<arith::MinSIOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::max:
+    return builder_.create<arith::MaxSIOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::umin:
+    return builder_.create<arith::MinUIOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::umax:
+    return builder_.create<arith::MaxUIOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::fmin:
+    return builder_.create<arith::MinNumFOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::fmax:
+    return builder_.create<arith::MaxNumFOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::fminimum:
+    return builder_.create<arith::MinimumFOp>(loc_, left, right);
+  case LLVM::AtomicBinOp::fmaximum:
+    return builder_.create<arith::MaximumFOp>(loc_, left, right);
+  default:
+    return Value();
+  }
+}
+
+// A shuffle moves 32 bits, so a wider value goes over a word at a time and
+// a narrower one widened to a word.
+Value GroupEmitter::shuffleFrom(Value mask, Value value, Value source) {
+  Type type = value.getType();
+  unsigned bits = type.getIntOrFloatBitWidth();
+  Type i32 = builder_.getI32Type();
+  Type bitsType = builder_.getIntegerType(bits);
+  Value word =
+      isa<FloatType>(type) ? builder_.create<arith::BitcastOp>(loc_, bitsType, value) : value;
+  Value clamp = context_.constantOf(builder_.getI32IntegerAttr(31));
+  auto shuffle = [&](Value piece) -> Value {
+    return builder_.create<NVVM::ShflOp>(loc_, i32, mask, piece, source, clamp, NVVM::ShflKind::idx,
+                                         UnitAttr());
+  };
+
+  Value moved;
+  if (bits <= 32) {
+    Value piece = bits < 32 ? builder_.create<arith::ExtUIOp>(loc_, i32, word) : word;
+    moved = shuffle(piece);
+    if (bits < 32)
+      moved = builder_.create<arith::TruncIOp>(loc_, bitsType, moved);
+  } else {
+    moved = context_.zeroOf(bitsType);
+    for (unsigned at = 0; at < bits; at += 32) {
+      Value shift = context_.constantOf(builder_.getIntegerAttr(bitsType, at));
+      Value piece = builder_.create<arith::TruncIOp>(
+          loc_, i32, at ? builder_.create<arith::ShRUIOp>(loc_, word, shift) : word);
+      Value back = builder_.create<arith::ExtUIOp>(loc_, bitsType, shuffle(piece));
+      if (at)
+        back = builder_.create<arith::ShLIOp>(loc_, back, shift);
+      moved = builder_.create<arith::OrIOp>(loc_, moved, back);
+    }
+  }
+  return isa<FloatType>(type) ? builder_.create<arith::BitcastOp>(loc_, type, moved) : moved;
+}
+
+// The lanes on one slot, the peers, add up in at most five rounds whatever
+// their number, each lane at an even rank among the peers still in taking
+// in the next one's total and every odd one dropping out; the lowest lane
+// is left with the whole. Lanes alone on their slot are done before the
+// first round. A lane with no slot keys on -1, so it only ever meets other
+// lanes with none, and folds nothing.
+//
+// Every lane that came this far takes part, which is whatever the warp has
+// active here: rows a filter dropped, or lanes out of rows, are elsewhere.
+void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments) {
+  Type i1 = builder_.getI1Type();
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  auto i32Constant = [&](int64_t value) {
+    return context_.constantOf(builder_.getI32IntegerAttr(static_cast<int32_t>(value)));
+  };
+  auto isTrue = [](Value value) { return matchPattern(value, m_One()); };
+
+  // What each measure brings, already its fold's identity where the row
+  // does not count, and whether it gives the group an answer. Only an
+  // answer that is not always yes needs to travel.
+  auto accumulators = aggregates_.accumulators();
+  SmallVector<Value> values;
+  SmallVector<Value> answers;
+  SmallVector<LLVM::AtomicBinOp> operations;
+  for (auto [accumulator, argument] : llvm::zip_equal(accumulators, arguments)) {
+    EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
+    Value contribution =
+        accumulator.foldsValue() ? argument.payload : context_.oneOf(accumulator.payload);
+    Value counts = aggregates_.measureCounts(accumulator, argument);
+    if (!isTrue(counts))
+      contribution = builder_.create<arith::SelectOp>(loc_, counts, contribution,
+                                                      aggregates_.identityOf(accumulator));
+    values.push_back(contribution);
+    answers.push_back(aggregates_.measureHasAnswer(accumulator, argument));
+    operations.push_back(*accumulator.fold->atomicFold(accumulator.payload));
+  }
+  Value slot = builder_.create<arith::IndexCastOp>(loc_, i64, found.index);
+  Value key = builder_.create<arith::SelectOp>(loc_, found.found, slot,
+                                               context_.constantOf(builder_.getI64IntegerAttr(-1)));
+  Value mask = builder_
+                   .create<LLVM::CallIntrinsicOp>(
+                       loc_, i32, builder_.getStringAttr("llvm.nvvm.activemask"), ValueRange{})
+                   .getResult(0);
+  Value peers = builder_.create<NVVM::MatchSyncOp>(loc_, i32, mask, key, NVVM::MatchSyncKind::any);
+  Value lane = builder_.create<NVVM::LaneIdOp>(loc_, i32);
+  Value one = i32Constant(1);
+  Value below =
+      builder_.create<arith::SubIOp>(loc_, builder_.create<arith::ShLIOp>(loc_, one, lane), one);
+  Value rank =
+      builder_.create<LLVM::CtPopOp>(loc_, i32, builder_.create<arith::AndIOp>(loc_, peers, below));
+  Value above = builder_.create<arith::AndIOp>(
+      loc_, peers, builder_.create<arith::ShLIOp>(loc_, i32Constant(0xfffffffe), lane));
+
+  // A group has an answer where any of its peers gives it one, which one
+  // vote says for all of them at once.
+  for (Value &answer : answers) {
+    if (isTrue(answer))
+      continue;
+    Value voted =
+        builder_.create<NVVM::VoteSyncOp>(loc_, i32, mask, answer, NVVM::VoteSyncKind::ballot);
+    answer = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne,
+                                            builder_.create<arith::AndIOp>(loc_, voted, peers),
+                                            i32Constant(0));
+  }
+
+  SmallVector<Value> initial{rank, above};
+  initial.append(values);
+  SmallVector<Type> types =
+      llvm::map_to_vector(initial, [](Value value) { return value.getType(); });
+  SmallVector<Location> locations(types.size(), loc_);
+
+  auto whileOp = builder_.create<scf::WhileOp>(loc_, types, initial);
+  {
+    OpBuilder::InsertionGuard guard(builder_);
+    Block *before = builder_.createBlock(&whileOp.getBefore(), {}, types, locations);
+    Value left = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne,
+                                                before->getArgument(1), i32Constant(0));
+    Value anyLeft =
+        builder_.create<NVVM::VoteSyncOp>(loc_, i1, mask, left, NVVM::VoteSyncKind::any);
+    builder_.create<scf::ConditionOp>(loc_, anyLeft, before->getArguments());
+
+    Block *after = builder_.createBlock(&whileOp.getAfter(), {}, types, locations);
+    Value rankNow = after->getArgument(0);
+    Value aboveNow = after->getArgument(1);
+    Value hasNext =
+        builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, aboveNow, i32Constant(0));
+    Value next = builder_.create<LLVM::CountTrailingZerosOp>(loc_, i32, aboveNow,
+                                                             builder_.getBoolAttr(false));
+    Value source = builder_.create<arith::SelectOp>(loc_, hasNext, next, lane);
+    Value even = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq,
+                                                builder_.create<arith::AndIOp>(loc_, rankNow, one),
+                                                i32Constant(0));
+    Value take = builder_.create<arith::AndIOp>(loc_, even, hasNext);
+
+    SmallVector<Value> carried;
+    Value stillIn =
+        builder_.create<NVVM::VoteSyncOp>(loc_, i32, mask, even, NVVM::VoteSyncKind::ballot);
+    carried.push_back(builder_.create<arith::ShRUIOp>(loc_, rankNow, one));
+    carried.push_back(builder_.create<arith::AndIOp>(loc_, aboveNow, stillIn));
+    for (auto [index, operation] : llvm::enumerate(operations)) {
+      Value mine = after->getArgument(2 + index);
+      Value theirs = shuffleFrom(mask, mine, source);
+      carried.push_back(
+          builder_.create<arith::SelectOp>(loc_, take, combine(operation, mine, theirs), mine));
+    }
+    builder_.create<scf::YieldOp>(loc_, carried);
+  }
+
+  Value lowest =
+      builder_.create<LLVM::CountTrailingZerosOp>(loc_, i32, peers, builder_.getBoolAttr(false));
+  Value leads = builder_.create<arith::AndIOp>(
+      loc_, found.found,
+      builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, lane, lowest));
+  auto ifOp = builder_.create<scf::IfOp>(loc_, leads);
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(ifOp.thenBlock());
+  for (auto [index, accumulator] : llvm::enumerate(accumulators)) {
+    EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
+    unsigned column = aggregates_.groupKeys() + index;
+    bool nullable = isa<NullableType>(outputFieldTypes_[column]);
+    builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, nullable),
+                                  ValueRange{outputTable_, context_.constantIndex(column),
+                                             found.index, whileOp.getResult(2 + index),
+                                             context_.constantTrue(), answers[index]});
+  }
 }

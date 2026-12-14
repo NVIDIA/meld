@@ -51,7 +51,8 @@ void registerPtxDialects(DialectRegistry &registry);
 FailureOr<std::string> compileToPtx(ModuleOp module, StringRef architecture,
                                     const DictionaryMap *dictionaries = nullptr,
                                     unsigned optimise = 3, GroupTableChooser chooseGroupTable = {},
-                                    UnitLanes lanes = UnitLanes::Grid);
+                                    UnitLanes lanes = UnitLanes::Grid,
+                                    GroupFolds groupFolds = GroupFolds::Warp);
 
 /// The architecture to compile for when nothing says otherwise. Every GPU
 /// Meld is likely to meet can load PTX built for this and assemble it for

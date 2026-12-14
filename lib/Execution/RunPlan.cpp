@@ -1247,7 +1247,8 @@ std::optional<std::string> loweredPlanKey(ModuleOp module, const DictionaryMap &
   // The runner in use can be changed, and how a unit's lanes are found is
   // in the code lowered for it.
   if (options.target == Target::Gpu)
-    stream << ' ' << static_cast<int>(deviceRunner().unitLanes());
+    stream << ' ' << static_cast<int>(deviceRunner().unitLanes()) << ' '
+           << static_cast<int>(options.groupFolds);
   stream << '\n';
   module.walk([&](AggregateOp aggregateOp) {
     stream << (options.chooseGroupTable ? options.chooseGroupTable(aggregateOp) : "-") << '\n';
@@ -1292,8 +1293,9 @@ FailureOr<std::shared_ptr<const LoweredPlan>> lowerPlan(ModuleOp module,
     lowered->engine = std::move(*compiled);
   } else {
 #if MELD_ENABLE_CUDA
-    auto ptx = compileToPtx(module, architecture, &dictionaries, /*optimise=*/3,
-                            options.chooseGroupTable, deviceRunner().unitLanes());
+    auto ptx =
+        compileToPtx(module, architecture, &dictionaries, /*optimise=*/3, options.chooseGroupTable,
+                     deviceRunner().unitLanes(), options.groupFolds);
     if (failed(ptx))
       return failure();
     lowered->ptx = std::move(*ptx);

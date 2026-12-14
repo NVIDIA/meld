@@ -40,10 +40,11 @@ class EmitContext : public EmitSite {
 public:
   EmitContext(OpBuilder &builder, Location loc, ModuleOp module, SymbolTable &planSymbols,
               UnitTarget unitTarget, const DictionaryMap *dictionaries,
-              const GroupTableChooser &chooseGroupTable, UnitLanes unitLanes = UnitLanes::Grid)
+              const GroupTableChooser &chooseGroupTable, UnitLanes unitLanes = UnitLanes::Grid,
+              GroupFolds groupFolds = GroupFolds::Warp)
       : builder_(builder), loc_(loc), module_(module), planSymbols_(planSymbols),
-        unitTarget_(unitTarget), unitLanes_(unitLanes), dictionaries_(dictionaries),
-        chooseGroupTable_(chooseGroupTable) {}
+        unitTarget_(unitTarget), unitLanes_(unitLanes), groupFolds_(groupFolds),
+        dictionaries_(dictionaries), chooseGroupTable_(chooseGroupTable) {}
 
   OpBuilder &builder() override { return builder_; }
 
@@ -63,6 +64,10 @@ public:
   /// True when the program that links the unit provides `meld_thread_rows`
   /// and Meld must not generate it. See `UnitLanes::External`.
   bool lanesAreExternal() const { return unitLanes_ == UnitLanes::External; }
+
+  /// True when a GPU unit's lanes add up what they fold into a group's
+  /// slot across the warp first. See `GroupFolds::Warp`.
+  bool foldsGroupsByWarp() const { return onGpu() && groupFolds_ == GroupFolds::Warp; }
 
   StringRef groupTableFor(AggregateOp aggregateOp) const { return chooseGroupTable_(aggregateOp); }
   /// The dictionary serving `domain`, or null where none is bound to it.
@@ -158,6 +163,7 @@ private:
   SymbolTable &planSymbols_;
   UnitTarget unitTarget_;
   UnitLanes unitLanes_;
+  GroupFolds groupFolds_;
   const DictionaryMap *dictionaries_;
   const GroupTableChooser &chooseGroupTable_;
 

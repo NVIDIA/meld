@@ -130,6 +130,13 @@ cl::opt<std::string>
                cl::desc("The kind of table a grouped unit keeps its running totals in"),
                cl::value_desc("kind"), cl::init(mlir::meld::openAddressingGroupTableKind.str()));
 
+cl::opt<GroupFolds>
+    groupFolds("group-folds", cl::desc("How a GPU unit's lanes fold rows into their groups"),
+               cl::init(GroupFolds::Warp),
+               cl::values(clEnumValN(GroupFolds::Lane, "lane", "Each lane folds its own rows"),
+                          clEnumValN(GroupFolds::Warp, "warp",
+                                     "A warp adds up what its lanes fold into a slot first")));
+
 cl::opt<int64_t>
     fragmentCacheBytes("fragment-cache-bytes",
                        cl::desc("Keep at most this many bytes of fragment columns in this "
@@ -384,7 +391,7 @@ int main(int argc, char **argv) {
   // what came out, so this happens before any table is opened.
   if (printPtx) {
     auto ptx = compileToPtx(*module, architecture, &dictionaries, /*optimise=*/3,
-                            alwaysGroupTable(groupTable), lanes);
+                            alwaysGroupTable(groupTable), lanes, groupFolds);
     if (failed(ptx))
       return 1;
     llvm::outs() << *ptx;
@@ -530,6 +537,7 @@ int main(int argc, char **argv) {
   options.gridSize = gridSize;
   options.groupTableSlots = groupTableSlots;
   options.chooseGroupTable = alwaysGroupTable(groupTable);
+  options.groupFolds = groupFolds;
   llvm::StringSet<> joinedOnRight = tablesJoinedOnRight(*module);
   for (StringRef binding : wholeBuildSides) {
     auto [name, facts] = binding.split('=');

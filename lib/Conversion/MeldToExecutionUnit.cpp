@@ -1222,15 +1222,18 @@ struct ConvertMeldToExecutionUnitPass
   ConvertMeldToExecutionUnitPass(const ConvertMeldToExecutionUnitPass &other) : PassWrapper(other) {
     target = other.target;
     lanes = other.lanes;
+    groupFolds = other.groupFolds;
     groupTable = other.groupTable;
     dictionaries = other.dictionaries;
     chooseGroupTable = other.chooseGroupTable;
   }
   ConvertMeldToExecutionUnitPass(UnitTarget target, const DictionaryMap *dictionaries,
-                                 GroupTableChooser chooseGroupTable, UnitLanes lanes)
+                                 GroupTableChooser chooseGroupTable, UnitLanes lanes,
+                                 GroupFolds groupFolds)
       : dictionaries(dictionaries), chooseGroupTable(std::move(chooseGroupTable)) {
     this->target = target;
     this->lanes = lanes;
+    this->groupFolds = groupFolds;
   }
 
   StringRef getArgument() const final { return "meld-to-execution-unit"; }
@@ -1257,6 +1260,13 @@ struct ConvertMeldToExecutionUnitPass
           clEnumValN(UnitLanes::Grid, "grid", "From its position in the kernel's grid"),
           clEnumValN(UnitLanes::External, "external",
                      "From a meld_thread_rows function that the caller links in"))};
+
+  Option<GroupFolds> groupFolds{
+      *this, "group-folds", llvm::cl::desc("How a GPU unit's lanes fold rows into their groups"),
+      llvm::cl::init(GroupFolds::Warp),
+      llvm::cl::values(clEnumValN(GroupFolds::Lane, "lane", "Each lane folds its own rows"),
+                       clEnumValN(GroupFolds::Warp, "warp",
+                                  "A warp adds up what its lanes fold into a slot first"))};
 
   Option<std::string> groupTable{
       *this, "group-table",
@@ -1307,7 +1317,7 @@ void ConvertMeldToExecutionUnitPass::runOnOperation() {
 
       OpBuilder bodyBuilder(entry, entry->begin());
       EmitContext context(bodyBuilder, rootOp.getLoc(), module, planSymbols, target, dictionaries,
-                          choose, lanes);
+                          choose, lanes, groupFolds);
       UnitEmitter emitter(context);
       if (failed(emitter.emitRoot(rootOp, entry->getArguments())))
         return signalPassFailure();
@@ -1338,7 +1348,7 @@ GroupTableChooser mlir::meld::alwaysGroupTable(StringRef kind) {
 
 std::unique_ptr<Pass> mlir::meld::createConvertMeldToExecutionUnitPass(
     UnitTarget target, const DictionaryMap *dictionaries, GroupTableChooser chooseGroupTable,
-    UnitLanes lanes) {
-  return std::make_unique<ConvertMeldToExecutionUnitPass>(target, dictionaries,
-                                                          std::move(chooseGroupTable), lanes);
+    UnitLanes lanes, GroupFolds groupFolds) {
+  return std::make_unique<ConvertMeldToExecutionUnitPass>(
+      target, dictionaries, std::move(chooseGroupTable), lanes, groupFolds);
 }

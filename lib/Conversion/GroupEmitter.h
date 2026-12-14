@@ -100,6 +100,19 @@ private:
   /// adding into at once.
   void addInTwoWords(Value at, Value value);
 
+  /// Folds a row into its group the way `GroupFolds::Warp` says: the lanes
+  /// of the warp on the same slot add up what they bring, and the lowest
+  /// of them folds the total in.
+  void emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments);
+
+  /// `value` as the lane `source` of the lanes in `mask` holds it.
+  Value shuffleFrom(Value mask, Value value, Value source);
+
+  /// The one of `left` and `right` together that folding both into a slot
+  /// would leave, or null where the fold has no such arithmetic.
+  Value combine(LLVM::AtomicBinOp operation, Value left, Value right);
+  static bool combines(LLVM::AtomicBinOp operation);
+
   EmitContext &context_;
   ColumnAccess &columns_;
   RowExpressionEmitter &expressions_;
@@ -123,6 +136,10 @@ private:
 
   /// The table, once opened over those buffers.
   std::unique_ptr<GroupTableSlots> slots_;
+
+  /// Whether rows fold the way `GroupFolds::Warp` says, which takes every
+  /// measure's fold having arithmetic to add two lanes' worth up with.
+  bool warpFolds_ = false;
 };
 
 } // namespace mlir::meld

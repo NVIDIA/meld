@@ -128,6 +128,9 @@ struct RunOptions {
 
   GroupTableChooser chooseGroupTable = alwaysGroupTable(openAddressingGroupTableKind);
 
+  /// How the GPU target's lanes fold rows into their groups.
+  GroupFolds groupFolds = GroupFolds::Warp;
+
   /// The text the module was parsed from, which the code compiled for it is
   /// kept by in place of the module printed, with the schemes the run binds
   /// its encoded columns by; or empty for the module to be printed. A caller
