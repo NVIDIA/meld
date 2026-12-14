@@ -10,6 +10,7 @@
 #include "meld/Support/Fatal.h"
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -490,24 +491,23 @@ FailureOr<Value> RowExpressionEmitter::castDecimal(CastOp castOp, FieldValue inp
 //===----------------------------------------------------------------------===//
 
 // Resulting function signature:
-//   @<runtimeName>_i1(%lhs: i128, %rhs: i128, %digits: i32) -> i1
+//   @<runtimeName>_i1(%lhs: i128, %rhs: i128, %bound: i128) -> i1
 func::FuncOp RowExpressionEmitter::fitsFunc(StringRef runtimeName) {
   Type i1 = builder_.getI1Type(), i32 = builder_.getI32Type(), i64 = builder_.getI64Type();
   Type i128 = builder_.getIntegerType(128);
   return context_.emitOrLookupFunc(
-      (runtimeName + "_i1").str(), builder_.getFunctionType({i128, i128, i32}, {i1}),
+      (runtimeName + "_i1").str(), builder_.getFunctionType({i128, i128, i128}, {i1}),
       [&](Block *entry) {
         SmallVector<Value> halves;
-        for (Value value : entry->getArguments().take_front(2)) {
+        for (Value value : entry->getArguments()) {
           halves.push_back(builder_.create<arith::TruncIOp>(loc_, i64, value));
           halves.push_back(builder_.create<arith::TruncIOp>(
               loc_, i64,
               builder_.create<arith::ShRSIOp>(
                   loc_, value, context_.constantOf(builder_.getIntegerAttr(i128, 64)))));
         }
-        halves.push_back(entry->getArgument(2));
         LLVM::LLVMFuncOp callee =
-            context_.runtimeFunction(runtimeName, i32, {i64, i64, i64, i64, i32});
+            context_.runtimeFunction(runtimeName, i32, {i64, i64, i64, i64, i64, i64});
         Value fits = builder_.create<LLVM::CallOp>(loc_, callee, halves).getResult();
         builder_.create<func::ReturnOp>(
             loc_, ValueRange{builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, fits,
@@ -515,19 +515,66 @@ func::FuncOp RowExpressionEmitter::fitsFunc(StringRef runtimeName) {
       });
 }
 
+namespace {
+
+/// Whether `value` holds no more than a signed 64-bit integer does: it is
+/// that narrow, or widened from something that is, or a constant that is.
+bool isNarrow(Value value) {
+  if (value.getType().getIntOrFloatBitWidth() <= 64)
+    return true;
+  if (auto extOp = value.getDefiningOp<arith::ExtSIOp>())
+    return extOp.getIn().getType().getIntOrFloatBitWidth() <= 64;
+  APInt constant;
+  return matchPattern(value, m_ConstantInt(&constant)) && constant.getSignificantBits() <= 64;
+}
+
+} // namespace
+
+// The bound is known here, so a sum is checked where it is made: two
+// operands of no more than 38 digits each wrap 128 bits only when both
+// have one sign and the sum the other, and short of that it fits when it
+// is less in magnitude than the bound. A product of operands of 64 bits at
+// most is exact in 128, so it is checked the same way. Only a product of
+// wider ones goes to the runtime, which works it out in 256 bits.
 Value RowExpressionEmitter::overflows(StringRef runtimeName, Value lhs, Value rhs,
                                       unsigned digits) {
   Type i128 = builder_.getIntegerType(128);
   auto widened = [&](Value value) -> Value {
     return value.getType() == i128 ? value : builder_.create<arith::ExtSIOp>(loc_, i128, value);
   };
-  Value fits =
-      builder_
-          .create<func::CallOp>(loc_, fitsFunc(runtimeName),
-                                ValueRange{widened(lhs), widened(rhs),
-                                           context_.constantOf(builder_.getI32IntegerAttr(digits))})
-          .getResult(0);
-  return context_.negate(fits);
+  APInt power(128, 1);
+  for (unsigned digit = 0; digit < digits; ++digit)
+    power *= 10;
+  Value bound = context_.constantOf(builder_.getIntegerAttr(i128, power));
+  bool narrow = isNarrow(lhs) && isNarrow(rhs);
+  bool product = runtimeName == "meld_int128_product_fits";
+
+  if (product && !narrow) {
+    Value fits = builder_
+                     .create<func::CallOp>(loc_, fitsFunc(runtimeName),
+                                           ValueRange{widened(lhs), widened(rhs), bound})
+                     .getResult(0);
+    return context_.negate(fits);
+  }
+
+  Value a = widened(lhs), b = widened(rhs);
+  Value result = product ? builder_.create<arith::MulIOp>(loc_, a, b).getResult()
+                         : builder_.create<arith::AddIOp>(loc_, a, b).getResult();
+  Value negativeBound = context_.constantOf(builder_.getIntegerAttr(i128, -power));
+  Value outside = builder_.create<arith::OrIOp>(
+      loc_, builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge, result, bound),
+      builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sle, result, negativeBound));
+  if (product || narrow)
+    return outside;
+  Value zero = context_.zeroOf(i128);
+  auto negative = [&](Value value) {
+    return builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::slt, value, zero);
+  };
+  Value aNegative = negative(a);
+  Value wrapped = builder_.create<arith::AndIOp>(
+      loc_, builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, aNegative, negative(b)),
+      builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, aNegative, negative(result)));
+  return builder_.create<arith::OrIOp>(loc_, wrapped, outside);
 }
 
 void RowExpressionEmitter::checkFits(Call &call, StringRef runtimeName, Value lhs, Value rhs) {

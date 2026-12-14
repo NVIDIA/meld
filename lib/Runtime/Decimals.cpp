@@ -65,15 +65,6 @@ MELD_RT bool operator<(UInt128 lhs, UInt128 rhs) {
   return lhs.high < rhs.high || (lhs.high == rhs.high && lhs.low < rhs.low);
 }
 
-MELD_RT UInt128 powerOfTen(int32_t digits) {
-  UInt128 power{1, 0};
-  for (int32_t digit = 0; digit < digits; ++digit) {
-    UInt128 low = multiply64(power.low, 10);
-    power = {low.low, power.high * 10 + low.high};
-  }
-  return power;
-}
-
 } // namespace
 
 MELD_RT double meld_int128_to_double(uint64_t low, int64_t high) {
@@ -83,7 +74,7 @@ MELD_RT double meld_int128_to_double(uint64_t low, int64_t high) {
 MELD_RT float meld_int128_to_float(uint64_t low, int64_t high) { return toFloat<float>(low, high); }
 
 MELD_RT int32_t meld_int128_product_fits(uint64_t aLow, int64_t aHigh, uint64_t bLow, int64_t bHigh,
-                                         int32_t digits) {
+                                         uint64_t boundLow, uint64_t boundHigh) {
   UInt128 a = absoluteValue(aLow, aHigh), b = absoluteValue(bLow, bHigh);
   if (a.high != 0 && b.high != 0)
     return 0;
@@ -93,18 +84,18 @@ MELD_RT int32_t meld_int128_product_fits(uint64_t aLow, int64_t aHigh, uint64_t 
   UInt128 cross = multiply64(a.high != 0 ? a.high : b.high, a.high != 0 ? b.low : a.low);
   uint64_t middle = low.high + cross.low;
   uint64_t top = cross.high + (middle < low.high);
-  return top == 0 && UInt128{low.low, middle} < powerOfTen(digits);
+  return top == 0 && UInt128{low.low, middle} < UInt128{boundLow, boundHigh};
 }
 
 MELD_RT int32_t meld_int128_sum_fits(uint64_t aLow, int64_t aHigh, uint64_t bLow, int64_t bHigh,
-                                     int32_t digits) {
+                                     uint64_t boundLow, uint64_t boundHigh) {
   uint64_t low = aLow + bLow;
   auto high = static_cast<int64_t>(static_cast<uint64_t>(aHigh) + static_cast<uint64_t>(bHigh) +
                                    (low < aLow));
   // Past 128 bits only when both have one sign and the sum the other.
   if ((aHigh < 0) == (bHigh < 0) && (high < 0) != (aHigh < 0))
     return 0;
-  return absoluteValue(low, high) < powerOfTen(digits);
+  return absoluteValue(low, high) < UInt128{boundLow, boundHigh};
 }
 
 #if defined(__CUDA_ARCH__)

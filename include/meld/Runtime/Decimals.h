@@ -29,13 +29,15 @@ MELD_RT double meld_int128_to_double(uint64_t low, int64_t high);
 MELD_RT float meld_int128_to_float(uint64_t low, int64_t high);
 
 /// Whether the exact product of two 128-bit integers, given by their halves,
-/// has fewer than `digits` digits: 1 if so, else 0.
+/// is less in magnitude than the power of ten whose halves are `boundLow`
+/// and `boundHigh`: 1 if so, else 0. The caller knows the power when it
+/// compiles, and working it out here would cost every row a loop.
 MELD_RT int32_t meld_int128_product_fits(uint64_t aLow, int64_t aHigh, uint64_t bLow, int64_t bHigh,
-                                         int32_t digits);
+                                         uint64_t boundLow, uint64_t boundHigh);
 
 /// The same for their exact sum.
 MELD_RT int32_t meld_int128_sum_fits(uint64_t aLow, int64_t aHigh, uint64_t bLow, int64_t bHigh,
-                                     int32_t digits);
+                                     uint64_t boundLow, uint64_t boundHigh);
 
 /// Says in `status` that an arithmetic overflowed, unless it says something
 /// already.
