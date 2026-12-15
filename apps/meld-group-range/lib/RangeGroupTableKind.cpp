@@ -140,7 +140,10 @@ public:
       keyType = nullable.getValueType();
     Value taken;
     if (claimFree_ && key.getType() == keyType) {
-      // A slot outside the table goes to the runtime, which says so.
+      // A slot outside the table stops the query the way the runtime would
+      // have, but here: a call into the runtime, however rarely made, costs
+      // every lane the registers the runtime takes, and the lanes the card
+      // can keep resident with them.
       Value inside = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, slot, slots_);
       auto ifOp = builder.create<scf::IfOp>(loc, i64, inside, /*withElseRegion=*/true);
       OpBuilder::InsertionGuard guard(builder);
@@ -148,7 +151,14 @@ public:
       takeWithoutClaiming(slot, key);
       builder.create<scf::YieldOp>(loc, slot);
       builder.setInsertionPointToStart(ifOp.elseBlock());
-      builder.create<scf::YieldOp>(loc, claim());
+      Type statusType = builder.getIntegerType(8 * sizeof(MeldStatus));
+      builder.create<LLVM::AtomicCmpXchgOp>(
+          loc, site_.status(), site_.constantOf(builder.getIntegerAttr(statusType, meldStatusOk)),
+          site_.constantOf(builder.getIntegerAttr(statusType, meldStatusGroupTableFull)),
+          LLVM::AtomicOrdering::monotonic, LLVM::AtomicOrdering::monotonic);
+      builder.create<scf::YieldOp>(
+          loc, builder.create<arith::ConstantOp>(loc, builder.getI64IntegerAttr(meldNoGroupSlot))
+                   .getResult());
       taken = ifOp.getResult(0);
     } else {
       taken = claim();

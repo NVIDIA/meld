@@ -807,6 +807,14 @@ std::shared_ptr<arrow::RecordBatch> toRecordBatch(LaunchOutputs &outputs, int64_
   return arrow::RecordBatch::Make(schema, rows, std::move(arrays));
 }
 
+/// The most registers a lane of a plan's kernels may take, the runtime's
+/// functions they call included. A kernel streams rows past a few loads and
+/// atomics, and is bound by how many of those the card has in flight, which
+/// is how many lanes it keeps resident: 64 lets a 256-lane block have four
+/// of them to an SM where the 80 to 100 a unit takes unasked lets it have
+/// two. The few registers it gives up spill to a cache that holds them.
+constexpr unsigned maxRegistersPerLane = 64;
+
 #if !MELD_ENABLE_NVJITLINK
 /// The image of `modules`, linked by the driver for the card the current
 /// context is on.
@@ -815,8 +823,10 @@ arrow::Result<std::string> linkWithDriver(ArrayRef<PtxModule> modules) {
   // that cannot resolve a call reports a plain error code and keeps the
   // name of the symbol to itself.
   std::string errors(4096, '\0');
-  CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
-  void *values[] = {errors.data(), reinterpret_cast<void *>(errors.size())};
+  CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+                            CU_JIT_MAX_REGISTERS};
+  void *values[] = {errors.data(), reinterpret_cast<void *>(errors.size()),
+                    reinterpret_cast<void *>(static_cast<uintptr_t>(maxRegistersPerLane))};
 
   CUlinkState link = nullptr;
   MELD_CUDA_RETURN_NOT_OK(cuLinkCreate(std::size(options), options, values, &link),
@@ -848,7 +858,8 @@ arrow::Result<std::string> linkWithDriver(ArrayRef<PtxModule> modules) {
 arrow::Result<std::string> linkWithNvJitLink(ArrayRef<PtxModule> modules,
                                              const std::string &architecture) {
   std::string arch = "-arch=" + architecture;
-  const char *options[] = {arch.c_str()};
+  std::string registers = "-maxrregcount=" + std::to_string(maxRegistersPerLane);
+  const char *options[] = {arch.c_str(), registers.c_str()};
   nvJitLinkHandle link = nullptr;
   if (nvJitLinkCreate(&link, std::size(options), options) != NVJITLINK_SUCCESS)
     return arrow::Status::ExecutionError("could not start linking a plan for ", architecture);
