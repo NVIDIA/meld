@@ -1178,8 +1178,10 @@ LogicalResult UnitEmitter::emitRoot(RootOp rootOp, ValueRange arguments) {
     // body of a unit is: a kernel's every lane runs it, and a CPU thread
     // runs it once per call. So the runtime is called around the unit
     // rather than from inside it.
-    if (aggregates_.grouped())
+    if (aggregates_.grouped()) {
+      groups_.finish();
       return success();
+    }
 
     // The totals are of every fragment, so they are written where the
     // fragments are done with rather than at the end of any one of them.

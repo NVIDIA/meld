@@ -57,6 +57,10 @@ public:
   /// Accumulates one row into the group it belongs to.
   LogicalResult emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldValue> row);
 
+  /// Folds what the block kept of its groups' totals into the table.
+  /// Below the loops, where every lane of the block passes.
+  void finish();
+
 private:
   OpBuilder &builder() override { return context_.builder(); }
   Location &loc() override { return context_.loc(); }
@@ -102,9 +106,10 @@ private:
 
   /// Folds a row into its group the way `GroupFolds::Warp` says: the lanes
   /// of the warp on the same slot add up what they bring, and the lowest
-  /// of them folds the total in.
+  /// of them folds the total in, into the block's totals where `entry`,
+  /// the lowest lane's, names an entry of the cache that keeps them.
   void emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments, Value mask = Value(),
-                     Value peers = Value());
+                     Value peers = Value(), Value entry = Value());
 
   /// The slot of `keys` as the lanes of the warp holding the same keys
   /// find it together: the lowest of them asks the table and the rest are
@@ -112,11 +117,13 @@ private:
   static bool matchesByBits(ArrayRef<FieldValue> keys);
   /// `mask` and `peers` are what `emitWarpFolds` would otherwise work out
   /// again: lanes with the same keys are the lanes on the same slot.
-  GroupSlot emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers);
+  /// `entry` is the lowest lane's entry of the cache, as `slotOf` says.
+  GroupSlot emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers, Value &entry);
 
   /// The slot of `keys`, through the block's cache of slots where the unit
-  /// keeps one and from the table where it does not.
-  GroupSlot slotOf(ArrayRef<FieldValue> keys);
+  /// keeps one and from the table where it does not. Where it gives one,
+  /// `entry` is the i64 entry of the cache naming the slot, or -1.
+  GroupSlot slotOf(ArrayRef<FieldValue> keys, Value *entry = nullptr);
 
   /// Lays out the block's cache of slots in shared memory and clears it,
   /// where every key fits in words the cache can compare. Above the loops,
@@ -125,7 +132,14 @@ private:
 
   /// The slot of `keys` as the block's cache has it, and from the table,
   /// which the cache then learns, where it has not.
-  GroupSlot emitCachedSlotOf(ArrayRef<FieldValue> keys);
+  GroupSlot emitCachedSlotOf(ArrayRef<FieldValue> keys, Value *entry);
+
+  /// Lays out, beside the cache, every entry's own running totals, where
+  /// every measure's fold has an atomic shared memory can take.
+  void prepareCacheTotals();
+
+  /// Where `entry` keeps its running total of measure `measure`.
+  Value cacheTotalAt(Value entry, int64_t measure);
 
   /// The words that say exactly which group `keys` name, as the cache
   /// compares them, or nothing where they are not the words it was laid
@@ -178,6 +192,15 @@ private:
   Value cacheSlots_;
   Value cacheKeys_;
   int64_t cacheWords_ = 0;
+
+  /// Every entry's running totals, `totalWords_` an entry, measure by
+  /// measure at `totalOffsets_`. No words, no totals: rows fold into the
+  /// table. Where a measure admits NULL, a word after the measures' has a
+  /// bit for each saying whether the block gave it an answer.
+  Value cacheTotals_;
+  SmallVector<int64_t> totalOffsets_;
+  int64_t totalWords_ = 0;
+  bool cachesAnswers_ = false;
 };
 
 } // namespace mlir::meld

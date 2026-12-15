@@ -78,11 +78,12 @@ LogicalResult GroupEmitter::emitUpdate(AggregateOp aggregateOp, ArrayRef<FieldVa
     return failure();
 
   // A row the table had no room for folds into nothing.
-  Value mask, peers;
-  GroupSlot found =
-      warpFolds_ && matchesByBits(*keys) ? emitSharedSlotOf(*keys, mask, peers) : slotOf(*keys);
+  Value mask, peers, entry;
+  GroupSlot found = warpFolds_ && matchesByBits(*keys)
+                        ? emitSharedSlotOf(*keys, mask, peers, entry)
+                        : slotOf(*keys, warpFolds_ ? &entry : nullptr);
   if (warpFolds_) {
-    emitWarpFolds(found, *arguments, mask, peers);
+    emitWarpFolds(found, *arguments, mask, peers, entry);
     return success();
   }
   auto ifOp = builder_.create<scf::IfOp>(loc_, found.found);
@@ -209,7 +210,7 @@ func::FuncOp GroupEmitter::foldGroupAtomicallyFunc(const Accumulator &accumulato
 // launch is over, so no one sees it between a lane's two adds.
 void GroupEmitter::addInTwoWords(Value at, Value value) {
   Type i64 = builder_.getI64Type();
-  Type pointer = LLVM::LLVMPointerType::get(builder_.getContext());
+  Type pointer = at.getType();
   Value low = builder_.create<arith::TruncIOp>(loc_, i64, value);
   Value high = builder_.create<arith::TruncIOp>(
       loc_, i64,
@@ -322,7 +323,7 @@ Value GroupEmitter::shuffleFrom(Value mask, Value value, Value source) {
 // Every lane that came this far takes part, which is whatever the warp has
 // active here: rows a filter dropped, or lanes out of rows, are elsewhere.
 void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments, Value mask,
-                                 Value peers) {
+                                 Value peers, Value entry) {
   Type i1 = builder_.getI1Type();
   Type i32 = builder_.getI32Type();
   Type i64 = builder_.getI64Type();
@@ -432,6 +433,53 @@ void GroupEmitter::emitWarpFolds(GroupSlot found, ArrayRef<FieldValue> arguments
   auto ifOp = builder_.create<scf::IfOp>(loc_, leads);
   OpBuilder::InsertionGuard guard(builder_);
   builder_.setInsertionPointToStart(ifOp.thenBlock());
+
+  // A group the block's cache names keeps a running total of the block's
+  // own there, which the block folds into the table once, when it is done,
+  // and so does whether each measure has an answer: a bit of the entry's
+  // own, set only where it is not set already, rather than the table's.
+  if (cacheTotals_ && entry) {
+    auto privately =
+        builder_.create<scf::IfOp>(loc_,
+                                   builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::sge,
+                                                                  entry, context_.constantI64(0)),
+                                   /*withElseRegion=*/true);
+    builder_.setInsertionPointToStart(privately.thenBlock());
+    for (auto [index, accumulator] : llvm::enumerate(accumulators)) {
+      EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
+      Value at = cacheTotalAt(entry, static_cast<int64_t>(index));
+      Value value = whileOp.getResult(2 + index);
+      if (accumulator.payload.getIntOrFloatBitWidth() > 64)
+        addInTwoWords(at, value);
+      else
+        builder_.create<LLVM::AtomicRMWOp>(loc_, operations[index], at, value,
+                                           LLVM::AtomicOrdering::monotonic);
+    }
+    if (cachesAnswers_) {
+      Type i64 = builder_.getI64Type();
+      Value answered = context_.constantI64(0);
+      for (auto [index, answer] : llvm::enumerate(answers)) {
+        if (!isa<NullableType>(outputFieldTypes_[aggregates_.groupKeys() + index]))
+          continue;
+        answered = builder_.create<arith::OrIOp>(
+            loc_, answered,
+            builder_.create<arith::ShLIOp>(loc_, builder_.create<arith::ExtUIOp>(loc_, i64, answer),
+                                           context_.constantI64(static_cast<int64_t>(index))));
+      }
+      Value at = cacheTotalAt(entry, static_cast<int64_t>(accumulators.size()));
+      Value held = builder_.create<LLVM::LoadOp>(loc_, i64, at);
+      Value unset = builder_.create<arith::AndIOp>(
+          loc_, answered, builder_.create<arith::XOrIOp>(loc_, held, context_.constantI64(-1)));
+      auto setOp = builder_.create<scf::IfOp>(
+          loc_, builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::ne, unset,
+                                               context_.constantI64(0)));
+      OpBuilder::InsertionGuard setting(builder_);
+      builder_.setInsertionPointToStart(setOp.thenBlock());
+      builder_.create<LLVM::AtomicRMWOp>(loc_, LLVM::AtomicBinOp::_or, at, answered,
+                                         LLVM::AtomicOrdering::monotonic);
+    }
+    builder_.setInsertionPointToStart(privately.elseBlock());
+  }
   for (auto [index, accumulator] : llvm::enumerate(accumulators)) {
     EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
     unsigned column = aggregates_.groupKeys() + index;
@@ -457,7 +505,8 @@ bool GroupEmitter::matchesByBits(ArrayRef<FieldValue> keys) {
 // of them is as good as asking for each, and leaves the others nothing to
 // contend over. Keys arrive canonical and a NULL's payload is zero, so two
 // rows have the same keys exactly when their bits and NULL flags agree.
-GroupSlot GroupEmitter::emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers) {
+GroupSlot GroupEmitter::emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask, Value &peers,
+                                         Value &entry) {
   Type i32 = builder_.getI32Type();
   Type i64 = builder_.getI64Type();
   mask = builder_
@@ -496,17 +545,19 @@ GroupSlot GroupEmitter::emitSharedSlotOf(ArrayRef<FieldValue> keys, Value &mask,
       builder_.create<LLVM::CountTrailingZerosOp>(loc_, i32, peers, builder_.getBoolAttr(false));
   Value leads = builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, lane, lowest);
   Value none = context_.constantOf(builder_.getI64IntegerAttr(-1));
-  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i64}, leads, /*withElseRegion=*/true);
+  auto ifOp = builder_.create<scf::IfOp>(loc_, TypeRange{i64, i64}, leads, /*withElseRegion=*/true);
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(ifOp.thenBlock());
-    GroupSlot asked = slotOf(keys);
+    Value cached;
+    GroupSlot asked = slotOf(keys, &cached);
     Value index = builder_.create<arith::IndexCastOp>(loc_, i64, asked.index);
     builder_.create<scf::YieldOp>(
-        loc_, ValueRange{builder_.create<arith::SelectOp>(loc_, asked.found, index, none)});
+        loc_, ValueRange{builder_.create<arith::SelectOp>(loc_, asked.found, index, none), cached});
     builder_.setInsertionPointToStart(ifOp.elseBlock());
-    builder_.create<scf::YieldOp>(loc_, ValueRange{none});
+    builder_.create<scf::YieldOp>(loc_, ValueRange{none, none});
   }
+  entry = ifOp.getResult(1);
 
   Value slot = shuffleFrom(mask, ifOp.getResult(0), lowest);
   Value found =
@@ -535,6 +586,7 @@ namespace {
 constexpr int64_t slotCacheEntryBits = 7;
 constexpr int64_t slotCacheEntries = int64_t{1} << slotCacheEntryBits;
 constexpr int64_t slotCacheMostWords = 8;
+constexpr int64_t cacheTotalsMostWords = 16;
 constexpr int32_t slotCacheEmpty = 0;
 constexpr int32_t slotCacheWriting = 1;
 constexpr int32_t slotCacheReady = 2;
@@ -543,8 +595,12 @@ constexpr StringLiteral blockScope = "block";
 
 } // namespace
 
-GroupSlot GroupEmitter::slotOf(ArrayRef<FieldValue> keys) {
-  return cacheWords_ ? emitCachedSlotOf(keys) : slots_->emitSlotOf(keys);
+GroupSlot GroupEmitter::slotOf(ArrayRef<FieldValue> keys, Value *entry) {
+  if (cacheWords_)
+    return emitCachedSlotOf(keys, entry);
+  if (entry)
+    *entry = context_.constantI64(-1);
+  return slots_->emitSlotOf(keys);
 }
 
 void GroupEmitter::prepareSlotCache() {
@@ -586,6 +642,7 @@ void GroupEmitter::prepareSlotCache() {
   cacheSlots_ = global("meld_slot_cache_slots", i64, slotCacheEntries);
   cacheKeys_ =
       global(("meld_slot_cache_keys_" + Twine(words)).str(), i64, slotCacheEntries * words);
+  prepareCacheTotals();
 
   // Shared memory arrives holding whatever the last block left, so every
   // entry starts empty, and no lane reads one before all of them are.
@@ -694,11 +751,14 @@ std::optional<SmallVector<Value>> GroupEmitter::cacheWordsOf(ArrayRef<FieldValue
   return words;
 }
 
-GroupSlot GroupEmitter::emitCachedSlotOf(ArrayRef<FieldValue> keys) {
+GroupSlot GroupEmitter::emitCachedSlotOf(ArrayRef<FieldValue> keys, Value *entryOut) {
   Value cacheable;
   auto words = cacheWordsOf(keys, cacheable);
-  if (!words)
+  if (!words) {
+    if (entryOut)
+      *entryOut = context_.constantI64(-1);
     return slots_->emitSlotOf(keys);
+  }
 
   MLIRContext *mlirContext = builder_.getContext();
   Type i1 = builder_.getI1Type();
@@ -753,14 +813,16 @@ GroupSlot GroupEmitter::emitCachedSlotOf(ArrayRef<FieldValue> keys) {
     builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
   }
 
-  auto lookup = builder_.create<scf::IfOp>(loc_, TypeRange{index, i1}, compare.getResult(0), true);
+  Value none = context_.constantI64(-1);
+  auto lookup =
+      builder_.create<scf::IfOp>(loc_, TypeRange{index, i1, i64}, compare.getResult(0), true);
   {
     OpBuilder::InsertionGuard guard(builder_);
     builder_.setInsertionPointToStart(lookup.thenBlock());
     Value slot = builder_.create<LLVM::LoadOp>(loc_, i64, slotPointer);
     builder_.create<scf::YieldOp>(loc_,
                                   ValueRange{builder_.create<arith::IndexCastOp>(loc_, index, slot),
-                                             context_.constantTrue()});
+                                             context_.constantTrue(), entry});
 
     builder_.setInsertionPointToStart(lookup.elseBlock());
     GroupSlot asked = slots_->emitSlotOf(keys);
@@ -771,7 +833,7 @@ GroupSlot GroupEmitter::emitCachedSlotOf(ArrayRef<FieldValue> keys) {
         loc_, builder_.create<arith::AndIOp>(loc_, cacheable, asked.found),
         builder_.create<arith::CmpIOp>(loc_, arith::CmpIPredicate::eq, state,
                                        i32Constant(slotCacheEmpty)));
-    auto learnOp = builder_.create<scf::IfOp>(loc_, learn);
+    auto learnOp = builder_.create<scf::IfOp>(loc_, TypeRange{i1}, learn, true);
     {
       OpBuilder::InsertionGuard learning(builder_);
       builder_.setInsertionPointToStart(learnOp.thenBlock());
@@ -780,17 +842,158 @@ GroupSlot GroupEmitter::emitCachedSlotOf(ArrayRef<FieldValue> keys) {
           LLVM::AtomicOrdering::monotonic, LLVM::AtomicOrdering::monotonic, blockScope);
       Value took = builder_.create<LLVM::ExtractValueOp>(loc_, exchange, ArrayRef<int64_t>{1});
       auto takeOp = builder_.create<scf::IfOp>(loc_, took);
-      builder_.setInsertionPointToStart(takeOp.thenBlock());
-      for (auto [at, word] : llvm::enumerate(*words))
-        builder_.create<LLVM::StoreOp>(loc_, word, wordAt(static_cast<int64_t>(at)));
-      builder_.create<LLVM::StoreOp>(
-          loc_, builder_.create<arith::IndexCastOp>(loc_, i64, asked.index), slotPointer);
-      builder_.create<LLVM::StoreOp>(loc_, i32Constant(slotCacheReady), statePointer,
-                                     /*alignment=*/4, /*isVolatile=*/false,
-                                     /*isNonTemporal=*/false, /*isInvariantGroup=*/false,
-                                     LLVM::AtomicOrdering::release, blockScope);
+      {
+        OpBuilder::InsertionGuard taking(builder_);
+        builder_.setInsertionPointToStart(takeOp.thenBlock());
+        for (auto [at, word] : llvm::enumerate(*words))
+          builder_.create<LLVM::StoreOp>(loc_, word, wordAt(static_cast<int64_t>(at)));
+        builder_.create<LLVM::StoreOp>(
+            loc_, builder_.create<arith::IndexCastOp>(loc_, i64, asked.index), slotPointer);
+        // The totals start where the table's measures do, before any lane
+        // can read the entry ready and fold into them.
+        if (cacheTotals_) {
+          for (auto [measure, identity] : llvm::enumerate(measureIdentities_))
+            builder_.create<LLVM::StoreOp>(loc_, identity,
+                                           cacheTotalAt(entry, static_cast<int64_t>(measure)));
+          if (cachesAnswers_)
+            builder_.create<LLVM::StoreOp>(
+                loc_, context_.constantI64(0),
+                cacheTotalAt(entry, static_cast<int64_t>(measureIdentities_.size())));
+        }
+        builder_.create<LLVM::StoreOp>(loc_, i32Constant(slotCacheReady), statePointer,
+                                       /*alignment=*/4, /*isVolatile=*/false,
+                                       /*isNonTemporal=*/false, /*isInvariantGroup=*/false,
+                                       LLVM::AtomicOrdering::release, blockScope);
+      }
+      builder_.create<scf::YieldOp>(loc_, ValueRange{took});
+      builder_.setInsertionPointToStart(learnOp.elseBlock());
+      builder_.create<scf::YieldOp>(loc_, ValueRange{context_.constantFalse()});
     }
-    builder_.create<scf::YieldOp>(loc_, ValueRange{asked.index, asked.found});
+    builder_.create<scf::YieldOp>(loc_, ValueRange{asked.index, asked.found,
+                                                   builder_.create<arith::SelectOp>(
+                                                       loc_, learnOp.getResult(0), entry, none)});
   }
+  if (entryOut)
+    *entryOut = lookup.getResult(2);
   return {lookup.getResult(0), lookup.getResult(1)};
+}
+
+void GroupEmitter::prepareCacheTotals() {
+  if (!warpFolds_)
+    return;
+  int64_t words = 0;
+  for (const Accumulator &accumulator : aggregates_.accumulators()) {
+    switch (*accumulator.fold->atomicFold(accumulator.payload)) {
+    case LLVM::AtomicBinOp::add:
+    case LLVM::AtomicBinOp::fadd:
+    case LLVM::AtomicBinOp::min:
+    case LLVM::AtomicBinOp::max:
+    case LLVM::AtomicBinOp::umin:
+    case LLVM::AtomicBinOp::umax:
+      break;
+    default:
+      return;
+    }
+    unsigned bits = accumulator.payload.getIntOrFloatBitWidth();
+    if (bits != 32 && bits != 64 && bits != 128)
+      return;
+    // A 128-bit total is two words, the first of them even.
+    if (bits == 128)
+      words += words % 2;
+    totalOffsets_.push_back(words);
+    words += bits == 128 ? 2 : 1;
+  }
+  cachesAnswers_ = llvm::any_of(ArrayRef(outputFieldTypes_).drop_front(keyColumns()),
+                                [](Type type) { return isa<NullableType>(type); });
+  if (cachesAnswers_)
+    totalOffsets_.push_back(words++);
+  if (words == 0 || words > cacheTotalsMostWords) {
+    totalOffsets_.clear();
+    cachesAnswers_ = false;
+    return;
+  }
+  totalWords_ = words + words % 2;
+
+  Operation *symbolTableOp =
+      SymbolTable::getNearestSymbolTable(builder_.getInsertionBlock()->getParentOp());
+  std::string name = ("meld_slot_cache_totals_" + Twine(totalWords_)).str();
+  Type type = LLVM::LLVMArrayType::get(builder_.getI64Type(), slotCacheEntries * totalWords_);
+  auto globalOp = SymbolTable::lookupSymbolIn(symbolTableOp, name);
+  if (!globalOp) {
+    OpBuilder::InsertionGuard guard(builder_);
+    builder_.setInsertionPointToStart(&symbolTableOp->getRegion(0).front());
+    globalOp = builder_.create<LLVM::GlobalOp>(loc_, type, /*isConstant=*/false,
+                                               LLVM::Linkage::Internal, name, Attribute(),
+                                               /*alignment=*/16, sharedAddressSpace);
+  }
+  cacheTotals_ = builder_.create<LLVM::AddressOfOp>(loc_, cast<LLVM::GlobalOp>(globalOp));
+}
+
+Value GroupEmitter::cacheTotalAt(Value entry, int64_t measure) {
+  Value at = builder_.create<arith::AddIOp>(
+      loc_, builder_.create<arith::MulIOp>(loc_, entry, context_.constantI64(totalWords_)),
+      context_.constantI64(totalOffsets_[measure]));
+  return builder_.create<LLVM::GEPOp>(
+      loc_, LLVM::LLVMPointerType::get(builder_.getContext(), sharedAddressSpace),
+      builder_.getI64Type(), cacheTotals_, ValueRange{at});
+}
+
+// Every lane of the block is done with its rows, so every entry's totals
+// are the block's whole: each folds into its slot of the table once.
+void GroupEmitter::finish() {
+  if (!cacheTotals_)
+    return;
+  MLIRContext *mlirContext = builder_.getContext();
+  Type i32 = builder_.getI32Type();
+  Type i64 = builder_.getI64Type();
+  Type index = builder_.getIndexType();
+  Type shared = LLVM::LLVMPointerType::get(mlirContext, sharedAddressSpace);
+  auto asIndex = [&](Value value) {
+    return builder_.create<arith::IndexCastUIOp>(loc_, index, value);
+  };
+
+  builder_.create<NVVM::Barrier0Op>(loc_);
+  auto forOp =
+      builder_.create<scf::ForOp>(loc_, asIndex(builder_.create<NVVM::ThreadIdXOp>(loc_, i32)),
+                                  context_.constantIndex(slotCacheEntries),
+                                  asIndex(builder_.create<NVVM::BlockDimXOp>(loc_, i32)));
+  OpBuilder::InsertionGuard guard(builder_);
+  builder_.setInsertionPointToStart(forOp.getBody());
+  Value entry = builder_.create<arith::IndexCastOp>(loc_, i64, forOp.getInductionVar());
+  Value state = builder_.create<LLVM::LoadOp>(
+      loc_, i32, builder_.create<LLVM::GEPOp>(loc_, shared, i32, cacheStates_, ValueRange{entry}));
+  auto readyOp = builder_.create<scf::IfOp>(
+      loc_, builder_.create<arith::CmpIOp>(
+                loc_, arith::CmpIPredicate::eq, state,
+                context_.constantOf(builder_.getI32IntegerAttr(slotCacheReady))));
+  builder_.setInsertionPointToStart(readyOp.thenBlock());
+  Value slot = builder_.create<arith::IndexCastOp>(
+      loc_, index,
+      builder_.create<LLVM::LoadOp>(
+          loc_, i64,
+          builder_.create<LLVM::GEPOp>(loc_, shared, i64, cacheSlots_, ValueRange{entry})));
+  auto accumulators = aggregates_.accumulators();
+  Value answered =
+      cachesAnswers_
+          ? builder_.create<LLVM::LoadOp>(
+                loc_, i64, cacheTotalAt(entry, static_cast<int64_t>(accumulators.size())))
+          : Value();
+  for (auto [measure, accumulator] : llvm::enumerate(accumulators)) {
+    EmitSite::Scope fold(context_, accumulator.name, accumulator.source);
+    unsigned column = aggregates_.groupKeys() + measure;
+    Value total = builder_.create<LLVM::LoadOp>(loc_, accumulator.payload,
+                                                cacheTotalAt(entry, static_cast<int64_t>(measure)));
+    builder_.create<func::CallOp>(loc_, foldGroupAtomicallyFunc(accumulator, /*nullable=*/false),
+                                  ValueRange{outputTable_, context_.constantIndex(column), slot,
+                                             total, context_.constantTrue(),
+                                             context_.constantTrue()});
+    if (!isa<NullableType>(outputFieldTypes_[column]))
+      continue;
+    Value bit = builder_.create<arith::TruncIOp>(
+        loc_, builder_.getI1Type(),
+        builder_.create<arith::ShRUIOp>(loc_, answered,
+                                        context_.constantI64(static_cast<int64_t>(measure))));
+    columns_.storeBit(columns_.validityPointer(outputTable_, context_.constantIndex(column)), slot,
+                      bit);
+  }
 }

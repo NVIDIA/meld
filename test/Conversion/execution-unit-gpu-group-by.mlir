@@ -99,7 +99,7 @@
 // CHECK-DAG: %[[STATES:.*]] = llvm.mlir.addressof @meld_slot_cache_states : !llvm.ptr<3>
 // CHECK: nvvm.barrier0
 // CHECK: llvm.load %{{.*}} atomic syncscope("block") acquire
-// CHECK: %[[LOOKUP:.*]]:2 = scf.if %{{.*}} -> (index, i1) {
+// CHECK: %[[LOOKUP:.*]]:3 = scf.if %{{.*}} -> (index, i1, i64) {
 // CHECK: %[[FOUND:.*]] = llvm.call @meld_group_slot(
 
 // A table full of other groups has no slot for this row, and says so with
@@ -109,7 +109,7 @@
 // CHECK: %[[ASKED:.*]] = arith.index_cast %[[FOUND]] : i64 to index
 // CHECK: llvm.cmpxchg %{{.*}} syncscope("block") monotonic monotonic : !llvm.ptr<3>, i32
 // CHECK: llvm.store %{{.*}} atomic syncscope("block") release
-// CHECK: scf.yield %[[ASKED]], %[[HAS_SLOT]] : index, i1
+// CHECK: scf.yield %[[ASKED]], %[[HAS_SLOT]], %{{.*}} : index, i1, i64
 // CHECK: scf.if %[[LOOKUP]]#1 {
 
 // One call a measure, all of them into the slot the row's keys came to. A
@@ -148,7 +148,7 @@
 // WARP: %[[MATCHED:.*]] = nvvm.match.sync any %[[MASK]], %{{.*}} : i64 -> i32
 // WARP: %[[PEERS:.*]] = arith.andi %[[MASK]], %[[MATCHED]] : i32
 // WARP: %[[LEADER:.*]] = "llvm.intr.cttz"(%[[PEERS]])
-// WARP: scf.if %{{.*}} -> (i64) {
+// WARP: scf.if %{{.*}} -> (i64, i64) {
 // WARP: llvm.call @meld_group_slot(
 // WARP: } else {
 // WARP: nvvm.shfl.sync idx %[[MASK]], %{{.*}}, %[[LEADER]]
