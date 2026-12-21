@@ -10,7 +10,6 @@ plans run on cuDF; [CUDF-DIALECT-PLAN.md](./CUDF-DIALECT-PLAN.md) tracks the ord
 compiling their encoders.
 
 [DESIGN.md](./DESIGN.md) is more of a broad vision document than a concrete plan, at least for now.
-Could use some editing / trimming.
 
 ## Status
 
@@ -195,8 +194,8 @@ for and does without if they are not there. cuDF is most easily had as a wheel, 
 CMake has to be pointed at:
 
 ```bash
-uv venv && uv pip install --extra-index-url https://pypi.nvidia.com libcudf-cu13
-packages=$PWD/.venv/lib/python3.12/site-packages
+uv venv --python 3.14 && uv pip install --extra-index-url https://pypi.nvidia.com libcudf-cu13
+packages=$PWD/.venv/lib/python3.14/site-packages
 cmake -G Ninja -B build \
   -DMLIR_DIR=/usr/lib/llvm-21/lib/cmake/mlir \
   -DCMAKE_PREFIX_PATH="$packages/libcudf/lib64/cmake;$packages/librmm/lib64/cmake;\

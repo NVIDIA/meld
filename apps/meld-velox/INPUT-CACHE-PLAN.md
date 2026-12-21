@@ -194,7 +194,7 @@ no rows cross the boundary, the cost of talking to another process is per call, 
 2. `lib/Storage`: the reader, row-group assignment and the cache, with `meld-run` binding
    and lit tests (§4.1, §4.5 step 1).
 3. ABI version 3 and `meld-velox-run --split` (§4.2).
-4. The Hive catalog in `/data/asuhan/presto-cluster` and the sf1 Parquet copy, so there is
+4. The Hive catalog in `~/presto-cluster` and the sf1 Parquet copy, so there is
    something to compare against before the operator exists.
 5. `MeldScanOperator` and the plan writer's scan (§4.3).
 6. Measure, then decide on phase B.

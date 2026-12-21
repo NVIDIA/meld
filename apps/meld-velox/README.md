@@ -104,7 +104,7 @@ In the worker's `config.properties`:
 
 ```properties
 meld.enabled=true
-meld.library-path=/data/asuhan/meld/build-cpu/apps/meld-velox/libmeld-velox.so
+meld.library-path=/path/to/meld/build-cpu/apps/meld-velox/libmeld-velox.so
 # Optional.
 meld.rows-per-run=1048576
 meld.threads=1
