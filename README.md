@@ -13,6 +13,10 @@ compiling their encoders.
 
 ## Status
 
+Meld is under active development and experimental: the dialect, the runtime interfaces and the
+command-line options still change without notice. Support is best effort, and contributions are
+welcome; see [Support and contributions](#support-and-contributions).
+
 Early, but it runs queries, on a CPU and on a GPU. A plan that scans a table, filters it, projects
 it, aggregates it with grouping or without, and puts the answer in order and takes a page of it,
 runs over Arrow inputs by three routes that agree — TPC-H Q6 in
@@ -216,9 +220,27 @@ The tests are lit and FileCheck tests under [test/](./test), driven by the `lit`
 installation. The GPU and cuDF tests mostly run the very plans the CPU tests run, with `--target`
 changed and the same expectations, so that a backend disagreeing with the others is a failure.
 
+## Support and contributions
+
+- Bug reports: [GitHub Issues](https://github.com/NVIDIA/meld/issues), using the bug report form.
+- Questions and support: [GitHub Issues](https://github.com/NVIDIA/meld/issues).
+- Feature requests: [GitHub Issues](https://github.com/NVIDIA/meld/issues), using the feature
+  request form.
+- Response expectations: requests are reviewed on a best-effort basis; response times vary.
+- Contribution scope: bug fixes, tests, documentation and features are welcome; open an issue
+  before starting a large change.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the project's contribution policy and participation
+guidance. All project participants must follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Security
+
+Do not report security vulnerabilities through public GitHub issues. See [SECURITY.md](SECURITY.md)
+for the reporting path.
+
 ## Licence
 
-Apache 2.0, in [LICENSE](./LICENSE). Meld adapts code from the LLVM Project and Presto, which is
+The Apache License, Version 2.0, in [LICENSE](./LICENSE). Meld adapts code from the LLVM Project and Presto, which is
 listed, with its copyright and licence, in [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).
 
 ## Notice and disclaimer
